@@ -4,7 +4,12 @@ import { findBestPath, ROUTE_PROFILES } from './graphRouter';
 import { Coordinates } from '../../types';
 import { getDirections } from '../../services/googleMapsService';
 import { makeMockDirectionsResult } from '../../testUtils/mockDirections';
-import { buildSyntheticNetwork, buildSyntheticNetworkWithAlternatives } from '../../testUtils/syntheticOsm';
+import {
+  buildSyntheticNetwork,
+  buildSyntheticNetworkWithAlternatives,
+  buildScenicMiddleCorridor,
+} from '../../testUtils/syntheticOsm';
+import { calculateDistance } from './geoUtils';
 
 vi.mock('../../services/googleMapsService', () => ({
   getDirections: vi.fn(),
@@ -51,7 +56,7 @@ describe('generateScenicRouteOptions', () => {
       expect(option.directions).toBeDefined();
       expect(option.distance).toBeGreaterThan(0);
       expect(option.duration).toBeGreaterThan(0);
-      expect(option.waypoints.length).toBeLessThanOrEqual(10);
+      expect(option.waypoints.length).toBeLessThanOrEqual(9);
       option.waypoints.forEach(wp => {
         expect(wp.coordinates).toBeDefined();
         expect(wp.checked).toBe(true);
@@ -136,7 +141,7 @@ describe('pathToWaypoints', () => {
 
     const waypoints = pathToWaypoints(path, profile);
     expect(waypoints.length).toBeGreaterThan(0);
-    expect(waypoints.length).toBeLessThanOrEqual(10);
+    expect(waypoints.length).toBeLessThanOrEqual(9);
 
     // Every pin coordinate must be an actual vertex of the path geometry.
     const pathVertices = new Set(
@@ -145,5 +150,59 @@ describe('pathToWaypoints', () => {
     waypoints.forEach(wp => {
       expect(pathVertices.has(`${wp.coordinates!.lat},${wp.coordinates!.lon}`)).toBe(true);
     });
+  });
+
+  test('anchors pins on high-value twisty secondary mid-segments, not uniform primary spacing', () => {
+    const osm = buildScenicMiddleCorridor();
+    const graph = buildRoadGraph(osm);
+    const profile = ROUTE_PROFILES[0];
+    // Corridor terminals: westmost node 1, eastmost node 210
+    const path = findBestPath(graph, 1, 210, profile)!;
+    expect(path).toBeDefined();
+    expect(path.totalLengthMeters).toBeGreaterThan(20000);
+
+    const waypoints = pathToWaypoints(path, profile);
+    expect(waypoints.length).toBeGreaterThan(0);
+    expect(waypoints.length).toBeLessThanOrEqual(9);
+
+    const canyonPins = waypoints.filter(wp => wp.location === 'Canyon Road');
+    const primaryPins = waypoints.filter(
+      wp => wp.location === 'Primary Approach' || wp.location === 'Primary Exit'
+    );
+
+    // Majority of pins should glue Google Maps onto the canyon road.
+    expect(canyonPins.length).toBeGreaterThan(primaryPins.length);
+    expect(canyonPins.length).toBeGreaterThanOrEqual(Math.ceil(waypoints.length / 2));
+
+    // Pins should not sit on edge endpoints (ambiguous intersections).
+    const junctionKeys = new Set<string>();
+    path.edges.forEach(edge => {
+      const first = edge.geometry[0];
+      const last = edge.geometry[edge.geometry.length - 1];
+      junctionKeys.add(`${first.lat},${first.lon}`);
+      junctionKeys.add(`${last.lat},${last.lon}`);
+    });
+    canyonPins.forEach(wp => {
+      const key = `${wp.coordinates!.lat},${wp.coordinates!.lon}`;
+      expect(junctionKeys.has(key)).toBe(false);
+    });
+
+    // Ordered along the drive (share URL order matters).
+    for (let i = 1; i < waypoints.length; i++) {
+      // Rough monotonicity via lon for this west→east corridor.
+      expect(waypoints[i].coordinates!.lon).toBeGreaterThan(waypoints[i - 1].coordinates!.lon);
+    }
+  });
+
+  test('keeps pins separated enough for Google Maps to stay on-route', () => {
+    const osm = buildScenicMiddleCorridor();
+    const graph = buildRoadGraph(osm);
+    const path = findBestPath(graph, 1, 210, ROUTE_PROFILES[0])!;
+    const waypoints = pathToWaypoints(path, ROUTE_PROFILES[0]);
+
+    for (let i = 1; i < waypoints.length; i++) {
+      const gap = calculateDistance(waypoints[i - 1].coordinates!, waypoints[i].coordinates!);
+      expect(gap).toBeGreaterThan(1500);
+    }
   });
 });

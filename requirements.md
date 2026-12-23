@@ -65,6 +65,28 @@ A web application that helps users plan and share scenic canyon drives with frie
 - Lint: ESLint (flat config)
 - CI: GitHub Actions (`.github/workflows/ci.yml`) runs `npm ci`, `lint`, `test`, and `build` on pushes/PRs to `main` (Node 22)
 
+## Scenic Routing & Google Maps Share Links (current)
+
+Gold-standard San Diego corridor used for tuning: Hooley's Public House
+(Jamacha Rd) → Lyons Valley Rd → Japatul Valley Rd → Sunrise Hwy (S1) or
+CA-79 → Julian → CA-78 → Wynola Rd.
+
+Requirements that drive the graph router and share-URL pins:
+1. **Paved-only / no-dirt**: hard-exclude unpaved surfaces and `<2` lanes from
+   the road graph (OSM metadata only — never street names).
+2. **Prefer canyon classes**: secondary / tertiary / unclassified with high
+   geometry-derived twistiness; 2-lane and 45–65 mph get soft cost discounts.
+3. **Wide Overpass bbox**: scenic padding must cover bowed mountain corridors
+   (Sunrise Hwy east of the start→end chord), not just a tight chord buffer.
+4. **Google Maps pin budget**: at most **9** intermediate waypoints in the
+   share URL. Place them strategically mid-segment on the highest-value twisty
+   roads (avoiding ambiguous junctions) so Maps does not reroute onto I-8 /
+   CA-94 / CA-78 between pins.
+5. **No retracing**: Dijkstra never revisits a node, so out-and-backs are
+   impossible by construction; loops that do not retrace are allowed.
+6. **Offline-safe tests**: router scoring and waypoint placement covered by
+   synthetic / fixture tests in CI (no live Overpass or Google required).
+
 ## Development Phases
 1. Basic route planning and map integration
 2. QR code generation and sharing

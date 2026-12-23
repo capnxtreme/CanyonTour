@@ -1,4 +1,4 @@
-import { geocodeLocation } from '../googleMapsService';
+import { geocodeLocation, getEnhancedRouteBoundingBoxFromCoords } from '../googleMapsService';
 
 // Mock fetch
 global.fetch = vi.fn();
@@ -11,6 +11,27 @@ describe('googleMapsService', () => {
 
   afterEach(() => {
     vi.unstubAllEnvs();
+  });
+
+  describe('getEnhancedRouteBoundingBoxFromCoords', () => {
+    it('uses wide scenic padding so canyon detours like Sunrise Hwy stay in-bounds', async () => {
+      // Hooley's → Wynola chord (~48 km). Old 20% / 20 km cap truncated Sunrise Hwy.
+      const start = { lat: 32.7435, lon: -116.9355 };
+      const end = { lat: 33.0985, lon: -116.6445 };
+      const bbox = await getEnhancedRouteBoundingBoxFromCoords(start, end);
+      expect(bbox).toBeTruthy();
+      const [minLat, minLon, maxLat, maxLon] = bbox!.split(',').map(Number);
+
+      // Sunrise Highway near Mt. Laguna sits around lon -116.42 / lat 32.89.
+      expect(minLon).toBeLessThan(-116.42);
+      expect(maxLon).toBeGreaterThan(-116.42);
+      expect(minLat).toBeLessThan(32.7);
+      expect(maxLat).toBeGreaterThan(33.05);
+
+      // Buffer should be well above the old 9.6 km (20% of 48 km) value.
+      const latBufferKm = (maxLat - Math.max(start.lat, end.lat)) * 111.32;
+      expect(latBufferKm).toBeGreaterThan(15);
+    });
   });
 
   describe('geocodeLocation', () => {

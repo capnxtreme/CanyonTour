@@ -33,11 +33,12 @@ export const ROUTE_PROFILES: RouteProfile[] = [
   {
     name: 'Twisty Explorer',
     description: 'Maximizes curvy 2-lane secondary roads, accepting longer detours.',
-    // Strong curvature discount + heavy straight-road penalty so this profile
-    // will take a longer corridor when a twistier one exists.
+    // Strong curvature discount + straight-road penalty so this profile will
+    // take a longer corridor when a twistier one exists. Tertiary is close to
+    // secondary so Wynola-class canyon roads compete with the highway.
     twistinessWeight: 0.7,
-    highwayMultipliers: { secondary: 0.5, tertiary: 0.65, unclassified: 0.8, residential: 1.6, primary: 1.35 },
-    straightPenalty: 1.6,
+    highwayMultipliers: { secondary: 0.48, tertiary: 0.55, unclassified: 0.75, residential: 1.6, primary: 1.35 },
+    straightPenalty: 1.45,
     idealSpeedMultiplier: 0.8,
     twoLaneMultiplier: 0.85,
   },
@@ -45,7 +46,7 @@ export const ROUTE_PROFILES: RouteProfile[] = [
     name: 'Balanced Scenic',
     description: 'Prefers scenic roads with a moderate detour budget.',
     twistinessWeight: 0.4,
-    highwayMultipliers: { secondary: 0.75, tertiary: 0.85, unclassified: 0.95, residential: 1.25, primary: 1.05 },
+    highwayMultipliers: { secondary: 0.72, tertiary: 0.78, unclassified: 0.9, residential: 1.25, primary: 1.05 },
     straightPenalty: 1.2,
     idealSpeedMultiplier: 0.9,
     twoLaneMultiplier: 0.92,
@@ -72,13 +73,19 @@ export interface GraphPath {
   averageTwistiness: number;
 }
 
+/** Short edges are junction stubs — twistiness is unreliable, so skip straight penalty. */
+const MIN_STRAIGHT_PENALTY_LENGTH_METERS = 500;
+
 export function edgeCost(edge: GraphEdge, profile: RouteProfile, edgePenalties?: Map<string, number>): number {
   let multiplier = profile.highwayMultipliers[edge.highway] ?? 1.2;
 
   const twistinessFactor = Math.min(edge.twistiness, 4) / 4; // 0..1
   multiplier *= 1 - profile.twistinessWeight * twistinessFactor;
 
-  if (edge.twistiness < 0.3) {
+  // Only penalize sustained straight stretches. Short junction stubs on an
+  // otherwise twisty secondary (e.g. Lyons Valley Rd) used to accumulate so
+  // much straightPenalty that Twisty Explorer preferred parallel corridors.
+  if (edge.twistiness < 0.3 && edge.lengthMeters >= MIN_STRAIGHT_PENALTY_LENGTH_METERS) {
     multiplier *= profile.straightPenalty;
   }
 

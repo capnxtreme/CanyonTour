@@ -76,7 +76,10 @@ export const getEnhancedRouteBoundingBoxFromCoords = async (startCoords: { lat: 
       const directDistanceKm = calculateDistance(startCoords, endCoords) / 1000;
       console.log('  - Direct route distance:', directDistanceKm.toFixed(2), 'km');
       
-      const buffer = Math.min(Math.max(directDistanceKm * 0.2, 5), 20); // 20% of distance, min 5km, max 20km
+      // Scenic canyon corridors (e.g. Lyons Valley → Sunrise Hwy → Wynola) bow
+      // well off the start→end chord. A tight 20% / 20 km cap truncated Sunrise
+      // Highway for Hooley's→Wynola; use a wider scenic padding instead.
+      const buffer = Math.min(Math.max(directDistanceKm * 0.45, 15), 40);
       console.log('  - Using buffer distance:', buffer.toFixed(2), 'km');
       
       const latBuffer = buffer / 111.32;

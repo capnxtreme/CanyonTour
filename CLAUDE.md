@@ -64,9 +64,11 @@ The app's main feature is a topology-based routing engine over OSM data:
   than their physical length; undesirable ones cost more. Because Dijkstra
   never revisits a node, retracing steps is impossible by construction.
 - **`graphRouteGenerator.ts`** - Orchestrator: builds the graph, runs the
-  route profiles (plus an edge-penalized alternative), emits evenly spaced
-  pin waypoints along each chosen path so Google Maps follows the selected
-  roads, and fetches real directions per option.
+  route profiles (plus an edge-penalized alternative), emits strategic
+  mid-segment pin waypoints on the highest-value twisty secondary/tertiary
+  roads (Google Maps 9-waypoint share-URL cap) so Maps follows the selected
+  canyon corridors instead of snapping back to highways, and fetches real
+  directions per option.
 - **`geoUtils.ts`** - Geographic calculations and utilities
 - **`routeAnalysis.ts`** - Validates Google-returned geometry for
   out-and-back patterns (Google can still deviate between pins)
@@ -168,13 +170,18 @@ interface RouteOption {
 ## Important Implementation Notes
 
 ### Route Generation Quality Controls
-- Maximum 10 pin waypoints per route (Google Maps limit headroom); one pin
-  per ~6 km of path keeps Google glued to the selected roads
+- Maximum 9 pin waypoints per route (Google Maps share-URL intermediate cap)
+- Pins prefer mid-segment anchors on high-twistiness secondary / tertiary /
+  unclassified roads (not uniform spacing on primary connectors); long scenic
+  stretches get multiple pins; minimum ~2.5 km separation
 - Pins are never placed within 1.5 km of start/end (Google handles approach)
+- Overpass bbox uses wide scenic padding (45% of chord, 15–40 km) so bowed
+  corridors like Lyons Valley → Sunrise Hwy stay inside the fetch
 - Endpoints snap per connected component (minimizing combined snap distance)
   so a nearby disconnected road island can never break routing
 - Start/end must snap to the road graph within 30 km or generation aborts
-- Route options that overlap >95% with an existing option are deduplicated
+- Route options that overlap >90% with an existing option are deduplicated
+  (Most Direct is always kept as a baseline)
 
 ### Determinism
 - No randomness anywhere in routing: identical inputs give identical routes,

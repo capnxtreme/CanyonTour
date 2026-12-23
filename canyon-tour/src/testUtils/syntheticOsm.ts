@@ -155,3 +155,89 @@ export function buildSyntheticNetworkWithAlternatives(): { elements: any[] } {
 
   return { elements };
 }
+
+/**
+ * Long corridor used to validate Google Maps pin placement:
+ * boring primary connectors sandwich a high-twistiness secondary canyon
+ * road. Strategic pins should anchor the secondary mid-segment rather than
+ * landing on the primary approaches.
+ *
+ * Layout (west → east), ~36 km total:
+ *   Primary Approach (nodes 1 → … → 11)
+ *   Canyon Road      (nodes 11 → … → 20)  zigzag secondary
+ *   Primary Exit     (nodes 20 → … → 210)
+ */
+export function buildScenicMiddleCorridor(): { elements: any[] } {
+  const elements: any[] = [];
+  const addNode = (id: number, lat: number, lon: number) => {
+    elements.push({ type: 'node', id, lat, lon });
+  };
+
+  // ~0.01° lon ≈ 1.0 km at this latitude; ~36 steps ≈ 36 km.
+  const westLon = -117.0;
+  const step = 0.01;
+  const baseLat = 32.75;
+
+  const approachIds: number[] = [];
+  for (let i = 0; i <= 10; i++) {
+    const id = 1 + i;
+    addNode(id, baseLat, westLon + step * i);
+    approachIds.push(id);
+  }
+  elements.push({
+    type: 'way',
+    id: 5001,
+    nodes: approachIds,
+    tags: {
+      highway: 'primary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '55 mph',
+      name: 'Primary Approach',
+    },
+  });
+
+  const canyonIds: number[] = [11]; // shared with approach end
+  for (let i = 1; i <= 14; i++) {
+    const id = 100 + i;
+    const lat = baseLat + (i % 2 === 1 ? 0.012 : 0);
+    addNode(id, lat, westLon + step * (10 + i));
+    canyonIds.push(id);
+  }
+  const canyonEndId = 20;
+  addNode(canyonEndId, baseLat, westLon + step * 25);
+  canyonIds.push(canyonEndId);
+  elements.push({
+    type: 'way',
+    id: 5002,
+    nodes: canyonIds,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '45 mph',
+      name: 'Canyon Road',
+    },
+  });
+
+  const exitIds: number[] = [canyonEndId];
+  for (let i = 1; i <= 10; i++) {
+    const id = 200 + i;
+    addNode(id, baseLat, westLon + step * (25 + i));
+    exitIds.push(id);
+  }
+  elements.push({
+    type: 'way',
+    id: 5003,
+    nodes: exitIds,
+    tags: {
+      highway: 'primary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '55 mph',
+      name: 'Primary Exit',
+    },
+  });
+
+  return { elements };
+}

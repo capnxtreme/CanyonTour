@@ -57,12 +57,13 @@ A web application that helps users plan and share scenic canyon drives with frie
 - Traffic conditions
 
 ## Technical Stack
-- Frontend: React.js
-- Backend: Node.js/Express
-- Database: MongoDB
-- Maps: Google Maps API
-- QR Code: qrcode.js
+- Frontend: React 19 + TypeScript + Vite (app in `canyon-tour/`)
+- Maps: Google Maps API (optional; keyless mode supported)
+- QR Code: qrcode.react
 - Styling: Tailwind CSS
+- Testing: Vitest + Testing Library
+- Lint: ESLint (flat config)
+- CI: GitHub Actions (`.github/workflows/ci.yml`) runs `npm ci`, `lint`, `test`, and `build` on pushes/PRs to `main` (Node 22)
 
 ## Development Phases
 1. Basic route planning and map integration

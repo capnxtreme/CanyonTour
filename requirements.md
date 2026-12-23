@@ -79,9 +79,10 @@ Requirements that drive the graph router and share-URL pins:
 3. **Wide Overpass bbox**: scenic padding must cover bowed mountain corridors
    (Sunrise Hwy east of the start→end chord), not just a tight chord buffer.
 4. **Google Maps pin budget**: at most **9** intermediate waypoints in the
-   share URL. Place them strategically mid-segment on the highest-value twisty
-   roads (avoiding ambiguous junctions) so Maps does not reroute onto I-8 /
-   CA-94 / CA-78 between pins.
+   share URL. Place pins via **iterative fastest-path divergence anchoring**:
+   only add a mid-segment pin where a travel-time shortest path on the OSM
+   graph would skip the scenic corridor (avoiding ambiguous junctions). Use
+   fewer than 9 — including zero — when Google would already stay on-route.
 5. **No retracing**: Dijkstra never revisits a node, so out-and-backs are
    impossible by construction; loops that do not retrace are allowed.
 6. **Offline-safe tests**: router scoring and waypoint placement covered by

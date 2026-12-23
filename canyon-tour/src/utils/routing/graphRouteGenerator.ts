@@ -1,6 +1,15 @@
 import { Coordinates, RouteOption, SuggestedWaypoint } from '../../types';
-import { buildRoadGraph, snapEndpointsToSharedComponent, RoadGraph } from './roadGraph';
-import { findBestPath, pathOverlapFraction, parseMaxSpeedMph, GraphPath, ROUTE_PROFILES, RouteProfile } from './graphRouter';
+import { buildRoadGraph, snapEndpointsToSharedComponent, RoadGraph, GraphEdge } from './roadGraph';
+import {
+  findBestPath,
+  findFastestPath,
+  pathOverlapFraction,
+  parseMaxSpeedMph,
+  DEFAULT_SPEED_KMH,
+  GraphPath,
+  ROUTE_PROFILES,
+  RouteProfile,
+} from './graphRouter';
 import { calculateDistance, getStrategicRoutingDescription } from './geoUtils';
 import { getDirections, DirectionsOptions } from '../../services/googleMapsService';
 import { analyzeRouteForOutAndBack, calculateRouteContinuity } from './routeAnalysis';
@@ -11,8 +20,9 @@ import { analyzeRouteForOutAndBack, calculateRouteContinuity } from './routeAnal
  * 1. Build a topology road graph from raw Overpass data (shared node IDs).
  * 2. For each profile, run a cost-based shortest path where scenic roads
  *    are cheap and boring roads are expensive.
- * 3. Emit strategic pin waypoints along the chosen path so Google Maps is
- *    forced onto the twisty canyon roads (not back onto I-8 / CA-94 / CA-78).
+ * 3. Emit Google Maps pin waypoints via iterative fastest-path divergence
+ *    anchoring — only pin where a travel-time shortest path would skip our
+ *    scenic corridor (up to 9 intermediates).
  * 4. Fetch real directions per option and rank the results.
  */
 
@@ -22,21 +32,17 @@ const MAX_WAYPOINTS = 9;
 const ENDPOINT_CLEARANCE_METERS = 1500;
 /** Minimum spacing between pins so Google doesn't collapse neighboring stops. */
 const MIN_PIN_SEPARATION_METERS = 2500;
+/**
+ * Stop adding pins once the largest remaining skipped scenic stretch is below
+ * this twistiness-weighted length (meters * (1 + twistiness)).
+ */
+const SKIP_TOLERANCE_WEIGHTED_METERS = 1200;
 /** Snap-to-graph sanity limit: beyond this the OSM data doesn't cover the trip. */
 const MAX_SNAP_DISTANCE_METERS = 30000;
 /** Alternatives sharing more than this fraction of an existing route are dropped. */
 const MAX_OVERLAP_FRACTION = 0.7;
 /** Profile results sharing more than this of an existing path are treated as duplicates. */
 const PROFILE_DEDUP_OVERLAP = 0.9;
-
-/** Highway-class bonus for Google Maps pin value (not used in Dijkstra costs). */
-const PIN_HIGHWAY_BONUS: Record<string, number> = {
-  secondary: 1.6,
-  tertiary: 1.4,
-  unclassified: 1.2,
-  primary: 0.15,
-  residential: -0.4,
-};
 
 export async function generateScenicRouteOptions(
   osmData: { elements: any[] },
@@ -110,7 +116,7 @@ export async function generateScenicRouteOptions(
 
   const options: RouteOption[] = [];
   for (const { profile, path, nameSuffix } of paths) {
-    const waypoints = pathToWaypoints(path, profile);
+    const waypoints = pathToWaypoints(path, profile, graph);
     const waypointCoords = waypoints.map(wp => wp.coordinates!);
     const directions = await getDirections(start, end, waypointCoords, directionsOptions);
 
@@ -154,15 +160,6 @@ function rankRoute(option: RouteOption): number {
   return twistiness * 3 + continuity * 10;
 }
 
-/** Typical driving speeds (km/h) by OSM road class, used when maxspeed is untagged. */
-const DEFAULT_SPEED_KMH: Record<string, number> = {
-  primary: 90,
-  secondary: 75,
-  tertiary: 65,
-  unclassified: 55,
-  residential: 40,
-};
-
 /** Estimates driving time along a graph path from edge speed limits / road class. */
 export function estimatePathDurationMinutes(path: GraphPath): number {
   let minutes = 0;
@@ -194,32 +191,41 @@ export function pathToPolyline(path: GraphPath): { point: Coordinates; edgeIndex
   return polyline;
 }
 
-/** Scenic value used only for Google Maps pin selection (not Dijkstra). */
-export function scenicPinScore(edge: { twistiness: number; highway: string; lengthMeters: number }): number {
-  const classBonus = PIN_HIGHWAY_BONUS[edge.highway] ?? 0;
-  const lengthBonus = Math.min(edge.lengthMeters / 5000, 1.2);
-  return edge.twistiness + classBonus + lengthBonus;
+interface DivergencePin {
+  /** Index into path.edges for the edge we pinned mid-segment. */
+  edgeIndex: number;
+  /** Distance along the scenic polyline. */
+  distanceAlong: number;
+  polylineIndex: number;
+  /** Scenic-path node used as the Dijkstra anchor for this pin. */
+  anchorNodeId: number;
 }
 
-interface PinCandidate {
-  polylineIndex: number;
-  edgeIndex: number;
-  distanceAlong: number;
-  score: number;
+interface SkippedStretch {
+  edgeIndices: number[];
+  weightedLength: number;
+  rawLength: number;
 }
 
 /**
- * Picks strategic mid-segment pins on the highest-value twisty /
- * secondary / tertiary / unclassified roads so Google Maps share links
- * preserve canyon corridors instead of snapping back to highways.
+ * Places Google Maps waypoints only where a travel-time ("fastest") path on
+ * the OSM graph would diverge from our scenic route.
  *
- * Strategy:
- * 1. Score every path edge; propose an interior (non-junction) mid-point.
- * 2. Greedily take the best candidates with minimum spacing.
- * 3. Fill remaining budget with coverage pins in the largest gaps so long
- *    connectors still stay constrained.
+ * Algorithm:
+ * 1. Start with [origin, destination] (0 intermediate pins).
+ * 2. For each consecutive pin pair, compare fastest(A→B) vs the scenic subpath.
+ * 3. Find the largest skipped scenic stretch (twisty-weighted length).
+ * 4. Drop one mid-segment pin on that stretch (away from junctions).
+ * 5. Repeat until the fastest stitch follows the scenic route (within
+ *    tolerance) or we hit the 9-waypoint cap.
  */
-export function pathToWaypoints(path: GraphPath, profile: RouteProfile): SuggestedWaypoint[] {
+export function pathToWaypoints(
+  path: GraphPath,
+  profile: RouteProfile,
+  graph: RoadGraph
+): SuggestedWaypoint[] {
+  if (path.edges.length === 0 || path.nodeIds.length < 2) return [];
+
   const polyline = pathToPolyline(path);
   if (polyline.length < 2) return [];
 
@@ -232,93 +238,22 @@ export function pathToWaypoints(path: GraphPath, profile: RouteProfile): Suggest
   const totalLength = cumulative[cumulative.length - 1];
   if (totalLength === 0) return [];
 
-  const usableStart = ENDPOINT_CLEARANCE_METERS;
-  const usableEnd = totalLength - ENDPOINT_CLEARANCE_METERS;
-  if (usableEnd <= usableStart) return [];
-
-  // Target pin count: denser than before on long trips, hard-capped at 9.
-  const pinBudget = Math.min(MAX_WAYPOINTS, Math.max(1, Math.round(totalLength / 7000)));
-
   const edgeRanges = buildEdgeDistanceRanges(path, polyline, cumulative);
-  const candidates: PinCandidate[] = [];
+  const pins: DivergencePin[] = [];
 
-  edgeRanges.forEach((range, edgeIndex) => {
-    const edge = path.edges[edgeIndex];
-    if (edge.lengthMeters < 200) return;
-
-    const score = scenicPinScore(edge);
-    // Long scenic stretches (Lyons Valley, Wynola, Sunrise) get multiple
-    // mid-segment anchors; boring connectors get at most one coverage pin.
-    const pinsOnEdge =
-      score >= 2.5
-        ? Math.max(1, Math.round(edge.lengthMeters / 5000))
-        : score >= 1.5
-          ? Math.max(1, Math.round(edge.lengthMeters / 8000))
-          : 1;
-
-    for (let n = 1; n <= pinsOnEdge; n++) {
-      const fraction = n / (pinsOnEdge + 1);
-      const targetDistance = range.startDistance + (range.endDistance - range.startDistance) * fraction;
-      if (targetDistance < usableStart || targetDistance > usableEnd) continue;
-
-      const interiorIndex = pickInteriorVertex(polyline, cumulative, range, targetDistance);
-      if (interiorIndex === null) continue;
-
-      candidates.push({
-        polylineIndex: interiorIndex,
-        edgeIndex,
-        distanceAlong: cumulative[interiorIndex],
-        score,
-      });
+  while (pins.length < MAX_WAYPOINTS) {
+    const stretch = findLargestSkippedStretch(path, graph, pins);
+    if (!stretch || stretch.weightedLength < SKIP_TOLERANCE_WEIGHTED_METERS) {
+      break;
     }
-  });
 
-  // Prefer highest scenic value first; break ties by longer spacing from ends.
-  candidates.sort((a, b) => b.score - a.score || a.distanceAlong - b.distanceAlong);
-
-  const selected: PinCandidate[] = [];
-  const trySelect = (candidate: PinCandidate) => {
-    if (selected.some(s => Math.abs(s.distanceAlong - candidate.distanceAlong) < MIN_PIN_SEPARATION_METERS)) {
-      return false;
-    }
-    selected.push(candidate);
-    return true;
-  };
-
-  for (const candidate of candidates) {
-    if (selected.length >= pinBudget) break;
-    // Always prefer clearly scenic edges for the first slots.
-    if (candidate.score < 1.5 && selected.length >= Math.ceil(pinBudget * 0.6)) continue;
-    trySelect(candidate);
+    const pin = placePinOnStretch(path, polyline, cumulative, edgeRanges, stretch, pins, totalLength);
+    if (!pin) break;
+    pins.push(pin);
+    pins.sort((a, b) => a.distanceAlong - b.distanceAlong);
   }
 
-  // Coverage fill: place remaining pins in the largest gaps along the path.
-  while (selected.length < pinBudget) {
-    const gaps = findLargestGaps(selected, usableStart, usableEnd);
-    let placed = false;
-    for (const gap of gaps) {
-      const target = (gap.from + gap.to) / 2;
-      if (gap.to - gap.from < MIN_PIN_SEPARATION_METERS * 1.2) continue;
-      const fill = nearestCandidateOrVertex(
-        candidates,
-        selected,
-        polyline,
-        cumulative,
-        target,
-        usableStart,
-        usableEnd
-      );
-      if (fill && trySelect(fill)) {
-        placed = true;
-        break;
-      }
-    }
-    if (!placed) break;
-  }
-
-  selected.sort((a, b) => a.distanceAlong - b.distanceAlong);
-
-  return selected.map((pin, i) => {
+  return pins.map((pin, i) => {
     const edge = path.edges[pin.edgeIndex];
     const point = polyline[pin.polylineIndex].point;
     const roadName =
@@ -335,10 +270,154 @@ export function pathToWaypoints(path: GraphPath, profile: RouteProfile): Suggest
       coordinates: { lat: point.lat, lon: point.lon },
       roadType: edge.highway,
       twistiness: edge.twistiness,
-      strategicValue: scenicPinScore(edge),
+      strategicValue: stretchScore(edge),
       tags: edge.tags,
     };
   });
+}
+
+function stretchScore(edge: GraphEdge): number {
+  return edge.lengthMeters * (1 + edge.twistiness);
+}
+
+/**
+ * Among all consecutive anchor pairs, find the biggest contiguous scenic
+ * stretch that the travel-time path skips.
+ */
+function findLargestSkippedStretch(
+  path: GraphPath,
+  graph: RoadGraph,
+  pins: DivergencePin[]
+): SkippedStretch | null {
+  const anchors = buildAnchors(path, pins);
+  const alreadyPinned = new Set(pins.map(p => p.edgeIndex));
+  let best: SkippedStretch | null = null;
+
+  for (let i = 0; i < anchors.length - 1; i++) {
+    const from = anchors[i];
+    const to = anchors[i + 1];
+    if (from.nodeIndex >= to.nodeIndex) continue;
+
+    const scenicEdgeIndices: number[] = [];
+    for (let edgeIndex = from.nodeIndex; edgeIndex < to.nodeIndex; edgeIndex++) {
+      // Pins already force Google through these edges — don't re-count them.
+      if (!alreadyPinned.has(edgeIndex)) scenicEdgeIndices.push(edgeIndex);
+    }
+    if (scenicEdgeIndices.length === 0) continue;
+
+    const fastest = findFastestPath(graph, from.nodeId, to.nodeId);
+    if (!fastest) continue;
+
+    const fastestIds = new Set(fastest.edges.map(e => e.id));
+    const skippedFlags = scenicEdgeIndices.map(idx => !fastestIds.has(path.edges[idx].id));
+
+    // Contiguous runs of skipped scenic edges within this pair.
+    let runStart = -1;
+    for (let j = 0; j <= skippedFlags.length; j++) {
+      const skipping = j < skippedFlags.length && skippedFlags[j];
+      if (skipping && runStart === -1) runStart = j;
+      if (!skipping && runStart !== -1) {
+        const edgeIndices = scenicEdgeIndices.slice(runStart, j);
+        const candidate = scoreStretch(path, edgeIndices);
+        if (!best || candidate.weightedLength > best.weightedLength) {
+          best = candidate;
+        }
+        runStart = -1;
+      }
+    }
+  }
+
+  return best;
+}
+
+function scoreStretch(path: GraphPath, edgeIndices: number[]): SkippedStretch {
+  let rawLength = 0;
+  let weightedLength = 0;
+  for (const idx of edgeIndices) {
+    const edge = path.edges[idx];
+    rawLength += edge.lengthMeters;
+    weightedLength += stretchScore(edge);
+  }
+  return { edgeIndices, weightedLength, rawLength };
+}
+
+interface PathAnchor {
+  /** Index into path.nodeIds / path.edges boundary. */
+  nodeIndex: number;
+  nodeId: number;
+  distanceAlong: number;
+}
+
+function buildAnchors(path: GraphPath, pins: DivergencePin[]): PathAnchor[] {
+  const start: PathAnchor = {
+    nodeIndex: 0,
+    nodeId: path.nodeIds[0],
+    distanceAlong: 0,
+  };
+  const end: PathAnchor = {
+    nodeIndex: path.edges.length,
+    nodeId: path.nodeIds[path.nodeIds.length - 1],
+    distanceAlong: Infinity,
+  };
+
+  const pinAnchors: PathAnchor[] = pins.map(pin => ({
+    nodeIndex: pin.edgeIndex + 1, // node at the end of the pinned edge
+    nodeId: pin.anchorNodeId,
+    distanceAlong: pin.distanceAlong,
+  }));
+
+  return [start, ...pinAnchors.sort((a, b) => a.distanceAlong - b.distanceAlong), end];
+}
+
+function placePinOnStretch(
+  path: GraphPath,
+  polyline: { point: Coordinates; edgeIndex: number }[],
+  cumulative: number[],
+  edgeRanges: EdgeDistanceRange[],
+  stretch: SkippedStretch,
+  existing: DivergencePin[],
+  totalLength: number
+): DivergencePin | null {
+  // Prefer the highest-scoring individual edge in the stretch (usually the
+  // longest / twistiest mid-segment), then fall back across the run.
+  const ranked = [...stretch.edgeIndices].sort(
+    (a, b) => stretchScore(path.edges[b]) - stretchScore(path.edges[a])
+  );
+
+  for (const edgeIndex of ranked) {
+    const range = edgeRanges[edgeIndex];
+    if (!range || range.startIndex < 0) continue;
+
+    const midDistance = (range.startDistance + range.endDistance) / 2;
+    if (
+      midDistance < ENDPOINT_CLEARANCE_METERS ||
+      totalLength - midDistance < ENDPOINT_CLEARANCE_METERS
+    ) {
+      continue;
+    }
+    if (existing.some(p => Math.abs(p.distanceAlong - midDistance) < MIN_PIN_SEPARATION_METERS)) {
+      continue;
+    }
+
+    const interiorIndex = pickInteriorVertex(polyline, cumulative, range, midDistance);
+    if (interiorIndex === null) continue;
+
+    // Anchor Dijkstra at the scenic-path node at the far end of this edge so
+    // subsequent pairs split cleanly around the forced corridor.
+    const entryNode = path.nodeIds[edgeIndex];
+    const exitNode = path.nodeIds[edgeIndex + 1];
+    const edge = path.edges[edgeIndex];
+    const anchorNodeId = edge.from === entryNode || edge.to === exitNode ? exitNode : entryNode;
+
+    return {
+      edgeIndex,
+      distanceAlong: cumulative[interiorIndex],
+      polylineIndex: interiorIndex,
+      anchorNodeId,
+    };
+  }
+
+  return null;
 }
 
 interface EdgeDistanceRange {
@@ -397,70 +476,9 @@ function pickInteriorVertex(
       bestIndex = i;
     }
   }
-  // Guard: still reject if somehow we landed on a shared junction index.
   if (bestIndex === range.startIndex || bestIndex === range.endIndex) return null;
   void polyline;
   return bestIndex;
-}
-
-function findLargestGaps(
-  selected: PinCandidate[],
-  usableStart: number,
-  usableEnd: number
-): { from: number; to: number }[] {
-  const points = [usableStart, ...selected.map(s => s.distanceAlong).sort((a, b) => a - b), usableEnd];
-  const gaps: { from: number; to: number }[] = [];
-  for (let i = 0; i < points.length - 1; i++) {
-    gaps.push({ from: points[i], to: points[i + 1] });
-  }
-  return gaps.sort((a, b) => b.to - b.from - (a.to - a.from));
-}
-
-function nearestCandidateOrVertex(
-  candidates: PinCandidate[],
-  selected: PinCandidate[],
-  polyline: { point: Coordinates; edgeIndex: number }[],
-  cumulative: number[],
-  target: number,
-  usableStart: number,
-  usableEnd: number
-): PinCandidate | null {
-  const isFarEnough = (distanceAlong: number) =>
-    selected.every(s => Math.abs(s.distanceAlong - distanceAlong) >= MIN_PIN_SEPARATION_METERS);
-
-  const fromPool = candidates
-    .filter(
-      c =>
-        c.distanceAlong >= usableStart &&
-        c.distanceAlong <= usableEnd &&
-        isFarEnough(c.distanceAlong)
-    )
-    .sort((a, b) => Math.abs(a.distanceAlong - target) - Math.abs(b.distanceAlong - target))[0];
-  if (fromPool) return { ...fromPool };
-
-  // Fall back to a polyline vertex near the gap midpoint (still on the path).
-  let index = cumulative.findIndex(d => d >= target);
-  if (index === -1) index = polyline.length - 1;
-  if (index <= 0) index = 1;
-  if (index >= polyline.length - 1) index = polyline.length - 2;
-  if (index < 0) return null;
-
-  // Search nearby vertices for one that respects separation.
-  for (let radius = 0; radius < polyline.length; radius++) {
-    for (const candidateIndex of [index - radius, index + radius]) {
-      if (candidateIndex <= 0 || candidateIndex >= polyline.length - 1) continue;
-      const distanceAlong = cumulative[candidateIndex];
-      if (distanceAlong < usableStart || distanceAlong > usableEnd) continue;
-      if (!isFarEnough(distanceAlong)) continue;
-      return {
-        polylineIndex: candidateIndex,
-        edgeIndex: polyline[candidateIndex].edgeIndex,
-        distanceAlong,
-        score: 0,
-      };
-    }
-  }
-  return null;
 }
 
 export type { RoadGraph };

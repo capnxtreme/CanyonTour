@@ -1,5 +1,6 @@
-import { edgeCost, ROUTE_PROFILES } from './graphRouter';
-import { GraphEdge } from './roadGraph';
+import { edgeCost, findFastestPath, ROUTE_PROFILES } from './graphRouter';
+import { buildRoadGraph, GraphEdge } from './roadGraph';
+import { buildScenicWithHighwayBypass, NODE_A_ID, NODE_B_ID } from '../../testUtils/syntheticOsm';
 
 function makeEdge(overrides: Partial<GraphEdge> & Pick<GraphEdge, 'twistiness' | 'lengthMeters' | 'highway'>): GraphEdge {
   return {
@@ -71,5 +72,14 @@ describe('edgeCost', () => {
     });
 
     expect(edgeCost(tertiary, twisty)).toBeLessThan(edgeCost(primary, twisty));
+  });
+});
+
+describe('findFastestPath', () => {
+  test('prefers the faster highway over a slower scenic canyon', () => {
+    const graph = buildRoadGraph(buildScenicWithHighwayBypass());
+    const fastest = findFastestPath(graph, NODE_A_ID, NODE_B_ID)!;
+    expect(fastest).toBeDefined();
+    expect(fastest.edges.every(e => e.tags.name === 'Express Highway')).toBe(true);
   });
 });

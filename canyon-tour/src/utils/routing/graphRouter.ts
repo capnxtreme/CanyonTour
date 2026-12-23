@@ -119,6 +119,27 @@ export function parseMaxSpeedMph(maxspeed: unknown): number | null {
   return /mph/i.test(maxspeed) ? value : value * 0.621371;
 }
 
+/** Typical driving speeds (km/h) by OSM road class when maxspeed is untagged. */
+export const DEFAULT_SPEED_KMH: Record<string, number> = {
+  primary: 90,
+  secondary: 75,
+  tertiary: 65,
+  unclassified: 55,
+  residential: 40,
+  primary_link: 70,
+  secondary_link: 60,
+  tertiary_link: 50,
+};
+
+/** Estimated free-flow travel time for an edge (Google-Maps-like "fastest"). */
+export function edgeTravelTimeSeconds(edge: GraphEdge): number {
+  const taggedMph = parseMaxSpeedMph(edge.tags.maxspeed);
+  const speedKmh =
+    taggedMph !== null ? taggedMph * 1.60934 : DEFAULT_SPEED_KMH[edge.highway] ?? 55;
+  const safeKmh = Math.max(speedKmh, 5);
+  return (edge.lengthMeters / 1000 / safeKmh) * 3600;
+}
+
 interface QueueEntry {
   nodeId: number;
   cost: number;
@@ -164,6 +185,41 @@ class MinHeap {
   }
 }
 
+function reconstructPath(
+  graph: RoadGraph,
+  startNodeId: number,
+  endNodeId: number,
+  previous: Map<number, { nodeId: number; edgeId: string }>
+): GraphPath | null {
+  if (!previous.has(endNodeId) && startNodeId !== endNodeId) {
+    return null;
+  }
+
+  const edges: GraphEdge[] = [];
+  const nodeIds: number[] = [endNodeId];
+  let cursor = endNodeId;
+  while (cursor !== startNodeId) {
+    const step = previous.get(cursor);
+    if (!step) return null;
+    edges.unshift(graph.edges.get(step.edgeId)!);
+    nodeIds.unshift(step.nodeId);
+    cursor = step.nodeId;
+  }
+
+  const totalLengthMeters = edges.reduce((sum, edge) => sum + edge.lengthMeters, 0);
+  const weightedTwistiness = edges.reduce(
+    (sum, edge) => sum + edge.twistiness * edge.lengthMeters,
+    0
+  );
+
+  return {
+    edges,
+    nodeIds,
+    totalLengthMeters,
+    averageTwistiness: totalLengthMeters > 0 ? weightedTwistiness / totalLengthMeters : 0,
+  };
+}
+
 /**
  * Dijkstra shortest-cost path between two graph nodes under a profile.
  * Returns null when start and end are not connected.
@@ -206,34 +262,51 @@ export function findBestPath(
     }
   }
 
-  if (!previous.has(endNodeId) && startNodeId !== endNodeId) {
-    return null;
+  return reconstructPath(graph, startNodeId, endNodeId, previous);
+}
+
+/**
+ * Dijkstra shortest *travel-time* path — approximates Google Maps' default
+ * "fastest route" using OSM maxspeed / highway-class speeds (not scenic weights).
+ */
+export function findFastestPath(
+  graph: RoadGraph,
+  startNodeId: number,
+  endNodeId: number
+): GraphPath | null {
+  if (startNodeId === endNodeId) {
+    return { edges: [], nodeIds: [startNodeId], totalLengthMeters: 0, averageTwistiness: 0 };
   }
 
-  // Reconstruct path from end to start.
-  const edges: GraphEdge[] = [];
-  const nodeIds: number[] = [endNodeId];
-  let cursor = endNodeId;
-  while (cursor !== startNodeId) {
-    const step = previous.get(cursor);
-    if (!step) return null;
-    edges.unshift(graph.edges.get(step.edgeId)!);
-    nodeIds.unshift(step.nodeId);
-    cursor = step.nodeId;
+  const distances = new Map<number, number>();
+  const previous = new Map<number, { nodeId: number; edgeId: string }>();
+  const settled = new Set<number>();
+  const heap = new MinHeap();
+
+  distances.set(startNodeId, 0);
+  heap.push({ nodeId: startNodeId, cost: 0 });
+
+  while (heap.size > 0) {
+    const current = heap.pop()!;
+    if (settled.has(current.nodeId)) continue;
+    settled.add(current.nodeId);
+
+    if (current.nodeId === endNodeId) break;
+
+    const neighbors = graph.adjacency.get(current.nodeId) || [];
+    for (const { edgeId, neighbor } of neighbors) {
+      if (settled.has(neighbor)) continue;
+      const edge = graph.edges.get(edgeId)!;
+      const cost = current.cost + edgeTravelTimeSeconds(edge);
+      if (cost < (distances.get(neighbor) ?? Infinity)) {
+        distances.set(neighbor, cost);
+        previous.set(neighbor, { nodeId: current.nodeId, edgeId });
+        heap.push({ nodeId: neighbor, cost });
+      }
+    }
   }
 
-  const totalLengthMeters = edges.reduce((sum, edge) => sum + edge.lengthMeters, 0);
-  const weightedTwistiness = edges.reduce(
-    (sum, edge) => sum + edge.twistiness * edge.lengthMeters,
-    0
-  );
-
-  return {
-    edges,
-    nodeIds,
-    totalLengthMeters,
-    averageTwistiness: totalLengthMeters > 0 ? weightedTwistiness / totalLengthMeters : 0,
-  };
+  return reconstructPath(graph, startNodeId, endNodeId, previous);
 }
 
 /**

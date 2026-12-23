@@ -1,15 +1,17 @@
 import { generateScenicRouteOptions, pathToWaypoints } from './graphRouteGenerator';
 import { buildRoadGraph } from './roadGraph';
-import { findBestPath, ROUTE_PROFILES } from './graphRouter';
+import { findBestPath, findFastestPath, ROUTE_PROFILES } from './graphRouter';
 import { Coordinates } from '../../types';
 import { getDirections } from '../../services/googleMapsService';
 import { makeMockDirectionsResult } from '../../testUtils/mockDirections';
 import {
   buildSyntheticNetwork,
   buildSyntheticNetworkWithAlternatives,
-  buildScenicMiddleCorridor,
+  buildSingleCorridorNetwork,
+  buildScenicWithHighwayBypass,
+  NODE_A_ID,
+  NODE_B_ID,
 } from '../../testUtils/syntheticOsm';
-import { calculateDistance } from './geoUtils';
 
 vi.mock('../../services/googleMapsService', () => ({
   getDirections: vi.fn(),
@@ -41,6 +43,7 @@ describe('generateScenicRouteOptions', () => {
     const scenic = options.find(o => o.name === 'Twisty Explorer')!;
     expect(scenic).toBeDefined();
     expect(scenic.totalTwistiness).toBeGreaterThan(2);
+    // Divergence pins (if any) land on the scenic road Google would skip.
     scenic.waypoints.forEach(wp => {
       expect(wp.location).toBe('Twisty Road');
     });
@@ -88,7 +91,6 @@ describe('generateScenicRouteOptions', () => {
       // Estimates come from the graph path itself.
       expect(option.distance).toBeGreaterThan(5);
       expect(option.duration).toBeGreaterThan(0);
-      expect(option.waypoints.length).toBeGreaterThan(0);
       expect(option.pathGeometry?.length).toBeGreaterThan(1);
     });
   });
@@ -133,17 +135,62 @@ describe('generateScenicRouteOptions', () => {
   });
 });
 
-describe('pathToWaypoints', () => {
-  test('pins lie on the selected path with endpoint clearance', () => {
-    const graph = buildRoadGraph(buildSyntheticNetwork());
+describe('pathToWaypoints (fastest-path divergence anchoring)', () => {
+  test('uses zero waypoints when the scenic route is already the fastest path', () => {
+    const osm = buildSingleCorridorNetwork();
+    const graph = buildRoadGraph(osm);
     const profile = ROUTE_PROFILES[0];
-    const path = findBestPath(graph, 1, 2, profile)!;
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, profile)!;
+    expect(path).toBeDefined();
 
-    const waypoints = pathToWaypoints(path, profile);
+    const fastest = findFastestPath(graph, NODE_A_ID, NODE_B_ID)!;
+    expect(fastest.edges.map(e => e.id)).toEqual(path.edges.map(e => e.id));
+
+    const waypoints = pathToWaypoints(path, profile, graph);
+    expect(waypoints).toEqual([]);
+  });
+
+  test('places its waypoint on the bypassed scenic road, not the fast highway', () => {
+    const osm = buildScenicWithHighwayBypass();
+    const graph = buildRoadGraph(osm);
+    const profile = ROUTE_PROFILES[0];
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, profile)!;
+    expect(path).toBeDefined();
+
+    // Scenic choice uses Canyon Road; fastest uses Express Highway.
+    expect(path.edges.some(e => e.tags.name === 'Canyon Road')).toBe(true);
+    const fastest = findFastestPath(graph, NODE_A_ID, NODE_B_ID)!;
+    expect(fastest.edges.some(e => e.tags.name === 'Express Highway')).toBe(true);
+    expect(fastest.edges.some(e => e.tags.name === 'Canyon Road')).toBe(false);
+
+    const waypoints = pathToWaypoints(path, profile, graph);
     expect(waypoints.length).toBeGreaterThan(0);
     expect(waypoints.length).toBeLessThanOrEqual(9);
+    expect(waypoints.every(wp => wp.location === 'Canyon Road')).toBe(true);
+    expect(waypoints.some(wp => wp.location === 'Express Highway')).toBe(false);
 
-    // Every pin coordinate must be an actual vertex of the path geometry.
+    // Mid-segment: not on edge endpoints (ambiguous junctions).
+    const junctionKeys = new Set<string>();
+    path.edges.forEach(edge => {
+      const first = edge.geometry[0];
+      const last = edge.geometry[edge.geometry.length - 1];
+      junctionKeys.add(`${first.lat},${first.lon}`);
+      junctionKeys.add(`${last.lat},${last.lon}`);
+    });
+    waypoints.forEach(wp => {
+      const key = `${wp.coordinates!.lat},${wp.coordinates!.lon}`;
+      expect(junctionKeys.has(key)).toBe(false);
+    });
+  });
+
+  test('pins lie on the selected path', () => {
+    const graph = buildRoadGraph(buildSyntheticNetwork());
+    const profile = ROUTE_PROFILES[0];
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, profile)!;
+
+    const waypoints = pathToWaypoints(path, profile, graph);
+    expect(waypoints.length).toBeLessThanOrEqual(9);
+
     const pathVertices = new Set(
       path.edges.flatMap(edge => edge.geometry.map(p => `${p.lat},${p.lon}`))
     );
@@ -152,57 +199,14 @@ describe('pathToWaypoints', () => {
     });
   });
 
-  test('anchors pins on high-value twisty secondary mid-segments, not uniform primary spacing', () => {
-    const osm = buildScenicMiddleCorridor();
+  test('does not waste the full 9-pin budget when a single anchor suffices', () => {
+    const osm = buildScenicWithHighwayBypass();
     const graph = buildRoadGraph(osm);
-    const profile = ROUTE_PROFILES[0];
-    // Corridor terminals: westmost node 1, eastmost node 210
-    const path = findBestPath(graph, 1, 210, profile)!;
-    expect(path).toBeDefined();
-    expect(path.totalLengthMeters).toBeGreaterThan(20000);
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, ROUTE_PROFILES[0])!;
+    const waypoints = pathToWaypoints(path, ROUTE_PROFILES[0], graph);
 
-    const waypoints = pathToWaypoints(path, profile);
+    // One canyon corridor vs one highway shortcut → a small number of pins.
     expect(waypoints.length).toBeGreaterThan(0);
-    expect(waypoints.length).toBeLessThanOrEqual(9);
-
-    const canyonPins = waypoints.filter(wp => wp.location === 'Canyon Road');
-    const primaryPins = waypoints.filter(
-      wp => wp.location === 'Primary Approach' || wp.location === 'Primary Exit'
-    );
-
-    // Majority of pins should glue Google Maps onto the canyon road.
-    expect(canyonPins.length).toBeGreaterThan(primaryPins.length);
-    expect(canyonPins.length).toBeGreaterThanOrEqual(Math.ceil(waypoints.length / 2));
-
-    // Pins should not sit on edge endpoints (ambiguous intersections).
-    const junctionKeys = new Set<string>();
-    path.edges.forEach(edge => {
-      const first = edge.geometry[0];
-      const last = edge.geometry[edge.geometry.length - 1];
-      junctionKeys.add(`${first.lat},${first.lon}`);
-      junctionKeys.add(`${last.lat},${last.lon}`);
-    });
-    canyonPins.forEach(wp => {
-      const key = `${wp.coordinates!.lat},${wp.coordinates!.lon}`;
-      expect(junctionKeys.has(key)).toBe(false);
-    });
-
-    // Ordered along the drive (share URL order matters).
-    for (let i = 1; i < waypoints.length; i++) {
-      // Rough monotonicity via lon for this west→east corridor.
-      expect(waypoints[i].coordinates!.lon).toBeGreaterThan(waypoints[i - 1].coordinates!.lon);
-    }
-  });
-
-  test('keeps pins separated enough for Google Maps to stay on-route', () => {
-    const osm = buildScenicMiddleCorridor();
-    const graph = buildRoadGraph(osm);
-    const path = findBestPath(graph, 1, 210, ROUTE_PROFILES[0])!;
-    const waypoints = pathToWaypoints(path, ROUTE_PROFILES[0]);
-
-    for (let i = 1; i < waypoints.length; i++) {
-      const gap = calculateDistance(waypoints[i - 1].coordinates!, waypoints[i].coordinates!);
-      expect(gap).toBeGreaterThan(1500);
-    }
+    expect(waypoints.length).toBeLessThan(5);
   });
 });

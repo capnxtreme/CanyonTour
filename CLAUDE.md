@@ -64,11 +64,10 @@ The app's main feature is a topology-based routing engine over OSM data:
   than their physical length; undesirable ones cost more. Because Dijkstra
   never revisits a node, retracing steps is impossible by construction.
 - **`graphRouteGenerator.ts`** - Orchestrator: builds the graph, runs the
-  route profiles (plus an edge-penalized alternative), emits strategic
-  mid-segment pin waypoints on the highest-value twisty secondary/tertiary
-  roads (Google Maps 9-waypoint share-URL cap) so Maps follows the selected
-  canyon corridors instead of snapping back to highways, and fetches real
-  directions per option.
+  route profiles (plus an edge-penalized alternative), emits Google Maps pin
+  waypoints via iterative fastest-path divergence anchoring (only pin where a
+  travel-time shortest path would skip the scenic corridor; ≤9 intermediates),
+  and fetches real directions per option.
 - **`geoUtils.ts`** - Geographic calculations and utilities
 - **`routeAnalysis.ts`** - Validates Google-returned geometry for
   out-and-back patterns (Google can still deviate between pins)
@@ -171,9 +170,9 @@ interface RouteOption {
 
 ### Route Generation Quality Controls
 - Maximum 9 pin waypoints per route (Google Maps share-URL intermediate cap)
-- Pins prefer mid-segment anchors on high-twistiness secondary / tertiary /
-  unclassified roads (not uniform spacing on primary connectors); long scenic
-  stretches get multiple pins; minimum ~2.5 km separation
+- Pins are placed only where a travel-time ("fastest") graph path would diverge
+  from the scenic route — mid-segment on the largest skipped scenic stretch;
+  zero pins when fastest already matches; minimum ~2.5 km separation
 - Pins are never placed within 1.5 km of start/end (Google handles approach)
 - Overpass bbox uses wide scenic padding (45% of chord, 15–40 km) so bowed
   corridors like Lyons Valley → Sunrise Hwy stay inside the fetch

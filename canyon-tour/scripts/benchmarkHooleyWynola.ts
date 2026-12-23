@@ -6,8 +6,10 @@
  * plus the Google Maps share URL that would be generated from pin waypoints.
  *
  * Run: npx tsx scripts/benchmarkHooleyWynola.ts
+ * Optional: CACHE=/tmp/hooley_wynola_osm.json npx tsx scripts/benchmarkHooleyWynola.ts
  */
 
+import { existsSync, readFileSync, writeFileSync } from 'fs';
 import { osmClient } from '../src/services/osm/osmClient';
 import { getEnhancedRouteBoundingBoxFromCoords } from '../src/services/googleMapsService';
 import { buildRoadGraph, snapEndpointsToSharedComponent } from '../src/utils/routing/roadGraph';
@@ -19,7 +21,8 @@ import { calculateDistance } from '../src/utils/routing/geoUtils';
 // Hooley's Public House vicinity (Jamacha Rd / Rancho San Diego)
 const START: Coordinates = { lat: 32.7435, lon: -116.9355 };
 // Wynola Road / Santa Ysabel area
-const END: Coordinates = { lat: 33.0985, lon: -116.6445};
+const END: Coordinates = { lat: 33.0985, lon: -116.6445 };
+const CACHE = process.env.CACHE || '/tmp/hooley_wynola_osm.json';
 
 const TARGET_ROADS = [
   'Lyons Valley',
@@ -59,7 +62,17 @@ async function main() {
     `Direct distance: ${(calculateDistance(START, END) / 1000).toFixed(1)} km`
   );
 
-  const osmData = await osmClient.fetchRoadData(START, END);
+  let osmData: { elements: any[] } | null = null;
+  if (existsSync(CACHE)) {
+    console.log('Loading cached OSM from', CACHE);
+    osmData = JSON.parse(readFileSync(CACHE, 'utf8'));
+  } else {
+    osmData = await osmClient.fetchRoadData(START, END);
+    if (osmData) {
+      writeFileSync(CACHE, JSON.stringify(osmData));
+      console.log('Cached OSM to', CACHE);
+    }
+  }
   if (!osmData) {
     console.error('Overpass fetch failed');
     process.exit(1);
@@ -142,7 +155,7 @@ async function main() {
     );
     console.log(`  Gold-road hits: ${hitTargets.join(', ') || '(none)'}`);
 
-    const pins = pathToWaypoints(path, profile);
+    const pins = pathToWaypoints(path, profile, graph);
     console.log(`  Pins (${pins.length}):`);
     pins.forEach(pin =>
       console.log(

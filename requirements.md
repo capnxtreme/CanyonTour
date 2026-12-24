@@ -90,9 +90,15 @@ Requirements that drive the graph router and share-URL pins:
    requests it. With `avoid=highways` on the share link, the fastest-path
    divergence check also skips motorway/trunk edges so pins only fight
    non-freeway shortcuts (e.g. CA-94 / CA-78 skipping Lyons or Wynola).
-6. **No retracing**: Dijkstra never revisits a node, so out-and-backs are
+6. **Corridor completion (name-free)**: when the destination sits on a long
+   twisty spur, approach via its far primary junction (so local cross-streets
+   cannot cut short Banner Grade → full Wynola). Likewise complete long
+   high-twist secondary canyons from their western primary mouth so the full
+   Lyons Valley corridor is driven. Pin divergence stays tight (up to 9 pins)
+   with an extra canyon-coverage pass after the first divergence pin.
+7. **No retracing**: Dijkstra never revisits a node, so out-and-backs are
    impossible by construction; loops that do not retrace are allowed.
-7. **Offline-safe tests**: router scoring and waypoint placement covered by
+8. **Offline-safe tests**: router scoring and waypoint placement covered by
    synthetic / fixture tests in CI (no live Overpass or Google required).
 
 ## Development Phases

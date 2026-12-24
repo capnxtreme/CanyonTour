@@ -1,0 +1,418 @@
+import { RoadGraph, GraphEdge, GraphNode } from './roadGraph';
+import { GraphPath, RouteProfile, findBestPath } from './graphRouter';
+import { calculateDistance } from './geoUtils';
+
+/**
+ * Destination scenic-spur completion (name-free).
+ *
+ * When the destination sits at one end of a long twisty secondary/tertiary
+ * corridor (e.g. Wynola Rd), a naive shortest-cost path often cuts in via a
+ * local cross-street (Farmer Rd) and skips the corridor's entrance from the
+ * through-highway (Banner Grade / CA-78) plus the far half of the spur.
+ *
+ * Fix: locate the spur near the end, route to its far/primary junction while
+ * excluding the spur edges themselves, then finish along the spur.
+ */
+
+const SPUR_HIGHWAYS = new Set(['secondary', 'tertiary', 'unclassified']);
+/** Seed edges near the destination must be at least this twisty. */
+const SPUR_SEED_MIN_TWISTINESS = 1.5;
+/** Spur must be at least this long to be worth forcing. */
+const SPUR_MIN_LENGTH_METERS = 4000;
+/** How far from the end node we search for spur seed edges. */
+const SPUR_SEARCH_RADIUS_METERS = 4000;
+/**
+ * Cap spur growth so we don't absorb unrelated tertiary corridors
+ * (Farmer / mountain connectors) into the destination spur.
+ */
+const SPUR_MAX_EXTENT_METERS = 8000;
+/** Soft ban when approaching the spur entrance (must not use the spur itself). */
+const SPUR_APPROACH_PENALTY = 40;
+
+/** Edges that may join seed segments into one corridor (incl. short stubs). */
+function isSpurCorridorEdge(edge: GraphEdge): boolean {
+  if (!SPUR_HIGHWAYS.has(edge.highway)) return false;
+  if (edge.twistiness >= SPUR_SEED_MIN_TWISTINESS) return true;
+  // Short junction stubs between high-twist segments of the same corridor.
+  if (edge.lengthMeters <= 400) return true;
+  return false;
+}
+
+export interface ScenicSpur {
+  /** Node at the far end — typically where a primary meets the spur. */
+  entranceNodeId: number;
+  /** Edges that make up the spur corridor. */
+  edgeIds: Set<string>;
+  totalLengthMeters: number;
+}
+
+/**
+ * Find a high-twist scenic spur near `endNode` that the destination should
+ * traverse end-to-end. Returns null when none qualifies.
+ */
+export function findDestinationScenicSpur(
+  graph: RoadGraph,
+  endNode: GraphNode
+): ScenicSpur | null {
+  // Seed: scenic-class edges whose geometry passes near the end.
+  const seedEdgeIds = new Set<string>();
+  for (const edge of graph.edges.values()) {
+    if (!SPUR_HIGHWAYS.has(edge.highway)) continue;
+    if (edge.twistiness < SPUR_SEED_MIN_TWISTINESS) continue;
+    if (edgeNearPoint(edge, endNode, SPUR_SEARCH_RADIUS_METERS)) {
+      seedEdgeIds.add(edge.id);
+    }
+  }
+  if (seedEdgeIds.size === 0) return null;
+
+  // Grow a connected component of scenic edges from the seeds (bridging
+  // short low-twist stubs so segmented OSM ways still form one corridor),
+  // staying near the destination so unrelated tertiary roads aren't absorbed.
+  const component = growScenicComponent(graph, seedEdgeIds, endNode);
+  if (component.totalLengthMeters < SPUR_MIN_LENGTH_METERS) return null;
+
+  // Prefer an entrance that touches a primary/trunk outside the spur —
+  // that's the through-highway junction (Banner Grade into Wynola).
+  const entrance = pickSpurEntrance(graph, component, endNode);
+  if (entrance === null) return null;
+
+  // Only force the spur when the entrance is meaningfully far from the end
+  // (otherwise we'd just be at a stub).
+  const entranceNode = graph.nodes.get(entrance)!;
+  if (calculateDistance(endNode, entranceNode) < 2000) return null;
+
+  return {
+    entranceNodeId: entrance,
+    edgeIds: component.edgeIds,
+    totalLengthMeters: component.totalLengthMeters,
+  };
+}
+
+/**
+ * Route start→end via the spur entrance: approach without using spur edges,
+ * then traverse the spur to the destination.
+ */
+export function findBestPathViaDestinationSpur(
+  graph: RoadGraph,
+  startNodeId: number,
+  endNodeId: number,
+  profile: RouteProfile,
+  spur: ScenicSpur
+): GraphPath | null {
+  return findScenicPathWithCorridorCompletion(
+    graph,
+    startNodeId,
+    endNodeId,
+    profile,
+    spur
+  );
+}
+
+/**
+ * Scenic path with name-free corridor completion:
+ * 1. Optional destination spur (Banner → full Wynola).
+ * 2. Optional long high-twist secondary canyon entrance from its western
+ *    primary junction (CA-94 → full Lyons) so local approaches can't skip
+ *    the canyon mouth.
+ */
+export function findScenicPathWithCorridorCompletion(
+  graph: RoadGraph,
+  startNodeId: number,
+  endNodeId: number,
+  profile: RouteProfile,
+  destinationSpur: ScenicSpur | null
+): GraphPath | null {
+  // Draft path (with destination spur if available) so we can detect a long
+  // high-twist secondary canyon to complete from its primary entrance.
+  const draft = destinationSpur
+    ? routeViaNodes(
+        graph,
+        startNodeId,
+        endNodeId,
+        profile,
+        [destinationSpur.entranceNodeId],
+        [destinationSpur.edgeIds]
+      )
+    : findBestPath(graph, startNodeId, endNodeId, profile);
+  if (!draft) return null;
+
+  const canyon = findLongCanyonPrimaryEntrance(graph, draft);
+  if (!canyon) {
+    return draft;
+  }
+
+  const banOnApproach = [canyon.edgeIds];
+  if (destinationSpur) banOnApproach.push(destinationSpur.edgeIds);
+
+  const vias: number[] = [canyon.entranceNodeId];
+  const banBetweenVias: Array<Set<string> | undefined> = [undefined];
+  // Between canyon entrance and destination spur: ban spur edges so we don't
+  // cut in via a local cross-street and drive the spur backwards.
+  if (destinationSpur) {
+    vias.push(destinationSpur.entranceNodeId);
+    banBetweenVias.push(destinationSpur.edgeIds);
+  }
+
+  return routeViaNodes(
+    graph,
+    startNodeId,
+    endNodeId,
+    profile,
+    vias,
+    banOnApproach,
+    banBetweenVias
+  );
+}
+
+/**
+ * Long high-twist secondary canyon on `path` + its westernmost primary junction.
+ */
+function findLongCanyonPrimaryEntrance(
+  graph: RoadGraph,
+  path: GraphPath
+): ScenicSpur | null {
+  const coreSeeds = path.edges.filter(
+    e => e.highway === 'secondary' && e.twistiness >= 2.2 && e.lengthMeters >= 1500
+  );
+  if (coreSeeds.length === 0) return null;
+
+  let minLat = Infinity;
+  let maxLat = -Infinity;
+  let minLon = Infinity;
+  let maxLon = -Infinity;
+  for (const edge of coreSeeds) {
+    for (const p of edge.geometry) {
+      minLat = Math.min(minLat, p.lat);
+      maxLat = Math.max(maxLat, p.lat);
+      minLon = Math.min(minLon, p.lon);
+      maxLon = Math.max(maxLon, p.lon);
+    }
+  }
+  // Expand west so the canyon mouth / primary junction is included; keep a
+  // tight north/south band so parallel corridors aren't absorbed.
+  minLat -= 0.025;
+  maxLat += 0.025;
+  minLon -= 0.12;
+  maxLon += 0.02;
+
+  const seedIds = new Set(coreSeeds.map(e => e.id));
+  for (const edge of graph.edges.values()) {
+    for (const id of [...seedIds]) {
+      const seed = graph.edges.get(id)!;
+      if (edge.from === seed.to && edge.to === seed.from) seedIds.add(edge.id);
+    }
+  }
+
+  const edgeIds = new Set(seedIds);
+  const nodeIds = new Set<number>();
+  const queue = [...seedIds];
+  const touch = (edge: GraphEdge) => {
+    nodeIds.add(edge.from);
+    nodeIds.add(edge.to);
+  };
+  seedIds.forEach(id => touch(graph.edges.get(id)!));
+
+  while (queue.length > 0) {
+    const edgeId = queue.pop()!;
+    const edge = graph.edges.get(edgeId)!;
+    for (const endpoint of [edge.from, edge.to]) {
+      for (const { edgeId: nextId } of graph.adjacency.get(endpoint) || []) {
+        if (edgeIds.has(nextId)) continue;
+        const next = graph.edges.get(nextId)!;
+        if (next.highway !== 'secondary' && next.highway !== 'unclassified') continue;
+        const mid = next.geometry[Math.floor(next.geometry.length / 2)];
+        if (mid.lat < minLat || mid.lat > maxLat || mid.lon < minLon || mid.lon > maxLon) {
+          continue;
+        }
+        edgeIds.add(nextId);
+        touch(next);
+        queue.push(nextId);
+      }
+    }
+  }
+
+  let totalLengthMeters = 0;
+  const seen = new Set<string>();
+  edgeIds.forEach(id => {
+    const edge = graph.edges.get(id)!;
+    const key = `${Math.min(edge.from, edge.to)}-${Math.max(edge.from, edge.to)}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    totalLengthMeters += edge.lengthMeters;
+  });
+  if (totalLengthMeters < 8000) return null;
+
+  // Westernmost primary junction = canyon mouth (CA-94 into Lyons).
+  let west: { nodeId: number; lon: number } | null = null;
+  for (const nodeId of nodeIds) {
+    const touchesPrimary = (graph.adjacency.get(nodeId) || []).some(({ edgeId }) => {
+      if (edgeIds.has(edgeId)) return false;
+      const edge = graph.edges.get(edgeId)!;
+      return edge.highway === 'primary' || edge.highway === 'trunk';
+    });
+    if (!touchesPrimary) continue;
+    const node = graph.nodes.get(nodeId)!;
+    if (!west || node.lon < west.lon) west = { nodeId, lon: node.lon };
+  }
+  if (!west) return null;
+
+  return {
+    entranceNodeId: west.nodeId,
+    edgeIds,
+    totalLengthMeters,
+  };
+}
+
+/**
+ * Route start → via1 → via2 → … → end.
+ * `banOnFirstLeg` applies only to start→first via.
+ * `banBetweenVias[i]` applies to the leg arriving at vias[i] (i>=1) / from previous.
+ */
+function routeViaNodes(
+  graph: RoadGraph,
+  startNodeId: number,
+  endNodeId: number,
+  profile: RouteProfile,
+  vias: number[],
+  banOnFirstLeg: Set<string>[] = [],
+  banBetweenVias: Array<Set<string> | undefined> = []
+): GraphPath | null {
+  const waypoints = [...vias, endNodeId];
+  let from = startNodeId;
+  let combined: GraphPath | null = null;
+
+  for (let i = 0; i < waypoints.length; i++) {
+    const to = waypoints[i];
+    const penalties = new Map<string, number>();
+    if (i === 0) {
+      banOnFirstLeg.forEach(set => set.forEach(id => penalties.set(id, SPUR_APPROACH_PENALTY)));
+    } else {
+      const ban = banBetweenVias[i];
+      ban?.forEach(id => penalties.set(id, SPUR_APPROACH_PENALTY));
+    }
+    const leg = findBestPath(
+      graph,
+      from,
+      to,
+      profile,
+      penalties.size > 0 ? penalties : undefined
+    );
+    if (!leg) return null;
+    combined = combined ? concatenatePaths(combined, leg) : leg;
+    from = to;
+  }
+  return combined;
+}
+
+interface SpurComponent {
+  edgeIds: Set<string>;
+  nodeIds: Set<number>;
+  totalLengthMeters: number;
+}
+
+function edgeNearPoint(
+  edge: GraphEdge,
+  point: { lat: number; lon: number },
+  radiusMeters: number
+): boolean {
+  // Check endpoints + midpoint (enough for corridor proximity).
+  const mid = edge.geometry[Math.floor(edge.geometry.length / 2)];
+  const samples = [edge.geometry[0], mid, edge.geometry[edge.geometry.length - 1]];
+  return samples.some(p => calculateDistance(point, p) <= radiusMeters);
+}
+
+function growScenicComponent(
+  graph: RoadGraph,
+  seedEdgeIds: Set<string>,
+  endNode: GraphNode
+): SpurComponent {
+  const edgeIds = new Set<string>(seedEdgeIds);
+  const nodeIds = new Set<number>();
+  const queue = [...seedEdgeIds];
+
+  const withinExtent = (nodeId: number): boolean => {
+    const node = graph.nodes.get(nodeId);
+    if (!node) return false;
+    return calculateDistance(endNode, node) <= SPUR_MAX_EXTENT_METERS;
+  };
+
+  const enqueueTouching = (edge: GraphEdge) => {
+    nodeIds.add(edge.from);
+    nodeIds.add(edge.to);
+  };
+  seedEdgeIds.forEach(id => enqueueTouching(graph.edges.get(id)!));
+
+  while (queue.length > 0) {
+    const edgeId = queue.pop()!;
+    const edge = graph.edges.get(edgeId)!;
+    for (const endpoint of [edge.from, edge.to]) {
+      for (const { edgeId: nextId } of graph.adjacency.get(endpoint) || []) {
+        if (edgeIds.has(nextId)) continue;
+        const next = graph.edges.get(nextId)!;
+        if (!isSpurCorridorEdge(next)) continue;
+        if (!withinExtent(next.from) || !withinExtent(next.to)) continue;
+        edgeIds.add(nextId);
+        enqueueTouching(next);
+        queue.push(nextId);
+      }
+    }
+  }
+
+  let totalLengthMeters = 0;
+  // Count each undirected geometry once (graph stores both directions).
+  const seenWaySeg = new Set<string>();
+  edgeIds.forEach(id => {
+    const edge = graph.edges.get(id)!;
+    const key = [edge.wayId, ...edge.geometry.map(p => `${p.lat},${p.lon}`)].join('|');
+    const rev = [edge.wayId, ...[...edge.geometry].reverse().map(p => `${p.lat},${p.lon}`)].join('|');
+    if (seenWaySeg.has(key) || seenWaySeg.has(rev)) return;
+    seenWaySeg.add(key);
+    totalLengthMeters += edge.lengthMeters;
+  });
+
+  return { edgeIds, nodeIds, totalLengthMeters };
+}
+
+function pickSpurEntrance(
+  graph: RoadGraph,
+  component: SpurComponent,
+  endNode: GraphNode
+): number | null {
+  let best: { nodeId: number; score: number } | null = null;
+
+  for (const nodeId of component.nodeIds) {
+    const node = graph.nodes.get(nodeId);
+    if (!node) continue;
+
+    const touchesThroughHighway = (graph.adjacency.get(nodeId) || []).some(({ edgeId }) => {
+      if (component.edgeIds.has(edgeId)) return false;
+      const edge = graph.edges.get(edgeId)!;
+      return edge.highway === 'primary' || edge.highway === 'trunk';
+    });
+    if (!touchesThroughHighway) continue;
+
+    // Farthest primary junction from the destination wins.
+    const distance = calculateDistance(endNode, node);
+    const score = distance;
+    if (!best || score > best.score) {
+      best = { nodeId, score };
+    }
+  }
+
+  return best?.nodeId ?? null;
+}
+
+export function concatenatePaths(a: GraphPath, b: GraphPath): GraphPath {
+  // b starts at a's end — drop b's duplicate start node.
+  const edges = [...a.edges, ...b.edges];
+  const nodeIds = [...a.nodeIds, ...b.nodeIds.slice(1)];
+  const totalLengthMeters = a.totalLengthMeters + b.totalLengthMeters;
+  const twistSum =
+    a.averageTwistiness * a.totalLengthMeters + b.averageTwistiness * b.totalLengthMeters;
+  return {
+    edges,
+    nodeIds,
+    totalLengthMeters,
+    averageTwistiness: totalLengthMeters > 0 ? twistSum / totalLengthMeters : 0,
+  };
+}

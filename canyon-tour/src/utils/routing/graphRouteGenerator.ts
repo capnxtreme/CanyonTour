@@ -13,6 +13,10 @@ import {
 import { calculateDistance, getStrategicRoutingDescription } from './geoUtils';
 import { getDirections, DirectionsOptions } from '../../services/googleMapsService';
 import { analyzeRouteForOutAndBack, calculateRouteContinuity } from './routeAnalysis';
+import {
+  findDestinationScenicSpur,
+  findScenicPathWithCorridorCompletion,
+} from './scenicSpur';
 
 /**
  * Graph-based route generation:
@@ -31,12 +35,19 @@ const MAX_WAYPOINTS = 9;
 /** Don't pin within this distance of start/end; Google handles the approach. */
 const ENDPOINT_CLEARANCE_METERS = 1500;
 /** Minimum spacing between pins so Google doesn't collapse neighboring stops. */
-const MIN_PIN_SEPARATION_METERS = 2500;
+const MIN_PIN_SEPARATION_METERS = 1600;
 /**
- * Stop adding pins once the largest remaining skipped scenic stretch is below
- * this twistiness-weighted length (meters * (1 + twistiness)).
+ * Stop adding divergence pins once the largest remaining skipped scenic stretch
+ * is below this twistiness-weighted length (meters * (1 + twistiness)).
+ * Kept tight so long canyons (Lyons) keep getting anchors up to the 9-pin budget.
  */
-const SKIP_TOLERANCE_WEIGHTED_METERS = 1200;
+const SKIP_TOLERANCE_WEIGHTED_METERS = 400;
+/**
+ * Along long canyon-class runs, place an extra coverage pin at least this often
+ * even when our travel-time model thinks Google would already stay on-route
+ * (Google's avoid=highways still uses primary arterials our model may not).
+ */
+const CANYON_COVERAGE_SPACING_METERS = 5500;
 /** Snap-to-graph sanity limit: beyond this the OSM data doesn't cover the trip. */
 const MAX_SNAP_DISTANCE_METERS = 30000;
 /** Alternatives sharing more than this fraction of an existing route are dropped. */
@@ -71,15 +82,32 @@ export async function generateScenicRouteOptions(
 
   const paths: { profile: RouteProfile; path: GraphPath; nameSuffix?: string }[] = [];
 
+  // Scenic profiles: if the destination sits on a long twisty spur (Wynola-
+  // class), approach via the spur's far/primary junction so local cross-
+  // streets can't cut the corridor short.
+  const destinationSpur =
+    findDestinationScenicSpur(graph, endNode);
+
   for (const profile of ROUTE_PROFILES) {
-    const path = findBestPath(graph, startNode.id, endNode.id, profile);
+    const isDirect = profile.name === 'Most Direct';
+    let path = !isDirect
+      ? findScenicPathWithCorridorCompletion(
+          graph,
+          startNode.id,
+          endNode.id,
+          profile,
+          destinationSpur
+        )
+      : null;
+    if (!path) {
+      path = findBestPath(graph, startNode.id, endNode.id, profile);
+    }
     if (!path) continue;
     // Always keep Most Direct as a length baseline, even when it shares most
     // of its edges with a scenic profile (common on single-corridor trips).
-    const isDirect = profile.name === 'Most Direct';
     const isDuplicate =
       !isDirect &&
-      paths.some(existing => pathOverlapFraction(path, existing.path) > PROFILE_DEDUP_OVERLAP);
+      paths.some(existing => pathOverlapFraction(path!, existing.path) > PROFILE_DEDUP_OVERLAP);
     if (!isDuplicate) {
       paths.push({ profile, path });
     }
@@ -102,10 +130,29 @@ export async function generateScenicRouteOptions(
   for (const penalty of penaltyLevels) {
     const penalties = new Map<string, number>();
     usedEdgeIds.forEach(id => penalties.set(id, penalty));
-    const alternativePath = findBestPath(graph, startNode.id, endNode.id, scenicBase.profile, penalties);
+    // Keep destination-spur approach so alternatives don't regress to local
+    // cross-street shortcuts into the end corridor.
+    let alternativePath = findScenicPathWithCorridorCompletion(
+      graph,
+      startNode.id,
+      endNode.id,
+      scenicBase.profile,
+      destinationSpur
+    );
+    // Re-apply edge penalties on a plain re-route when corridor completion
+    // can't diversify away from already-used corridors.
+    if (!alternativePath || pathOverlapFraction(alternativePath, scenicBase.path) > MAX_OVERLAP_FRACTION) {
+      alternativePath = findBestPath(
+        graph,
+        startNode.id,
+        endNode.id,
+        scenicBase.profile,
+        penalties
+      );
+    }
     if (
       alternativePath &&
-      paths.every(existing => pathOverlapFraction(alternativePath, existing.path) < MAX_OVERLAP_FRACTION)
+      paths.every(existing => pathOverlapFraction(alternativePath!, existing.path) < MAX_OVERLAP_FRACTION)
     ) {
       alternativeCount += 1;
       const suffix = alternativeCount === 1 ? ' (Alternative)' : ` (Alternative ${alternativeCount})`;
@@ -256,6 +303,13 @@ export function pathToWaypoints(
     pins.sort((a, b) => a.distanceAlong - b.distanceAlong);
   }
 
+  // Coverage pass: when divergence already proved Google would leave the
+  // corridor, keep anchoring long canyon runs up to the 9-pin budget so a
+  // primary arterial can't peel off between sparse mid-canyon pins.
+  if (pins.length > 0) {
+    ensureCanyonCoveragePins(path, polyline, cumulative, edgeRanges, pins, totalLength);
+  }
+
   return pins.map((pin, i) => {
     const edge = path.edges[pin.edgeIndex];
     const point = polyline[pin.polylineIndex].point;
@@ -376,6 +430,144 @@ interface PathAnchor {
   nodeIndex: number;
   nodeId: number;
   distanceAlong: number;
+}
+
+/**
+ * Place additional mid-edge pins along long canyon-class runs so Google stays
+ * glued to the corridor even when our avoid=highways travel-time model already
+ * agrees with the scenic path (and divergence therefore stops early).
+ */
+function ensureCanyonCoveragePins(
+  path: GraphPath,
+  polyline: { point: Coordinates; edgeIndex: number }[],
+  cumulative: number[],
+  edgeRanges: EdgeDistanceRange[],
+  pins: DivergencePin[],
+  totalLength: number
+): void {
+  const canyonRuns: number[][] = [];
+  let current: number[] = [];
+  path.edges.forEach((edge, index) => {
+    if (isCanyonClass(edge)) {
+      current.push(index);
+    } else if (current.length > 0) {
+      canyonRuns.push(current);
+      current = [];
+    }
+  });
+  if (current.length > 0) canyonRuns.push(current);
+
+  for (const run of canyonRuns) {
+    if (pins.length >= MAX_WAYPOINTS) break;
+    const runStart = edgeRanges[run[0]]?.startDistance ?? 0;
+    const runEnd = edgeRanges[run[run.length - 1]]?.endDistance ?? 0;
+    const runLength = runEnd - runStart;
+    if (runLength < CANYON_COVERAGE_SPACING_METERS) continue;
+
+    // Target distances along the polyline at even spacing inside the run,
+    // staying clear of endpoints so we don't fight junction ambiguity.
+    const targets: number[] = [];
+    for (
+      let d = runStart + CANYON_COVERAGE_SPACING_METERS / 2;
+      d < runEnd - CANYON_COVERAGE_SPACING_METERS / 4;
+      d += CANYON_COVERAGE_SPACING_METERS
+    ) {
+      targets.push(d);
+    }
+
+    for (const targetDistance of targets) {
+      if (pins.length >= MAX_WAYPOINTS) break;
+      if (
+        targetDistance < ENDPOINT_CLEARANCE_METERS ||
+        totalLength - targetDistance < ENDPOINT_CLEARANCE_METERS
+      ) {
+        continue;
+      }
+      if (pins.some(p => Math.abs(p.distanceAlong - targetDistance) < MIN_PIN_SEPARATION_METERS)) {
+        continue;
+      }
+
+      // Map target distance onto a run edge.
+      let edgeIndex = run[0];
+      for (const idx of run) {
+        const range = edgeRanges[idx];
+        if (range && targetDistance >= range.startDistance && targetDistance <= range.endDistance) {
+          edgeIndex = idx;
+          break;
+        }
+      }
+      const pin = placePinAtDistance(
+        path,
+        polyline,
+        cumulative,
+        edgeRanges,
+        edgeIndex,
+        targetDistance,
+        pins,
+        totalLength
+      );
+      if (pin && !isDuplicatePin(pin, pins, polyline)) {
+        pins.push(pin);
+        pins.sort((a, b) => a.distanceAlong - b.distanceAlong);
+      }
+    }
+  }
+}
+
+function isDuplicatePin(
+  candidate: DivergencePin,
+  existing: DivergencePin[],
+  polyline: { point: Coordinates; edgeIndex: number }[]
+): boolean {
+  const point = polyline[candidate.polylineIndex]?.point;
+  if (!point) return false;
+  return existing.some(p => {
+    if (Math.abs(p.distanceAlong - candidate.distanceAlong) < MIN_PIN_SEPARATION_METERS) {
+      return true;
+    }
+    const other = polyline[p.polylineIndex]?.point;
+    if (!other) return false;
+    return calculateDistance(point, other) < MIN_PIN_SEPARATION_METERS * 0.5;
+  });
+}
+
+function placePinAtDistance(
+  path: GraphPath,
+  polyline: { point: Coordinates; edgeIndex: number }[],
+  cumulative: number[],
+  edgeRanges: EdgeDistanceRange[],
+  edgeIndex: number,
+  targetDistance: number,
+  existing: DivergencePin[],
+  totalLength: number
+): DivergencePin | null {
+  if (
+    targetDistance < ENDPOINT_CLEARANCE_METERS ||
+    totalLength - targetDistance < ENDPOINT_CLEARANCE_METERS
+  ) {
+    return null;
+  }
+  if (existing.some(p => Math.abs(p.distanceAlong - targetDistance) < MIN_PIN_SEPARATION_METERS)) {
+    return null;
+  }
+
+  const range = edgeRanges[edgeIndex];
+  if (!range || range.startIndex < 0) return null;
+  const clamped = Math.min(Math.max(targetDistance, range.startDistance), range.endDistance);
+  const interiorIndex = pickInteriorVertex(polyline, cumulative, range, clamped);
+  if (interiorIndex === null) return null;
+
+  const entryNode = path.nodeIds[edgeIndex];
+  const exitNode = path.nodeIds[edgeIndex + 1];
+  const edge = path.edges[edgeIndex];
+  const anchorNodeId = edge.from === entryNode || edge.to === exitNode ? exitNode : entryNode;
+
+  return {
+    edgeIndex,
+    distanceAlong: cumulative[interiorIndex],
+    polylineIndex: interiorIndex,
+    anchorNodeId,
+  };
 }
 
 function buildAnchors(path: GraphPath, pins: DivergencePin[]): PathAnchor[] {

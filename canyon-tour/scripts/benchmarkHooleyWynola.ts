@@ -14,6 +14,10 @@ import { getEnhancedRouteBoundingBoxFromCoords } from '../src/services/googleMap
 import { buildRoadGraph, snapEndpointsToSharedComponent } from '../src/utils/routing/roadGraph';
 import { findBestPath, findFastestPath, pathOverlapFraction, ROUTE_PROFILES } from '../src/utils/routing/graphRouter';
 import { pathToWaypoints } from '../src/utils/routing/graphRouteGenerator';
+import {
+  findDestinationScenicSpur,
+  findScenicPathWithCorridorCompletion,
+} from '../src/utils/routing/scenicSpur';
 import { buildGoogleMapsDirUrl } from '../src/utils/googleMapsUrl';
 import { Coordinates } from '../src/types';
 import { calculateDistance } from '../src/utils/routing/geoUtils';
@@ -29,6 +33,7 @@ const TARGET_ROADS = [
   'Wynola',
   'Route 79',
   'Firefighter Steven Rucker',
+  'Banner',
 ];
 
 const FORBIDDEN_DETOURS = [
@@ -236,8 +241,28 @@ async function main() {
       .forEach(s => console.log(`  ${s.name}: ${(s.meters / 1000).toFixed(1)} km`));
   }
 
+  const destinationSpur = findDestinationScenicSpur(graph, snapped.endNode);
+  if (destinationSpur) {
+    const entrance = graph.nodes.get(destinationSpur.entranceNodeId)!;
+    console.log(
+      `\nDestination spur: ${(destinationSpur.totalLengthMeters / 1000).toFixed(1)} km, ` +
+        `entrance @ ${entrance.lat.toFixed(5)},${entrance.lon.toFixed(5)}`
+    );
+  } else {
+    console.log('\nDestination spur: (none)');
+  }
+
   for (const profile of ROUTE_PROFILES) {
-    const path = findBestPath(graph, snapped.startNode.id, snapped.endNode.id, profile);
+    const path =
+      profile.name === 'Most Direct'
+        ? findBestPath(graph, snapped.startNode.id, snapped.endNode.id, profile)
+        : findScenicPathWithCorridorCompletion(
+            graph,
+            snapped.startNode.id,
+            snapped.endNode.id,
+            profile,
+            destinationSpur
+          );
     if (!path) {
       console.log(`\n${profile.name}: NO PATH`);
       continue;
@@ -299,7 +324,13 @@ async function main() {
     }
   }
 
-  const twisty = findBestPath(graph, snapped.startNode.id, snapped.endNode.id, ROUTE_PROFILES[0]);
+  const twisty = findScenicPathWithCorridorCompletion(
+    graph,
+    snapped.startNode.id,
+    snapped.endNode.id,
+    ROUTE_PROFILES[0],
+    destinationSpur
+  );
   const direct = findBestPath(graph, snapped.startNode.id, snapped.endNode.id, ROUTE_PROFILES[2]);
   if (twisty && direct) {
     console.log(`\nTwisty vs Direct overlap: ${(pathOverlapFraction(twisty, direct) * 100).toFixed(1)}%`);

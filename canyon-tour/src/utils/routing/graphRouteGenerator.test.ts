@@ -1,4 +1,10 @@
-import { generateScenicRouteOptions, pathToWaypoints } from './graphRouteGenerator';
+import {
+  generateScenicRouteOptions,
+  pathToWaypoints,
+  placeSafeWaypointNear,
+  collectJunctionCoordinates,
+  clearanceToJunctions,
+} from './graphRouteGenerator';
 import { buildRoadGraph } from './roadGraph';
 import { findBestPath, findFastestPath, ROUTE_PROFILES } from './graphRouter';
 import { Coordinates } from '../../types';
@@ -12,6 +18,7 @@ import {
   NODE_A_ID,
   NODE_B_ID,
 } from '../../testUtils/syntheticOsm';
+import { calculateDistance } from './geoUtils';
 
 vi.mock('../../services/googleMapsService', () => ({
   getDirections: vi.fn(),
@@ -225,4 +232,116 @@ describe('pathToWaypoints (fastest-path divergence anchoring)', () => {
     expect(waypoints.length).toBeGreaterThan(0);
     expect(waypoints.length).toBeLessThanOrEqual(9);
   });
+
+  test('prefers a long uninterrupted edge over a short edge next to a side-street junction', () => {
+    // Corridor with a residential branch mid-way (Vista-style), then a long
+    // clean secondary stretch. Targeting near the junction must relocate onto
+    // the long edge midpoint with high junction clearance.
+    const osm = buildCorridorWithSideStreetJunction();
+    const graph = buildRoadGraph(osm);
+    const path = findBestPath(graph, 1, 2, ROUTE_PROFILES[0])!;
+    expect(path).toBeDefined();
+    expect(path.edges.every(e => e.tags.name === 'Canyon Corridor')).toBe(true);
+
+    const junctions = collectJunctionCoordinates(graph);
+    expect(junctions.length).toBeGreaterThan(0);
+
+    // Distance along path of the side-street junction (node 50).
+    const junctionNode = graph.nodes.get(50)!;
+    let junctionDistance = 0;
+    const poly: Coordinates[] = [];
+    path.edges.forEach((edge, edgeIndex) => {
+      const entry = path.nodeIds[edgeIndex];
+      const oriented = edge.from === entry ? edge.geometry : [...edge.geometry].reverse();
+      const pts = edgeIndex === 0 ? oriented : oriented.slice(1);
+      pts.forEach(p => poly.push(p));
+    });
+    for (let i = 1; i < poly.length; i++) {
+      junctionDistance += calculateDistance(poly[i - 1], poly[i]);
+      if (Math.abs(poly[i].lat - junctionNode.lat) < 1e-8 && Math.abs(poly[i].lon - junctionNode.lon) < 1e-8) {
+        break;
+      }
+    }
+
+    // Target right next to the junction (as coverage spacing might).
+    const placed = placeSafeWaypointNear(path, graph, junctionDistance)!;
+    expect(placed).toBeDefined();
+
+    // Must not sit near the residential junction.
+    expect(placed.clearanceMeters).toBeGreaterThanOrEqual(200);
+    // Must prefer the long uninterrupted stretch (≫ short junction edge).
+    expect(placed.edgeLengthMeters).toBeGreaterThan(1500);
+
+    const sideStreetJunction = { lat: junctionNode.lat, lon: junctionNode.lon };
+    expect(calculateDistance(placed.coordinates, sideStreetJunction)).toBeGreaterThan(200);
+    expect(clearanceToJunctions(placed.coordinates, junctions)).toBeGreaterThanOrEqual(200);
+  });
 });
+
+/**
+ * West→east secondary corridor with a residential side street branching at a
+ * short mid segment, then a long uninterrupted stretch further east.
+ *
+ *   1 ════ approach ════ 50(junction) ── short ── 60 ════════ long ════════ 2
+ *                         │
+ *                         └ residential spur
+ *
+ * Approach is long enough that the junction sits past ENDPOINT_CLEARANCE.
+ */
+function buildCorridorWithSideStreetJunction(): { elements: any[] } {
+  const elements: any[] = [];
+  const addNode = (id: number, lat: number, lon: number) => {
+    elements.push({ type: 'node', id, lat, lon });
+  };
+
+  addNode(1, 32.70, -117.10); // start
+  // Long approach so the junction is >1.5 km from the start endpoint.
+  const approach = [1];
+  for (let i = 1; i <= 8; i++) {
+    const id = 20 + i;
+    addNode(id, 32.70, -117.10 + (0.08 * i) / 8);
+    approach.push(id);
+  }
+  addNode(50, 32.70, -117.02); // junction with residential
+  approach.push(50);
+  addNode(55, 32.708, -117.02); // residential tip
+  addNode(60, 32.70, -117.015); // east of short post-junction edge
+
+  // Long uninterrupted stretch toward the end (~10+ km).
+  const longNodes = [60];
+  for (let i = 1; i <= 16; i++) {
+    const id = 100 + i;
+    addNode(id, 32.70 + (i % 2 === 1 ? 0.005 : 0), -117.015 + (0.14 * i) / 16);
+    longNodes.push(id);
+  }
+  addNode(2, 32.70, -116.875); // end
+  longNodes.push(2);
+
+  elements.push({
+    type: 'way',
+    id: 10,
+    nodes: [...approach, 60, ...longNodes.slice(1)],
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '45 mph',
+      name: 'Canyon Corridor',
+    },
+  });
+
+  elements.push({
+    type: 'way',
+    id: 20,
+    nodes: [50, 55],
+    tags: {
+      highway: 'residential',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '25 mph',
+      name: 'Vista Side Street',
+    },
+  });
+
+  return { elements };
+}

@@ -96,6 +96,11 @@ Requirements that drive the graph router and share-URL pins:
    high-twist secondary canyons from their western primary mouth so the full
    Lyons Valley corridor is driven. Pin divergence stays tight (up to 9 pins)
    with an extra canyon-coverage pass after the first divergence pin.
+6b. **Junction-clearance pins**: waypoints are placed at midpoints of long
+   uninterrupted edges with ≥200 m clearance from snap-risk junctions
+   (degree≥3 nodes that touch residential / tertiary / unclassified side
+   streets) so Google Maps cannot snap a pin onto Vista de Chaparros /
+   Skyline Truck Trail. Pure primary through-junctions do not block placement.
 7. **No retracing**: Dijkstra never revisits a node, so out-and-backs are
    impossible by construction; loops that do not retrace are allowed.
 8. **Offline-safe tests**: router scoring and waypoint placement covered by

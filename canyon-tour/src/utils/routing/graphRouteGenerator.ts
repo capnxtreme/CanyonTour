@@ -48,6 +48,28 @@ const SKIP_TOLERANCE_WEIGHTED_METERS = 400;
  * (Google's avoid=highways still uses primary arterials our model may not).
  */
 const CANYON_COVERAGE_SPACING_METERS = 5500;
+/**
+ * Keep pins this far from snap-risk junctions (degree≥3 nodes that touch a
+ * residential / tertiary / unclassified side street). Primary through-
+ * junctions alone do not count — we still need west-Lyons anchors near CA-94.
+ * 200 m rejects the Vista (32 m) / Skyline (150 m) placements Google snapped.
+ */
+const MIN_JUNCTION_CLEARANCE_METERS = 200;
+/** Prefer uninterrupted edges at least this long when placing a pin. */
+const PREFERRED_EDGE_LENGTH_METERS = 1500;
+/** Search this far from the target distance for a safer long edge. */
+const PIN_SEARCH_WINDOW_METERS = 4000;
+
+/** Highway classes Google tends to snap a nearby pin onto. */
+const SNAP_RISK_HIGHWAYS = new Set([
+  'residential',
+  'unclassified',
+  'service',
+  'track',
+  'living_street',
+  'tertiary',
+  'tertiary_link',
+]);
 /** Snap-to-graph sanity limit: beyond this the OSM data doesn't cover the trip. */
 const MAX_SNAP_DISTANCE_METERS = 30000;
 /** Alternatives sharing more than this fraction of an existing route are dropped. */
@@ -289,6 +311,7 @@ export function pathToWaypoints(
   const avoidHighways = profile.name !== 'Most Direct';
 
   const edgeRanges = buildEdgeDistanceRanges(path, polyline, cumulative);
+  const junctions = collectJunctionCoordinates(graph);
   const pins: DivergencePin[] = [];
 
   while (pins.length < MAX_WAYPOINTS) {
@@ -297,7 +320,16 @@ export function pathToWaypoints(
       break;
     }
 
-    const pin = placePinOnStretch(path, polyline, cumulative, edgeRanges, stretch, pins, totalLength);
+    const pin = placePinOnStretch(
+      path,
+      polyline,
+      cumulative,
+      edgeRanges,
+      stretch,
+      pins,
+      totalLength,
+      junctions
+    );
     if (!pin) break;
     pins.push(pin);
     pins.sort((a, b) => a.distanceAlong - b.distanceAlong);
@@ -307,7 +339,15 @@ export function pathToWaypoints(
   // corridor, keep anchoring long canyon runs up to the 9-pin budget so a
   // primary arterial can't peel off between sparse mid-canyon pins.
   if (pins.length > 0) {
-    ensureCanyonCoveragePins(path, polyline, cumulative, edgeRanges, pins, totalLength);
+    ensureCanyonCoveragePins(
+      path,
+      polyline,
+      cumulative,
+      edgeRanges,
+      pins,
+      totalLength,
+      junctions
+    );
   }
 
   return pins.map((pin, i) => {
@@ -443,7 +483,8 @@ function ensureCanyonCoveragePins(
   cumulative: number[],
   edgeRanges: EdgeDistanceRange[],
   pins: DivergencePin[],
-  totalLength: number
+  totalLength: number,
+  junctions: Coordinates[]
 ): void {
   const canyonRuns: number[][] = [];
   let current: number[] = [];
@@ -477,34 +518,16 @@ function ensureCanyonCoveragePins(
 
     for (const targetDistance of targets) {
       if (pins.length >= MAX_WAYPOINTS) break;
-      if (
-        targetDistance < ENDPOINT_CLEARANCE_METERS ||
-        totalLength - targetDistance < ENDPOINT_CLEARANCE_METERS
-      ) {
-        continue;
-      }
-      if (pins.some(p => Math.abs(p.distanceAlong - targetDistance) < MIN_PIN_SEPARATION_METERS)) {
-        continue;
-      }
-
-      // Map target distance onto a run edge.
-      let edgeIndex = run[0];
-      for (const idx of run) {
-        const range = edgeRanges[idx];
-        if (range && targetDistance >= range.startDistance && targetDistance <= range.endDistance) {
-          edgeIndex = idx;
-          break;
-        }
-      }
-      const pin = placePinAtDistance(
+      const pin = pickJunctionSafePin(
         path,
         polyline,
         cumulative,
         edgeRanges,
-        edgeIndex,
+        run,
         targetDistance,
         pins,
-        totalLength
+        totalLength,
+        junctions
       );
       if (pin && !isDuplicatePin(pin, pins, polyline)) {
         pins.push(pin);
@@ -531,15 +554,52 @@ function isDuplicatePin(
   });
 }
 
-function placePinAtDistance(
+/**
+ * Snap-risk junctions: degree≥3 nodes that touch a residential/tertiary/
+ * unclassified side street. Pure primary/secondary through-junctions are
+ * omitted so west-canyon anchors near a state route remain placeable.
+ */
+export function collectJunctionCoordinates(graph: RoadGraph): Coordinates[] {
+  const junctions: Coordinates[] = [];
+  for (const [nodeId, node] of graph.nodes) {
+    const adj = graph.adjacency.get(nodeId) || [];
+    if (adj.length < 3) continue;
+    const hasSnapRisk = adj.some(({ edgeId }) => {
+      const edge = graph.edges.get(edgeId);
+      return edge ? SNAP_RISK_HIGHWAYS.has(edge.highway) : false;
+    });
+    if (hasSnapRisk) {
+      junctions.push({ lat: node.lat, lon: node.lon });
+    }
+  }
+  return junctions;
+}
+
+export function clearanceToJunctions(point: Coordinates, junctions: Coordinates[]): number {
+  let min = Infinity;
+  for (const junction of junctions) {
+    const d = calculateDistance(point, junction);
+    if (d < min) min = d;
+  }
+  return min;
+}
+
+/**
+ * Place a pin near `targetDistance` on one of `candidateEdgeIndices`, preferring
+ * the midpoint of a long uninterrupted edge with high clearance from degree≥3
+ * junctions. Short edges between closely spaced intersections are avoided so
+ * Google Maps cannot snap the coordinate onto an adjacent residential street.
+ */
+export function pickJunctionSafePin(
   path: GraphPath,
   polyline: { point: Coordinates; edgeIndex: number }[],
   cumulative: number[],
   edgeRanges: EdgeDistanceRange[],
-  edgeIndex: number,
+  candidateEdgeIndices: number[],
   targetDistance: number,
   existing: DivergencePin[],
-  totalLength: number
+  totalLength: number,
+  junctions: Coordinates[]
 ): DivergencePin | null {
   if (
     targetDistance < ENDPOINT_CLEARANCE_METERS ||
@@ -551,21 +611,128 @@ function placePinAtDistance(
     return null;
   }
 
-  const range = edgeRanges[edgeIndex];
-  if (!range || range.startIndex < 0) return null;
-  const clamped = Math.min(Math.max(targetDistance, range.startDistance), range.endDistance);
-  const interiorIndex = pickInteriorVertex(polyline, cumulative, range, clamped);
-  if (interiorIndex === null) return null;
+  interface Candidate {
+    edgeIndex: number;
+    polylineIndex: number;
+    distanceAlong: number;
+    clearance: number;
+    edgeLength: number;
+    targetDelta: number;
+  }
 
-  const entryNode = path.nodeIds[edgeIndex];
-  const exitNode = path.nodeIds[edgeIndex + 1];
-  const edge = path.edges[edgeIndex];
+  const candidates: Candidate[] = [];
+
+  for (const edgeIndex of candidateEdgeIndices) {
+    const edge = path.edges[edgeIndex];
+    const range = edgeRanges[edgeIndex];
+    if (!range || range.startIndex < 0 || range.endIndex <= range.startIndex + 1) continue;
+
+    const edgeMid = (range.startDistance + range.endDistance) / 2;
+    // Only consider edges that overlap the search window around the target,
+    // or whose midpoint is the nearest long safe stretch.
+    const overlapsWindow =
+      range.endDistance >= targetDistance - PIN_SEARCH_WINDOW_METERS &&
+      range.startDistance <= targetDistance + PIN_SEARCH_WINDOW_METERS;
+    if (!overlapsWindow) continue;
+
+    for (let i = range.startIndex + 1; i < range.endIndex; i++) {
+      const distanceAlong = cumulative[i];
+      if (
+        distanceAlong < ENDPOINT_CLEARANCE_METERS ||
+        totalLength - distanceAlong < ENDPOINT_CLEARANCE_METERS
+      ) {
+        continue;
+      }
+      if (existing.some(p => Math.abs(p.distanceAlong - distanceAlong) < MIN_PIN_SEPARATION_METERS)) {
+        continue;
+      }
+
+      // Focus on the geometric midpoint of the edge (max endpoint clearance)
+      // and vertices near the requested target when it falls on this edge.
+      const nearMid = Math.abs(distanceAlong - edgeMid) <= Math.max(edge.lengthMeters * 0.12, 80);
+      const nearTarget = Math.abs(distanceAlong - targetDistance) <= 250;
+      if (!nearMid && !nearTarget) continue;
+
+      const clearance = clearanceToJunctions(polyline[i].point, junctions);
+      candidates.push({
+        edgeIndex,
+        polylineIndex: i,
+        distanceAlong,
+        clearance,
+        edgeLength: edge.lengthMeters,
+        targetDelta: Math.abs(distanceAlong - targetDistance),
+      });
+    }
+  }
+
+  // If the local window only has short/junction-adjacent edges, widen to every
+  // candidate edge's midpoint so we can relocate onto a long clear stretch.
+  const hasSafe = candidates.some(c => c.clearance >= MIN_JUNCTION_CLEARANCE_METERS);
+  if (!hasSafe) {
+    for (const edgeIndex of candidateEdgeIndices) {
+      const edge = path.edges[edgeIndex];
+      const range = edgeRanges[edgeIndex];
+      if (!range || range.startIndex < 0 || range.endIndex <= range.startIndex + 1) continue;
+      if (edge.lengthMeters < PREFERRED_EDGE_LENGTH_METERS) continue;
+      const edgeMid = (range.startDistance + range.endDistance) / 2;
+      for (let i = range.startIndex + 1; i < range.endIndex; i++) {
+        const distanceAlong = cumulative[i];
+        if (Math.abs(distanceAlong - edgeMid) > Math.max(edge.lengthMeters * 0.12, 80)) continue;
+        if (
+          distanceAlong < ENDPOINT_CLEARANCE_METERS ||
+          totalLength - distanceAlong < ENDPOINT_CLEARANCE_METERS
+        ) {
+          continue;
+        }
+        if (existing.some(p => Math.abs(p.distanceAlong - distanceAlong) < MIN_PIN_SEPARATION_METERS)) {
+          continue;
+        }
+        candidates.push({
+          edgeIndex,
+          polylineIndex: i,
+          distanceAlong,
+          clearance: clearanceToJunctions(polyline[i].point, junctions),
+          edgeLength: edge.lengthMeters,
+          targetDelta: Math.abs(distanceAlong - targetDistance),
+        });
+      }
+    }
+  }
+
+  if (candidates.length === 0) return null;
+
+  candidates.sort((a, b) => {
+    const aSafe = a.clearance >= MIN_JUNCTION_CLEARANCE_METERS ? 1 : 0;
+    const bSafe = b.clearance >= MIN_JUNCTION_CLEARANCE_METERS ? 1 : 0;
+    if (aSafe !== bSafe) return bSafe - aSafe;
+
+    // Maximize clearance first among safe candidates — Google snaps aggressively.
+    if (Math.abs(a.clearance - b.clearance) > 40) return b.clearance - a.clearance;
+
+    const aLong = a.edgeLength >= PREFERRED_EDGE_LENGTH_METERS ? 1 : 0;
+    const bLong = b.edgeLength >= PREFERRED_EDGE_LENGTH_METERS ? 1 : 0;
+    if (aLong !== bLong) return bLong - aLong;
+
+    if (Math.abs(a.edgeLength - b.edgeLength) > 200) return b.edgeLength - a.edgeLength;
+    return a.targetDelta - b.targetDelta;
+  });
+
+  const best = candidates[0];
+  // Refuse to place a pin that sits on top of an intersection — better to
+  // skip this target than force Google onto a side street.
+  if (best.clearance < MIN_JUNCTION_CLEARANCE_METERS) {
+    return null;
+  }
+
+  const entryNode = path.nodeIds[best.edgeIndex];
+  const exitNode = path.nodeIds[best.edgeIndex + 1];
+  const edge = path.edges[best.edgeIndex];
   const anchorNodeId = edge.from === entryNode || edge.to === exitNode ? exitNode : entryNode;
 
   return {
-    edgeIndex,
-    distanceAlong: cumulative[interiorIndex],
-    polylineIndex: interiorIndex,
+    edgeIndex: best.edgeIndex,
+    distanceAlong: best.distanceAlong,
+    polylineIndex: best.polylineIndex,
     anchorNodeId,
   };
 }
@@ -598,12 +765,12 @@ function placePinOnStretch(
   edgeRanges: EdgeDistanceRange[],
   stretch: SkippedStretch,
   existing: DivergencePin[],
-  totalLength: number
+  totalLength: number,
+  junctions: Coordinates[]
 ): DivergencePin | null {
-  // Pin at the geographic midpoint of the whole skipped stretch (not the
-  // single highest-scoring edge). The old max-edge heuristic parked the
-  // Lyons pin on the far east stub so Google could reach it via I-8/CA-94
-  // without driving Lyons at all.
+  // Target the geographic midpoint of the skipped stretch, then relocate onto
+  // the longest high-clearance edge nearby so we never park on a short edge
+  // next to a residential side-street junction.
   const firstRange = edgeRanges[stretch.edgeIndices[0]];
   const lastRange = edgeRanges[stretch.edgeIndices[stretch.edgeIndices.length - 1]];
   if (!firstRange || !lastRange || firstRange.startIndex < 0 || lastRange.endIndex < 0) {
@@ -611,58 +778,17 @@ function placePinOnStretch(
   }
 
   const stretchMidDistance = (firstRange.startDistance + lastRange.endDistance) / 2;
-  if (
-    stretchMidDistance < ENDPOINT_CLEARANCE_METERS ||
-    totalLength - stretchMidDistance < ENDPOINT_CLEARANCE_METERS
-  ) {
-    return null;
-  }
-  if (existing.some(p => Math.abs(p.distanceAlong - stretchMidDistance) < MIN_PIN_SEPARATION_METERS)) {
-    return null;
-  }
-
-  // Find which stretch edge contains the midpoint; fall back across neighbors.
-  let targetEdgeIndex = stretch.edgeIndices[0];
-  for (const edgeIndex of stretch.edgeIndices) {
-    const range = edgeRanges[edgeIndex];
-    if (range && stretchMidDistance >= range.startDistance && stretchMidDistance <= range.endDistance) {
-      targetEdgeIndex = edgeIndex;
-      break;
-    }
-  }
-
-  const tryEdge = (edgeIndex: number): DivergencePin | null => {
-    const range = edgeRanges[edgeIndex];
-    if (!range || range.startIndex < 0) return null;
-    const targetDistance = Math.min(
-      Math.max(stretchMidDistance, range.startDistance),
-      range.endDistance
-    );
-    const interiorIndex = pickInteriorVertex(polyline, cumulative, range, targetDistance);
-    if (interiorIndex === null) return null;
-
-    const entryNode = path.nodeIds[edgeIndex];
-    const exitNode = path.nodeIds[edgeIndex + 1];
-    const edge = path.edges[edgeIndex];
-    const anchorNodeId = edge.from === entryNode || edge.to === exitNode ? exitNode : entryNode;
-
-    return {
-      edgeIndex,
-      distanceAlong: cumulative[interiorIndex],
-      polylineIndex: interiorIndex,
-      anchorNodeId,
-    };
-  };
-
-  const ordered = [
-    targetEdgeIndex,
-    ...stretch.edgeIndices.filter(i => i !== targetEdgeIndex),
-  ];
-  for (const edgeIndex of ordered) {
-    const pin = tryEdge(edgeIndex);
-    if (pin) return pin;
-  }
-  return null;
+  return pickJunctionSafePin(
+    path,
+    polyline,
+    cumulative,
+    edgeRanges,
+    stretch.edgeIndices,
+    stretchMidDistance,
+    existing,
+    totalLength,
+    junctions
+  );
 }
 
 interface EdgeDistanceRange {
@@ -697,33 +823,48 @@ function buildEdgeDistanceRanges(
   return ranges;
 }
 
-/** Prefer an interior geometry vertex so the pin is not on an ambiguous junction. */
-function pickInteriorVertex(
-  polyline: { point: Coordinates; edgeIndex: number }[],
-  cumulative: number[],
-  range: EdgeDistanceRange,
-  targetDistance: number
-): number | null {
-  if (range.startIndex < 0 || range.endIndex < 0) return null;
+/**
+ * Place one junction-safe pin near a distance along the path. Exported for
+ * unit tests that assert mid-segment / high-clearance selection.
+ */
+export function placeSafeWaypointNear(
+  path: GraphPath,
+  graph: RoadGraph,
+  targetDistanceMeters: number
+): { coordinates: Coordinates; clearanceMeters: number; edgeLengthMeters: number } | null {
+  const polyline = pathToPolyline(path);
+  if (polyline.length < 2) return null;
 
-  const span = range.endIndex - range.startIndex;
-  if (span <= 1) {
-    // Degenerate / two-point edge: only endpoints exist; skip to avoid junctions.
-    return null;
+  const cumulative: number[] = [0];
+  for (let i = 1; i < polyline.length; i++) {
+    cumulative.push(
+      cumulative[i - 1] + calculateDistance(polyline[i - 1].point, polyline[i].point)
+    );
   }
+  const totalLength = cumulative[cumulative.length - 1];
+  const edgeRanges = buildEdgeDistanceRanges(path, polyline, cumulative);
+  const junctions = collectJunctionCoordinates(graph);
+  const allEdges = path.edges.map((_, i) => i);
 
-  let bestIndex = range.startIndex + 1;
-  let bestDelta = Infinity;
-  for (let i = range.startIndex + 1; i < range.endIndex; i++) {
-    const delta = Math.abs(cumulative[i] - targetDistance);
-    if (delta < bestDelta) {
-      bestDelta = delta;
-      bestIndex = i;
-    }
-  }
-  if (bestIndex === range.startIndex || bestIndex === range.endIndex) return null;
-  void polyline;
-  return bestIndex;
+  const pin = pickJunctionSafePin(
+    path,
+    polyline,
+    cumulative,
+    edgeRanges,
+    allEdges,
+    targetDistanceMeters,
+    [],
+    totalLength,
+    junctions
+  );
+  if (!pin) return null;
+
+  const coordinates = polyline[pin.polylineIndex].point;
+  return {
+    coordinates,
+    clearanceMeters: clearanceToJunctions(coordinates, junctions),
+    edgeLengthMeters: path.edges[pin.edgeIndex].lengthMeters,
+  };
 }
 
 export type { RoadGraph };

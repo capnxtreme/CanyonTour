@@ -96,7 +96,11 @@ function App() {
       const roadData = await fetchOsmRoadData(resolvedStart, resolvedEnd);
 
       if (!roadData) {
-        setStatusMessage({ type: 'error', text: 'Could not load road data for this area. The OpenStreetMap service may be busy — try again in a minute.' });
+        setStatusMessage({
+          type: 'error',
+          text:
+            'Could not load OpenStreetMap road data (all Overpass mirrors failed or timed out). Wait a moment and try again — the map service is often briefly overloaded.',
+        });
       } else {
         setLoadingStatus('Building routes…');
         const options = await generateScenicRouteOptions(roadData, resolvedStart, resolvedEnd, {

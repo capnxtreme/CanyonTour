@@ -184,15 +184,21 @@ interface RouteOption {
 
 ### Route Generation Quality Controls
 - Maximum 9 pin waypoints per route (Google Maps share-URL intermediate cap)
-- Pins are placed only where a travel-time ("fastest") graph path would diverge
-  from the scenic route — mid-segment on the largest skipped scenic stretch;
-  zero pins when fastest already matches; minimum ~1.6 km separation; long
-  canyon runs get a coverage densify pass, then mid-corridor pins are
-  backward-pruned when neighboring pins already lock avoid=highways fastest
-- Pins are never placed within 1.5 km of start/end (Google handles approach)
+- Pins are placed where a travel-time ("fastest") graph path would diverge
+  from the scenic route — mid-segment on the largest skipped scenic stretch —
+  plus **protected canyon locks** on substantial twisty secondary/tertiary/
+  unclassified runs (~1 pin / 15 km) even when local fastest already agrees;
+  minimum ~1.6 km separation; long canyon runs also get an unprotected
+  coverage densify pass; mid-corridor densify pins are backward-pruned when
+  neighbors already lock avoid=highways fastest (protected locks never drop)
+- `findFastestPath` slows high-twistiness edges and, under `avoidHighways`,
+  skips only `motorway`/`motorway_link` (trunk surface highways stay open)
+- Pins are never placed within ~4 km of Start or ~1.5 km of End (Google
+  handles approach; short start-approach connectors never get U-turn pins;
+  destination spurs can still host a mid-spur lock)
 - Retained pins keep ≥200 m clearance from snap-risk junctions
-- Overpass uses a rotated corridor polygon (~70% of chord half-width, clamped
- 15–34 km, with start/end caps) so bowed corridors like Lyons Valley → Sunrise
+- Overpass uses a rotated corridor polygon (~72% of chord half-width, clamped
+ 15–36 km, with start/end caps) so bowed corridors like Lyons Valley → Sunrise
  Hwy stay inside while urban San Diego / coast stay out
 - Endpoints snap per connected component (minimizing combined snap distance)
   so a nearby disconnected road island can never break routing

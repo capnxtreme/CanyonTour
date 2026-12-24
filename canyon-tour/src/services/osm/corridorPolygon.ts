@@ -12,15 +12,18 @@ import { calculateDistance } from '../../utils/routing/geoUtils';
 
 /**
  * Perpendicular half-width as a fraction of chord length.
- * Hooley's→Wynola bows ~32 km (Sunrise Hwy / Laguna) off the chord, so the
- * fraction is set high enough that mid-length canyon corridors clear that bow
- * before the max clamp applies. Shorter trips still hit the 15 km floor.
+ * Hooley's→Wynola / Farmhouse bows ~32–35 km (Sunrise Hwy / Laguna connector)
+ * off the chord, so the fraction clears that bow before the max clamp.
+ * Shorter trips still hit the 15 km floor.
  */
-export const CORRIDOR_HALF_WIDTH_FRACTION = 0.70;
+export const CORRIDOR_HALF_WIDTH_FRACTION = 0.72;
 /** Minimum / maximum half-width (meters). */
 export const CORRIDOR_HALF_WIDTH_MIN_M = 15_000;
-/** Cap keeps Escondido (~35 km off-chord) outside while admitting Sunrise Hwy. */
-export const CORRIDOR_HALF_WIDTH_MAX_M = 34_000;
+/**
+ * Cap admits the Mount Laguna / Old Hwy 80 → Sunrise connector (~34.5 km
+ * off-chord on Hooleys→Farmhouse) while keeping Wynola's Escondido clip out.
+ */
+export const CORRIDOR_HALF_WIDTH_MAX_M = 36_000;
 /**
  * Padding beyond Start along the chord (meters). Kept shorter than the End
  * cap so a wide corridor does not scoop coastal San Diego behind the origin.

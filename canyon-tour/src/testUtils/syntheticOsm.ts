@@ -160,21 +160,29 @@ export function buildSyntheticNetworkWithAlternatives(): { elements: any[] } {
  * Single paved corridor with no alternate. Fastest path == scenic path, so
  * divergence-based Google Maps pinning should emit zero waypoints.
  */
+/**
+ * Short, nearly-straight single corridor (~3.5 km) with no alternate.
+ * Stays under protected-canyon lock thresholds so pathToWaypoints emits 0
+ * pins when findFastestPath already matches the scenic path.
+ */
 export function buildSingleCorridorNetwork(): { elements: any[] } {
   const elements: any[] = [];
   const addNode = (id: number, lat: number, lon: number) => {
     elements.push({ type: 'node', id, lat, lon });
   };
 
-  addNode(NODE_A_ID, BASE_LAT, WEST_LON);
-  addNode(NODE_B_ID, BASE_LAT, EAST_LON);
+  const westLon = -116.90;
+  const eastLon = -116.862; // ~3.5 km — below MIN_PROTECTED_CANYON_METERS
+
+  addNode(NODE_A_ID, BASE_LAT, westLon);
+  addNode(NODE_B_ID, BASE_LAT, eastLon);
 
   const nodeIds = [NODE_A_ID];
-  for (let i = 1; i <= 8; i++) {
+  for (let i = 1; i <= 4; i++) {
     const id = 100 + i;
-    // Mild zigzag so the road has geometry, but there is still no alternate.
-    const lat = BASE_LAT + (i % 2 === 1 ? 0.008 : 0);
-    addNode(id, lat, WEST_LON + (EAST_LON - WEST_LON) * (i / 9));
+    // Tiny wobble only — twistiness stays well below the canyon-lock bar.
+    const lat = BASE_LAT + (i % 2 === 1 ? 0.0004 : 0);
+    addNode(id, lat, westLon + (eastLon - westLon) * (i / 5));
     nodeIds.push(id);
   }
   nodeIds.push(NODE_B_ID);

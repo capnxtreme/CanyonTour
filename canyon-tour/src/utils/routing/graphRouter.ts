@@ -147,6 +147,18 @@ export function edgeCost(edge: GraphEdge, profile: RouteProfile, edgePenalties?:
     multiplier *= profile.twoLaneMultiplier;
   }
 
+  // Untagged / sub-2-lane unclassified rural lanes (no OSM lanes≥2 and no
+  // lane_markings=yes) are usually narrow single-track — heavily penalize so
+  // they cannot outrank real 2-lane secondary/tertiary canyons (Sunrise Hwy).
+  if (
+    profile.twistinessWeight > 0 &&
+    edge.highway === 'unclassified' &&
+    !(lanes >= 2) &&
+    edge.tags.lane_markings !== 'yes'
+  ) {
+    multiplier *= 3.2;
+  }
+
   // Soft suitability penalties (rough smoothness, tight width). Multiplicative
   // so smoothness=bad (~1.8) roughly triples edge cost vs a clean peer.
   if (edge.penalty > 0) {
@@ -198,12 +210,28 @@ export const DEFAULT_SPEED_KMH: Record<string, number> = {
   tertiary_link: 50,
 };
 
+/**
+ * Scale free-flow speed down on curvy roads. Google Maps (and real driving)
+ * averages ~25–30 mph on high-twist canyon secondaries even when OSM tags
+ * 40–45 mph, while straight primaries/trunks hold closer to their posted
+ * limit. Without this, findFastestPath falsely treats Lyons Valley–class
+ * roads as already-"fastest" under avoid=highways and places zero pins.
+ *
+ * Factor is 1.0 at twistiness ≤ 1.2 and falls toward ~0.55 at twistiness ≥ 4.
+ */
+export function twistinessSpeedFactor(twistiness: number): number {
+  if (twistiness <= 1.2) return 1;
+  const t = Math.min(Math.max(twistiness, 1.2), 4);
+  return 1 - 0.45 * ((t - 1.2) / (4 - 1.2));
+}
+
 /** Estimated free-flow travel time for an edge (Google-Maps-like "fastest"). */
 export function edgeTravelTimeSeconds(edge: GraphEdge): number {
   const taggedMph = parseMaxSpeedMph(edge.tags.maxspeed);
   const speedKmh =
     taggedMph !== null ? taggedMph * 1.60934 : DEFAULT_SPEED_KMH[edge.highway] ?? 55;
-  const safeKmh = Math.max(speedKmh, 5);
+  const effectiveKmh = speedKmh * twistinessSpeedFactor(edge.twistiness);
+  const safeKmh = Math.max(effectiveKmh, 5);
   return (edge.lengthMeters / 1000 / safeKmh) * 3600;
 }
 
@@ -332,7 +360,13 @@ export function findBestPath(
   return reconstructPath(graph, startNodeId, endNodeId, previous);
 }
 
-const FREEWAY_HIGHWAYS = new Set(['motorway', 'trunk', 'motorway_link', 'trunk_link']);
+/**
+ * Google Maps Universal URL `avoid=highways` blocks limited-access freeways
+ * only (`motorway` / `motorway_link`). Surface state highways tagged `trunk`
+ * (CA-67, CA-78, …) stay open — matching Google — so pin divergence can see
+ * those arterial shortcuts instead of treating Lyons Valley as already-fastest.
+ */
+const AVOID_HIGHWAYS_CLASSES = new Set(['motorway', 'motorway_link']);
 
 /** True when the scenic path itself uses motorway / motorway_link edges. */
 export function pathUsesMotorwayEdges(path: GraphPath): boolean {
@@ -353,8 +387,10 @@ export function scenicPathAvoidsHighways(path: GraphPath): boolean {
 
 export interface FastestPathOptions {
   /**
-   * When true, skip motorway/trunk edges — matches Google Maps Universal URL
-   * `avoid=highways` so pin divergence targets non-freeway arterial shortcuts.
+   * When true, skip limited-access freeways (`motorway` / `motorway_link`) —
+   * matches Google Maps Universal URL `avoid=highways`. Trunk / primary
+   * surface highways stay available so divergence pins fight CA-67 / CA-94
+   * style arterial peels.
    */
   avoidHighways?: boolean;
 }
@@ -392,7 +428,7 @@ export function findFastestPath(
     for (const { edgeId, neighbor } of neighbors) {
       if (settled.has(neighbor)) continue;
       const edge = graph.edges.get(edgeId)!;
-      if (options.avoidHighways && FREEWAY_HIGHWAYS.has(edge.highway)) continue;
+      if (options.avoidHighways && AVOID_HIGHWAYS_CLASSES.has(edge.highway)) continue;
       const cost = current.cost + edgeTravelTimeSeconds(edge);
       if (cost < (distances.get(neighbor) ?? Infinity)) {
         distances.set(neighbor, cost);

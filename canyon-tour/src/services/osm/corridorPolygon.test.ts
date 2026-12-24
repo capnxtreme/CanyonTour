@@ -94,6 +94,21 @@ describe('buildRotatedCorridorPolygon', () => {
   it('rejects identical start/end', () => {
     expect(() => buildRotatedCorridorPolygon(HOOLEYS, HOOLEYS)).toThrow(/distinct/i);
   });
+
+  it('keeps the Mount Laguna / Sunrise connector inside Hooleys→Farmhouse 78', () => {
+    // Farmhouse chord is shorter/ differently oriented than Wynola: the Old
+    // Hwy 80 → Sunrise gap (~34.5 km off-chord) must stay fetchable or the
+    // Sunrise Highway corridor option disappears.
+    const FARMHOUSE = { lat: 33.1095066, lon: -116.6744559 };
+    const HOOLEYS_LIVE = { lat: 32.7371474, lon: -116.939942 };
+    const { ring, halfWidthMeters } = buildRotatedCorridorPolygon(
+      HOOLEYS_LIVE,
+      FARMHOUSE
+    );
+    expect(halfWidthMeters).toBeGreaterThan(34_500);
+    expect(pointInPolygon({ lat: 32.863, lon: -116.42 }, ring)).toBe(true);
+    expect(pointInPolygon({ lat: 32.872, lon: -116.419 }, ring)).toBe(true);
+  });
 });
 
 describe('pointInPolygon', () => {

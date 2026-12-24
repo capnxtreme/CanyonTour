@@ -115,6 +115,40 @@ describe('getRoadSuitability — hard exclusions', () => {
     expect(result.exclude).toBe(false);
     expect(result.penaltyScore).toBe(0);
   });
+
+  test.each(['FR 13S03', 'FR 13S08', 'FS 1N09', 'NF 2S01', 'NFSR 14S05'])(
+    'excludes USFS forest road ref=%s',
+    ref => {
+      expect(
+        getRoadSuitability({
+          highway: 'unclassified',
+          surface: 'asphalt',
+          ref,
+        }).exclude
+      ).toBe(true);
+    }
+  );
+
+  test('excludes forest_road=yes even without a USFS ref', () => {
+    expect(
+      getRoadSuitability({
+        highway: 'unclassified',
+        surface: 'asphalt',
+        forest_road: 'yes',
+      }).exclude
+    ).toBe(true);
+  });
+
+  test('does not exclude ordinary state-route refs', () => {
+    expect(
+      getRoadSuitability({
+        highway: 'primary',
+        surface: 'asphalt',
+        lanes: '2',
+        ref: 'CA 79',
+      }).exclude
+    ).toBe(false);
+  });
 });
 
 describe('getRoadSuitability — smoothness cost penalties', () => {

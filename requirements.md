@@ -104,11 +104,16 @@ Requirements that drive the graph router and share-URL pins:
    (OSM metadata only — never street names):
    - unpaved / non-paved `surface` values (dirt, gravel, compacted, cobblestone, …)
    - any `tracktype` tag (USFS / forest-road style, even when surface=asphalt)
+   - USFS / National Forest road refs matching `/^(FR|FS|NF|NFSR)\b/i` (e.g.
+     `FR 13S03`) and `forest_road=yes` — narrow single-lane backcountry roads
    - `highway=track` and non-public `access` / `motor_vehicle` (private, forestry,
      permit, destination, …)
    - roads with `<2` lanes (freeway classes exempt for ramps)
    Rough `smoothness` (`intermediate` mild; `bad` and worse strong) is a **cost
-   penalty**, not a hard exclude (`impassable` is excluded).
+   penalty**, not a hard exclude (`impassable` is excluded). Untagged
+   `unclassified` roads without `lanes≥2` (and without `lane_markings=yes`)
+   get a **heavy scenic cost penalty** so they cannot outrank real 2-lane
+   secondary/tertiary canyons.
 2. **Prefer canyon classes**: secondary / tertiary / unclassified with high
    geometry-derived twistiness; 2-lane and 45–65 mph get soft cost discounts.
    Motorways stay in the graph with a calibrated scenic cost so a **short**
@@ -117,10 +122,11 @@ Requirements that drive the graph router and share-URL pins:
 3. **Rotated Overpass corridor polygon**: arterials are fetched inside a
    rotated rectangle oriented along the start→end chord (not an axis-aligned
    county-scale bbox). Half-width is a fraction of chord length (clamped
-   ~15–34 km) so bowed canyon corridors (Lyons Valley, Sunrise Hwy) stay
-   inside while downtown San Diego / Chula Vista / Escondido / coast stay
-   out. End-caps extend past Start (~6 km) and End (~12.5 km) for canyon
-   mouths and destination spurs.
+   ~15–36 km) so bowed canyon corridors (Lyons Valley, Sunrise Hwy / Mount
+   Laguna connector) stay inside while downtown San Diego / Chula Vista /
+   Escondido / coast stay out on the gold-standard Wynola chord. End-caps
+   extend past Start (~6 km) and End (~12.5 km) for canyon mouths and
+   destination spurs.
 3b. **Scoped Overpass fetch (responsive UI)**: inside the corridor polygon,
    query only arterials + links (`motorway|trunk|primary|secondary|tertiary|
    unclassified` and their `_link` classes) with unpaved/tracktype exclusions.
@@ -141,7 +147,24 @@ Requirements that drive the graph router and share-URL pins:
    share URL. Place pins via **iterative fastest-path divergence anchoring**:
    only add a mid-segment pin where a travel-time shortest path on the OSM
    graph would skip the scenic corridor (avoiding ambiguous junctions). Use
-   fewer than 9 — including zero — when Google would already stay on-route.
+   fewer than 9 — including zero — when Google would already stay on-route
+   **and** no substantial twisty canyon corridor needs a protected lock.
+4b. **Realistic travel-time model for pin divergence**: `findFastestPath`
+   estimates Google-like drive time with (a) OSM maxspeed / class defaults
+   and (b) a **twistiness speed factor** that slows high-curve canyon roads
+   (twistiness ≫ 1.2 → effective ~25–30 mph) relative to straight arterials.
+   `avoidHighways` skips only limited-access `motorway` / `motorway_link`
+   (matching Google Maps) — **not** surface `trunk` / `trunk_link` state
+   highways like CA-67 / CA-78 — so divergence sees those arterial peels.
+4c. **Protected canyon corridor locks**: independently of divergence, every
+   contiguous secondary/tertiary/unclassified run ≥~4.5 km with elevated
+   twistiness (≥1.2 length-weighted) gets junction-cleared (≥200 m)
+   **protected** anchor pins (~1 per 15 km on long canyons, so ~2 clean
+   pins on a ~28 km Lyons Valley–class corridor). Pins are never placed
+   within ~4 km of Start (so short approach connectors cannot force a
+   Google U-turn) or ~1.5 km of End (so destination spurs can still lock).
+   `pruneRedundantPins` never drops these locks (still respects the 9-pin
+   cap and ≥1.6 km pin separation).
 5. **Universal share URLs**: emit official Google Maps Directions Universal
    URLs (`https://www.google.com/maps/dir/?api=1&origin=…&destination=…&waypoints=…&travelmode=driving`).
    `avoid=highways` is **conditional per option**: when the scenic `GraphPath`
@@ -179,22 +202,27 @@ Requirements that drive the graph router and share-URL pins:
    (degree≥3 nodes that touch residential / tertiary / unclassified side
    streets) so Google Maps cannot snap onto nearby side streets. Pure primary
    through-junctions do not block placement.
-6c. **Backward waypoint pruning**: after divergence + coverage placement,
-   iteratively remove **mid-corridor** intermediate pins (last→first) when
-   both neighbors are other pins (not route start/end) and the fastest
-   `avoid=highways` graph path between those neighbors still follows the
-   chosen scenic corridor within the skip tolerance. Outermost pins
-   (approach / spur mouths) are kept. Retained pins remain a subset of
+6c. **Backward waypoint pruning**: after divergence + coverage + protected
+   canyon locks, iteratively remove **mid-corridor** intermediate pins
+   (last→first) when both neighbors are other pins (not route start/end)
+   and the fastest `avoid=highways` graph path between those neighbors still
+   follows the chosen scenic corridor within the skip tolerance. Outermost
+   pins (approach / spur mouths) and **protected** canyon / spur-entrance /
+   unique-corridor locks are kept. Retained pins remain a subset of
    junction-cleared placements (≥200 m). Name-free: topology and OSM
    metadata only.
 6d. **Destination-spur far-entrance lock**: when the scenic path approaches
    a destination spur via its far junction (`entranceNodeId`), place a
    junction-cleared (≥200 m) pin on the through-road approach just before
-   that entrance (or, failing that, on the first third of the spur past the
-   entrance — never the destination half). Mark it protected so pruning
-   cannot drop it. A pin only on the destination half of the spur is not
-   enough: an external router can approach that pin from the near side and
-   U-turn back, skipping the far-junction approach.
+   that entrance (or, failing that, on the first ~25–28% of the spur past the
+   entrance — never the destination / exit half). Mark it `spur_entrance`
+   protected so pruning **and** protected canyon locks cannot drop or crowd
+   it out — this lock runs **before** canyon locks and may displace a canyon
+   lock under the 9-pin cap. A mid-spur canyon pin within a few km of the
+   entrance does **not** count as the entrance lock (that still allows a
+   near-side / west-side U-turn, e.g. Wynola). Same rule applies when the
+   destination sits slightly past the spur end on a primary (Farmhouse 78
+   past Wynola on CA-79).
 6e. **Unique-corridor lock for alternative options**: Options 2+ compare
    edge IDs against earlier kept paths and find the longest contiguous
    unique corridor stretch (≥3 km of secondary/tertiary/unclassified/primary).

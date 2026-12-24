@@ -27,6 +27,7 @@ import {
   buildSingleCorridorNetwork,
   buildScenicWithHighwayBypass,
   buildMultiCorridorSwapNetwork,
+  buildTravelTimeCompetitiveAltNetwork,
   NODE_A_ID,
   NODE_B_ID,
 } from '../../testUtils/syntheticOsm';
@@ -167,6 +168,33 @@ describe('generateScenicRouteOptions', () => {
     // Among kept options we should see either a partial swap (Shared + North)
     // or a full alternate (West Fork), with distinct titles.
     expect(new Set(titles).size).toBe(titles.length);
+  });
+
+  test('option 2 keeps a junction-cleared pin on its unique corridor after pruning', async () => {
+    const swapStart: Coordinates = { lat: 32.7, lon: -117.05 };
+    const swapEnd: Coordinates = { lat: 32.7, lon: -116.85 };
+    const options = await generateScenicRouteOptions(
+      buildTravelTimeCompetitiveAltNetwork(),
+      swapStart,
+      swapEnd
+    );
+
+    expect(options.length).toBeGreaterThanOrEqual(2);
+    const option1 = options[0];
+    const option2 = options[1];
+    expect(option1.name).toMatch(/Twisty Scenic/);
+    expect(option2.name).toMatch(/Fast Alt/);
+
+    // Unique-corridor lock: Option 2 must retain a pin on Fast Alt Corridor
+    // even when the OSM travel-time model thinks that corridor is already
+    // competitive / fastest (Google may still snap back to Option 1).
+    const uniquePin = option2.waypoints.find(wp => wp.location === 'Fast Alt Corridor');
+    expect(uniquePin).toBeDefined();
+    expect(uniquePin!.coordinates).toBeDefined();
+
+    const graph = buildRoadGraph(buildTravelTimeCompetitiveAltNetwork());
+    const junctions = collectJunctionCoordinates(graph);
+    expect(clearanceToJunctions(uniquePin!.coordinates!, junctions)).toBeGreaterThanOrEqual(200);
   });
 
   test('returns empty list when the area has no suitable roads', async () => {

@@ -407,3 +407,74 @@ export function buildMultiCorridorSwapNetwork(): { elements: any[] } {
 
   return { elements };
 }
+
+/**
+ * Two corridors where the alternative is travel-time competitive (so
+ * divergence / pruning may emit no pin) while remaining a distinct scenic
+ * option. Used to assert unique-corridor lock pins on Option 2+.
+ *
+ *   A ── Twisty Scenic Rd (high twist, slower) ── B
+ *   A ── Fast Alt Corridor (milder, faster) ──── B
+ */
+export function buildTravelTimeCompetitiveAltNetwork(): { elements: any[] } {
+  const elements: any[] = [];
+  const addNode = (id: number, lat: number, lon: number) => {
+    elements.push({ type: 'node', id, lat, lon });
+  };
+
+  const westLon = -117.05;
+  const eastLon = -116.85; // ~19 km
+  const baseLat = 32.7;
+
+  addNode(NODE_A_ID, baseLat, westLon);
+  addNode(NODE_B_ID, baseLat, eastLon);
+
+  // Scenic winner: shorter high-twist secondary (cost floor ≈ length), slower.
+  const scenicIds = [NODE_A_ID];
+  for (let i = 1; i < 12; i++) {
+    const id = 200 + i;
+    const lat = baseLat + (i % 2 === 1 ? 0.014 : 0);
+    addNode(id, lat, westLon + (eastLon - westLon) * (i / 12));
+    scenicIds.push(id);
+  }
+  scenicIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 7100,
+    nodes: scenicIds,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '35 mph',
+      name: 'Twisty Scenic Rd',
+    },
+  });
+
+  // Alternative: moderately twisty + faster posted speed. Scenic cost still
+  // prefers Twisty Scenic Rd, but travel-time routing prefers this corridor,
+  // so Option 2 can look "already locked" to the OSM model unless a unique-
+  // corridor pin is forced.
+  const altIds = [NODE_A_ID];
+  for (let i = 1; i < 18; i++) {
+    const id = 300 + i;
+    const lat = baseLat - 0.02 - (i % 2 === 1 ? 0.01 : 0);
+    addNode(id, lat, westLon + (eastLon - westLon) * (i / 18));
+    altIds.push(id);
+  }
+  altIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 7200,
+    nodes: altIds,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '55 mph',
+      name: 'Fast Alt Corridor',
+    },
+  });
+
+  return { elements };
+}

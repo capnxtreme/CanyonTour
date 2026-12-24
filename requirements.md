@@ -135,6 +135,14 @@ Requirements that drive the graph router and share-URL pins:
    cannot drop it. A pin only on the destination half of the spur is not
    enough: an external router can approach that pin from the near side and
    U-turn back, skipping the far-junction approach.
+6e. **Unique-corridor lock for alternative options**: Options 2+ compare
+   edge IDs against earlier kept paths and find the longest contiguous
+   unique corridor stretch (≥3 km of secondary/tertiary/unclassified/primary).
+   Place a junction-cleared (≥200 m) protected pin near that stretch's
+   midpoint; if the unique stretch exceeds 20 km, also lock ~25% and ~75%
+   so Google cannot fall back to the previous option's faster corridor.
+   Name-free: edge-set comparison only. These pins are protected from
+   backward pruning.
 7. **No retracing / contiguous routes**: Dijkstra never revisits a node within
    a single search. Across concatenated corridor-completion legs, out-and-back
    spurs (reversed undirected edges on the same road) are stripped, and canyon-

@@ -319,7 +319,13 @@ async function main() {
       );
     }
 
-    const pins = pathToWaypoints(path, CORE_SCENIC_PROFILE, graph, destinationSpur);
+    const pins = pathToWaypoints(
+      path,
+      CORE_SCENIC_PROFILE,
+      graph,
+      destinationSpur,
+      paths.slice(0, i)
+    );
     console.log(`  Pins (${pins.length}):`);
     pins.forEach(pin =>
       console.log(

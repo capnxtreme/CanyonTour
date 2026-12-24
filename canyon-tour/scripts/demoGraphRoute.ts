@@ -91,7 +91,13 @@ async function main() {
     if (index > 0) {
       console.log(`  Overlap vs option 1: ${(pathOverlapFraction(path, paths[0]) * 100).toFixed(1)}%`);
     }
-    const pins = pathToWaypoints(path, CORE_SCENIC_PROFILE, graph, destinationSpur);
+    const pins = pathToWaypoints(
+      path,
+      CORE_SCENIC_PROFILE,
+      graph,
+      destinationSpur,
+      paths.slice(0, index)
+    );
     console.log(`  Pin waypoints (${pins.length}):`);
     pins.forEach(pin =>
       console.log(

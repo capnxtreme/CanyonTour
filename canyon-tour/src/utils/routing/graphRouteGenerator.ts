@@ -80,6 +80,21 @@ const SPUR_APPROACH_LOCK_OFFSET_METERS = 900;
  */
 const SPUR_EARLY_LOCK_FRACTION = 0.28;
 
+/** Unique corridor stretch must be at least this long to force a lock pin. */
+const MIN_UNIQUE_CORRIDOR_METERS = 3000;
+/** Extra lock pins when the unique stretch is long enough that Google can peel off. */
+const LONG_UNIQUE_CORRIDOR_METERS = 20000;
+/** Unique-corridor highways we are willing to pin (name-free). */
+const UNIQUE_CORRIDOR_HIGHWAYS = new Set([
+  'secondary',
+  'tertiary',
+  'unclassified',
+  'primary',
+  'secondary_link',
+  'tertiary_link',
+  'primary_link',
+]);
+
 /** Highway classes Google tends to snap a nearby pin onto. */
 const SNAP_RISK_HIGHWAYS = new Set([
   'residential',
@@ -190,7 +205,13 @@ export async function generateScenicRouteOptions(
 
   for (let i = 0; i < keptPaths.length; i++) {
     const path = keptPaths[i];
-    const waypoints = pathToWaypoints(path, profile, graph, destinationSpur);
+    const waypoints = pathToWaypoints(
+      path,
+      profile,
+      graph,
+      destinationSpur,
+      keptPaths.slice(0, i)
+    );
     const waypointCoords = waypoints.map(wp => wp.coordinates!);
     const directions = await getDirections(start, end, waypointCoords, directionsOptions);
     const title = titles[i] ?? `Scenic option ${i + 1}`;
@@ -679,14 +700,18 @@ interface SkippedStretch {
  * 7. Lock the far entrance of a destination spur (approach / first-third)
  *    so Google cannot approach the destination-side pin from the near side
  *    and U-turn — protected from pruning.
- * 8. Backward-prune any non-protected mid-corridor pin whose neighbors
+ * 8. For corridor-diverse alternatives, lock the longest unique stretch
+ *    versus earlier options with a protected junction-cleared pin (Google
+ *    otherwise snaps back to the previous option's faster corridor).
+ * 9. Backward-prune any non-protected mid-corridor pin whose neighbors
  *    already lock the corridor (fastest avoid=highways follows scenic).
  */
 export function pathToWaypoints(
   path: GraphPath,
   profile: RouteProfile,
   graph: RoadGraph,
-  destinationSpur: ScenicSpur | null = null
+  destinationSpur: ScenicSpur | null = null,
+  priorPaths: GraphPath[] = []
 ): SuggestedWaypoint[] {
   if (path.edges.length === 0 || path.nodeIds.length < 2) return [];
 
@@ -761,9 +786,25 @@ export function pathToWaypoints(
     );
   }
 
+  // Alternative options: Google can ignore our OSM travel-time model and
+  // snap back to an earlier option's faster corridor unless the unique
+  // distinguishing stretch has a protected pin.
+  if (priorPaths.length > 0) {
+    ensureUniqueCorridorLocks(
+      path,
+      priorPaths,
+      polyline,
+      cumulative,
+      edgeRanges,
+      pins,
+      totalLength,
+      junctions
+    );
+  }
+
   // Backward prune: drop redundant mid-corridor pins whose neighboring pins
   // already lock the scenic corridor. Outermost pins and protected spur-
-  // entrance locks stay.
+  // entrance / unique-corridor locks stay.
   if (pins.length > 0) {
     pruneRedundantPins(path, graph, pins, avoidHighways);
   }
@@ -989,6 +1030,158 @@ export function pruneRedundantPins(
       }
     }
   }
+}
+
+/**
+ * Contiguous runs of this path's edges that do not appear on any earlier
+ * selected option, restricted to corridor highway classes. Name-free: edge
+ * IDs and OSM highway class only.
+ */
+export function findUniqueCorridorRuns(
+  path: GraphPath,
+  priorPaths: GraphPath[]
+): number[][] {
+  if (priorPaths.length === 0) return [];
+  const priorIds = new Set(priorPaths.flatMap(p => p.edges.map(e => e.id)));
+  const uniqueIdx: number[] = [];
+  path.edges.forEach((edge, index) => {
+    if (priorIds.has(edge.id)) return;
+    if (!UNIQUE_CORRIDOR_HIGHWAYS.has(edge.highway)) return;
+    uniqueIdx.push(index);
+  });
+  return contiguousRuns(uniqueIdx).filter(run => {
+    const meters = run.reduce((sum, idx) => sum + path.edges[idx].lengthMeters, 0);
+    return meters >= MIN_UNIQUE_CORRIDOR_METERS;
+  });
+}
+
+function runLengthMeters(path: GraphPath, run: number[]): number {
+  return run.reduce((sum, idx) => sum + path.edges[idx].lengthMeters, 0);
+}
+
+/**
+ * Lock the longest unique corridor stretch of a diverse alternative so Google
+ * Maps cannot fall back to an earlier option. Places a junction-cleared pin
+ * near the midpoint (plus extra locks when the stretch exceeds 20 km) and
+ * marks those pins protected so pruning cannot drop them.
+ */
+function ensureUniqueCorridorLocks(
+  path: GraphPath,
+  priorPaths: GraphPath[],
+  polyline: { point: Coordinates; edgeIndex: number }[],
+  cumulative: number[],
+  edgeRanges: EdgeDistanceRange[],
+  pins: DivergencePin[],
+  totalLength: number,
+  junctions: Coordinates[]
+): void {
+  const runs = findUniqueCorridorRuns(path, priorPaths);
+  if (runs.length === 0) return;
+
+  const longest = runs.reduce((best, run) =>
+    runLengthMeters(path, run) > runLengthMeters(path, best) ? run : best
+  );
+  const length = runLengthMeters(path, longest);
+  const startDist = edgeRanges[longest[0]]?.startDistance ?? 0;
+  const endDist = edgeRanges[longest[longest.length - 1]]?.endDistance ?? startDist;
+  if (!Number.isFinite(startDist) || !Number.isFinite(endDist) || endDist <= startDist) {
+    return;
+  }
+
+  const fractions = length > LONG_UNIQUE_CORRIDOR_METERS ? [0.25, 0.5, 0.75] : [0.5];
+  for (const fraction of fractions) {
+    const targetDistance = startDist + (endDist - startDist) * fraction;
+    placeProtectedUniqueLockPin(
+      path,
+      polyline,
+      cumulative,
+      edgeRanges,
+      longest,
+      targetDistance,
+      pins,
+      totalLength,
+      junctions
+    );
+  }
+}
+
+function placeProtectedUniqueLockPin(
+  path: GraphPath,
+  polyline: { point: Coordinates; edgeIndex: number }[],
+  cumulative: number[],
+  edgeRanges: EdgeDistanceRange[],
+  candidateEdgeIndices: number[],
+  targetDistance: number,
+  pins: DivergencePin[],
+  totalLength: number,
+  junctions: Coordinates[]
+): void {
+  const already = pins.find(
+    p =>
+      candidateEdgeIndices.includes(p.edgeIndex) &&
+      Math.abs(p.distanceAlong - targetDistance) < MIN_PIN_SEPARATION_METERS
+  );
+  if (already) {
+    already.protected = true;
+    return;
+  }
+
+  const pin =
+    pickNearTargetSafePin(
+      path,
+      polyline,
+      cumulative,
+      edgeRanges,
+      candidateEdgeIndices,
+      targetDistance,
+      pins,
+      totalLength,
+      junctions
+    ) ??
+    pickJunctionSafePin(
+      path,
+      polyline,
+      cumulative,
+      edgeRanges,
+      candidateEdgeIndices,
+      targetDistance,
+      pins,
+      totalLength,
+      junctions
+    );
+
+  if (!pin) return;
+
+  const nearby = pins.find(
+    p => Math.abs(p.distanceAlong - pin!.distanceAlong) < MIN_PIN_SEPARATION_METERS
+  );
+  if (nearby) {
+    nearby.protected = true;
+    return;
+  }
+
+  if (pins.length >= MAX_WAYPOINTS) {
+    if (!dropUnprotectedPinForCap(pins)) return;
+  }
+
+  pin.protected = true;
+  pins.push(pin);
+  pins.sort((a, b) => a.distanceAlong - b.distanceAlong);
+}
+
+/** Free one Google Maps pin slot without touching protected locks. */
+function dropUnprotectedPinForCap(pins: DivergencePin[]): boolean {
+  for (let i = pins.length - 2; i >= 1; i--) {
+    if (pins[i].protected) continue;
+    pins.splice(i, 1);
+    return true;
+  }
+  for (let i = pins.length - 1; i >= 0; i--) {
+    if (pins[i].protected) continue;
+    pins.splice(i, 1);
+    return true;
+  }
+  return false;
 }
 
 /**

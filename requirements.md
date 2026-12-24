@@ -64,7 +64,9 @@ A web application that helps users plan and share scenic canyon drives with frie
 
 ## Technical Stack
 - Frontend: React 19 + TypeScript + Vite (app in `canyon-tour/`)
-- Maps: **Leaflet + Carto Voyager tiles** as the first-class keyless map;
+- Maps: **Leaflet + OpenStreetMap tiles** as the first-class keyless map
+  (Esri World Street Map on tile errors). Carto raster tiles now require an
+  API key and watermark unauthenticated requests;
   Google Maps JS API remains optional when `VITE_GOOGLE_MAPS_API_KEY` is set
 - QR Code: qrcode.react
 - Styling: Tailwind CSS
@@ -74,11 +76,15 @@ A web application that helps users plan and share scenic canyon drives with frie
 
 ## UX / Keyless Mode (Phase 1 polish)
 
-1. **Interactive keyless map**: Leaflet with free Carto Voyager tiles (OSM
-   fallback). Selected corridor is a bold polyline with numbered waypoint
-   markers + Start/End; other options render as clickable ghost polylines.
+1. **Interactive keyless map**: Leaflet with OpenStreetMap tiles (Esri World
+   Street Map fallback). Carto raster tiles are unusable without an API key
+   (they watermark "API KEY REQUIRED"). Selected corridor is a bold polyline
+   with numbered waypoint markers + Start/End; other options render as
+   clickable ghost polylines.
 2. **Autocomplete**: suggestions dropdown anchors under the input (not the
-   label). Labels are compact (`Hooleys, El Cajon, CA`), not full postal dumps.
+   label) and closes when the field blurs, including when a slow geocoder
+   response arrives later. Labels are compact (`Hooleys, El Cajon, CA` /
+   `Jamul, CA`), not full postal dumps or duplicated city names.
 3. **Sidebar**: stacked Start/End with swap; full-width Find Scenic Routes.
    No duplicate Generate button, no dead Avoid highways/tolls checkboxes, no
    non-functional Add Custom Waypoint UI.

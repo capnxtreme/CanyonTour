@@ -27,6 +27,14 @@ describe('formatLocationLabel', () => {
     expect(
       shortenDisplayName('Jamul, San Diego County, California, USA')
     ).toBe('Jamul, CA');
+
+    expect(
+      shortenDisplayName('Jamul, Jamul, San Diego County, California, USA')
+    ).toBe('Jamul, CA');
+
+    expect(
+      shortenDisplayName('Julian, Julian, San Diego County, California, United States')
+    ).toBe('Julian, CA');
   });
 
   test('formats structured Photon-style parts', () => {

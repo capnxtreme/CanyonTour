@@ -43,6 +43,7 @@ describe('LocationAutocomplete', () => {
     rerender(
       <LocationAutocomplete id="start" label="Start" value="Jamul" onChange={onChange} />
     );
+    fireEvent.focus(screen.getByRole('combobox'));
 
     await waitFor(
       () => {
@@ -67,6 +68,7 @@ describe('LocationAutocomplete', () => {
     rerender(
       <LocationAutocomplete id="start" label="Start" value="Jamul" onChange={vi.fn()} />
     );
+    fireEvent.focus(screen.getByRole('combobox'));
 
     await waitFor(() => {
       expect(screen.getByRole('listbox')).toBeInTheDocument();
@@ -140,6 +142,7 @@ describe('LocationAutocomplete', () => {
         onChange={vi.fn()}
       />
     );
+    fireEvent.focus(screen.getByRole('combobox'));
 
     await waitFor(
       () => {
@@ -202,6 +205,59 @@ describe('LocationAutocomplete', () => {
     );
   });
 
+  test('does not reopen suggestions after the field has blurred', async () => {
+    const { rerender } = render(
+      <LocationAutocomplete id="start" label="Start" value="Jamul" onChange={vi.fn()} />
+    );
+    fireEvent.focus(screen.getByRole('combobox'));
+
+    await waitFor(() => {
+      expect(screen.getByRole('listbox')).toBeInTheDocument();
+    }, { timeout: 2000 });
+
+    fireEvent.blur(screen.getByRole('combobox'));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+    }, { timeout: 500 });
+
+    // A late search completion (or parent re-render) must not pop the list back open.
+    rerender(
+      <LocationAutocomplete id="start" label="Start" value="Jamul " onChange={vi.fn()} />
+    );
+
+    await waitFor(() => {
+      expect(fetch).toHaveBeenCalled();
+    }, { timeout: 2000 });
+
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+  });
+
+  test('does not show Searching again after the field is re-enabled with the same value', async () => {
+    const { rerender } = render(
+      <LocationAutocomplete id="start" label="Start" value="Jamul" onChange={vi.fn()} />
+    );
+    fireEvent.focus(screen.getByRole('combobox'));
+
+    await waitFor(() => {
+      expect(screen.getByRole('listbox')).toBeInTheDocument();
+    }, { timeout: 2000 });
+
+    const callsAfterFirstSearch = (fetch as ReturnType<typeof vi.fn>).mock.calls.length;
+
+    rerender(
+      <LocationAutocomplete id="start" label="Start" value="Jamul" disabled onChange={vi.fn()} />
+    );
+    rerender(
+      <LocationAutocomplete id="start" label="Start" value="Jamul" onChange={vi.fn()} />
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect((fetch as ReturnType<typeof vi.fn>).mock.calls.length).toBe(callsAfterFirstSearch);
+    expect(screen.queryByText('Searching…')).not.toBeInTheDocument();
+  });
+
   test('selecting a suggestion calls onSelect with coords', async () => {
     const onChange = vi.fn();
     const onSelect = vi.fn();
@@ -226,6 +282,7 @@ describe('LocationAutocomplete', () => {
         onSelect={onSelect}
       />
     );
+    fireEvent.focus(screen.getByRole('combobox'));
 
     await waitFor(
       () => {

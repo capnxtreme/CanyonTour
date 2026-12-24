@@ -79,11 +79,14 @@ export function buildPhotonSearchUrl(
 }
 
 function dedupeSuggestions(items: LocationSuggestion[]): LocationSuggestion[] {
-  const seen = new Set<string>();
+  const seenCoords = new Set<string>();
+  const seenLabels = new Set<string>();
   return items.filter((s) => {
-    const key = `${s.lat.toFixed(4)},${s.lon.toFixed(4)}`;
-    if (seen.has(key)) return false;
-    seen.add(key);
+    const coordKey = `${s.lat.toFixed(4)},${s.lon.toFixed(4)}`;
+    const labelKey = s.label.trim().toLowerCase();
+    if (seenCoords.has(coordKey) || seenLabels.has(labelKey)) return false;
+    seenCoords.add(coordKey);
+    seenLabels.add(labelKey);
     return true;
   });
 }

@@ -292,7 +292,8 @@ async function main() {
     );
     console.log(`  Forbidden detours (>0.5km): ${badDetours.join(', ') || '(none)'}`);
 
-    const pins = pathToWaypoints(path, profile, graph);
+    const spurForPins = profile.name === 'Most Direct' ? null : destinationSpur;
+    const pins = pathToWaypoints(path, profile, graph, spurForPins);
     console.log(`  Pins (${pins.length}):`);
     pins.forEach(pin =>
       console.log(

@@ -16,6 +16,7 @@ import { analyzeRouteForOutAndBack, calculateRouteContinuity } from './routeAnal
 import {
   findDestinationScenicSpur,
   findScenicPathWithCorridorCompletion,
+  ScenicSpur,
 } from './scenicSpur';
 
 /**
@@ -26,7 +27,8 @@ import {
  *    are cheap and boring roads are expensive.
  * 3. Emit Google Maps pin waypoints via iterative fastest-path divergence
  *    anchoring — only pin where a travel-time shortest path would skip our
- *    scenic corridor (up to 9 intermediates).
+ *    scenic corridor (up to 9 intermediates), densify long canyon runs, then
+ *    backward-prune any pin whose neighbors already lock the corridor.
  * 4. Fetch real directions per option and rank the results.
  */
 
@@ -59,6 +61,21 @@ const MIN_JUNCTION_CLEARANCE_METERS = 200;
 const PREFERRED_EDGE_LENGTH_METERS = 1500;
 /** Search this far from the target distance for a safer long edge. */
 const PIN_SEARCH_WINDOW_METERS = 4000;
+/**
+ * How far before the destination-spur entrance we search for an approach
+ * lock pin (on the through-road leading into the far junction).
+ */
+const SPUR_APPROACH_LOCK_WINDOW_METERS = 4500;
+/**
+ * Prefer the lock this far before the entrance along the approach (keeps
+ * Google committed to the through-road before the spur mouth).
+ */
+const SPUR_APPROACH_LOCK_OFFSET_METERS = 900;
+/**
+ * Fallback: place the lock this far into the spur from the far entrance
+ * (first third of the spur, never the destination half).
+ */
+const SPUR_EARLY_LOCK_FRACTION = 0.28;
 
 /** Highway classes Google tends to snap a nearby pin onto. */
 const SNAP_RISK_HIGHWAYS = new Set([
@@ -185,7 +202,9 @@ export async function generateScenicRouteOptions(
 
   const options: RouteOption[] = [];
   for (const { profile, path, nameSuffix } of paths) {
-    const waypoints = pathToWaypoints(path, profile, graph);
+    // Most Direct does not use spur completion — no entrance lock needed.
+    const spurForPins = profile.name === 'Most Direct' ? null : destinationSpur;
+    const waypoints = pathToWaypoints(path, profile, graph, spurForPins);
     const waypointCoords = waypoints.map(wp => wp.coordinates!);
     const directions = await getDirections(start, end, waypointCoords, directionsOptions);
 
@@ -268,6 +287,12 @@ interface DivergencePin {
   polylineIndex: number;
   /** Scenic-path node used as the Dijkstra anchor for this pin. */
   anchorNodeId: number;
+  /**
+   * Never prune — locks the far-junction approach into a destination spur so
+   * Google Maps cannot reach a destination-side pin from the near side and
+   * U-turn back.
+   */
+  protected?: boolean;
 }
 
 interface SkippedStretch {
@@ -287,11 +312,18 @@ interface SkippedStretch {
  * 4. Drop one mid-segment pin on that stretch (away from junctions).
  * 5. Repeat until the fastest stitch follows the scenic route (within
  *    tolerance) or we hit the 9-waypoint cap.
+ * 6. Densify long canyon-class runs (coverage pass).
+ * 7. Lock the far entrance of a destination spur (approach / first-third)
+ *    so Google cannot approach the destination-side pin from the near side
+ *    and U-turn — protected from pruning.
+ * 8. Backward-prune any non-protected mid-corridor pin whose neighbors
+ *    already lock the corridor (fastest avoid=highways follows scenic).
  */
 export function pathToWaypoints(
   path: GraphPath,
   profile: RouteProfile,
-  graph: RoadGraph
+  graph: RoadGraph,
+  destinationSpur: ScenicSpur | null = null
 ): SuggestedWaypoint[] {
   if (path.edges.length === 0 || path.nodeIds.length < 2) return [];
 
@@ -348,6 +380,29 @@ export function pathToWaypoints(
       totalLength,
       junctions
     );
+  }
+
+  // Destination-spur far-entrance lock: a pin only on the destination half of
+  // the spur can be approached from the near side (out-and-back). Force a
+  // junction-cleared pin on the far approach / early spur and protect it.
+  if (destinationSpur) {
+    ensureDestinationSpurEntranceLock(
+      path,
+      destinationSpur,
+      polyline,
+      cumulative,
+      edgeRanges,
+      pins,
+      totalLength,
+      junctions
+    );
+  }
+
+  // Backward prune: drop redundant mid-corridor pins whose neighboring pins
+  // already lock the scenic corridor. Outermost pins and protected spur-
+  // entrance locks stay.
+  if (pins.length > 0) {
+    pruneRedundantPins(path, graph, pins, avoidHighways);
   }
 
   return pins.map((pin, i) => {
@@ -535,6 +590,362 @@ function ensureCanyonCoveragePins(
       }
     }
   }
+}
+
+/**
+ * Iteratively remove mid-corridor intermediate pins (last→first) when the
+ * fastest avoid=highways path between a pin's neighboring *pins* still
+ * follows the scenic corridor within SKIP_TOLERANCE_WEIGHTED_METERS.
+ *
+ * Candidates must have other pins on both sides (not route start/end) — that
+ * thins redundant mid-canyon densification (coverage or repeat divergence
+ * anchors) while preserving outermost approach/spur locks that Google may
+ * need even when our travel-time model already agrees. Protected destination-
+ * spur entrance locks are never removed.
+ *
+ * Name-free: graph topology, edge IDs, and OSM highway class only. Retained
+ * pins stay a subset of junction-cleared placements (≥200 m).
+ */
+export function pruneRedundantPins(
+  path: GraphPath,
+  graph: RoadGraph,
+  pins: DivergencePin[],
+  avoidHighways: boolean
+): void {
+  let removed = true;
+  while (removed && pins.length > 0) {
+    removed = false;
+    for (let i = pins.length - 1; i >= 0; i--) {
+      if (pins[i].protected) continue;
+      // Outermost pins (neighboring start or end) are not mid-corridor.
+      if (i === 0 || i === pins.length - 1) continue;
+      if (canRemovePin(path, graph, pins, i, avoidHighways)) {
+        pins.splice(i, 1);
+        removed = true;
+        break; // restart from the end after each removal
+      }
+    }
+  }
+}
+
+/**
+ * Place (or promote) a junction-cleared pin that locks the far approach into
+ * a destination scenic spur. Without this, a pin on the destination half of
+ * the spur can be reached from the near side — Google drives past the
+ * destination, hits the pin, and U-turns back.
+ *
+ * Preference order (name-free):
+ * 1. Non-spur approach edges within SPUR_APPROACH_LOCK_WINDOW_METERS before
+ *    the entrance node (through-road leading into the far junction).
+ * 2. Early spur edges in the first SPUR_EARLY_LOCK_FRACTION of spur length
+ *    past the entrance (never the destination half).
+ *
+ * The resulting pin is marked `protected` so pruning cannot drop it.
+ */
+function ensureDestinationSpurEntranceLock(
+  path: GraphPath,
+  spur: ScenicSpur,
+  polyline: { point: Coordinates; edgeIndex: number }[],
+  cumulative: number[],
+  edgeRanges: EdgeDistanceRange[],
+  pins: DivergencePin[],
+  totalLength: number,
+  junctions: Coordinates[]
+): void {
+  const entranceNodeIndex = path.nodeIds.indexOf(spur.entranceNodeId);
+  if (entranceNodeIndex < 0) return;
+
+  const entranceDistance = distanceAlongAtNodeIndex(edgeRanges, entranceNodeIndex);
+  if (entranceDistance === null || entranceDistance <= 0) return;
+
+  // Already have a protected lock near the entrance — nothing to do.
+  if (
+    pins.some(
+      p =>
+        p.protected &&
+        Math.abs(p.distanceAlong - entranceDistance) < SPUR_APPROACH_LOCK_WINDOW_METERS
+    )
+  ) {
+    return;
+  }
+
+  // 1) Approach edges immediately before the entrance (not on the spur).
+  const approachEdges: number[] = [];
+  let walked = 0;
+  for (let i = entranceNodeIndex - 1; i >= 0 && walked < SPUR_APPROACH_LOCK_WINDOW_METERS; i--) {
+    const edge = path.edges[i];
+    if (spur.edgeIds.has(edge.id)) break;
+    approachEdges.unshift(i);
+    walked += edge.lengthMeters;
+  }
+
+  let pin: DivergencePin | null = null;
+
+  if (approachEdges.length > 0) {
+    // Sit close to the mouth on the through-road — not the midpoint of a
+    // multi-kilometer approach edge (that would leave the junction unlocked).
+    const approachStart = edgeRanges[approachEdges[0]]?.startDistance ?? entranceDistance;
+    const targetDistance = Math.max(
+      approachStart + 200,
+      entranceDistance - SPUR_APPROACH_LOCK_OFFSET_METERS
+    );
+    pin = pickNearTargetSafePin(
+      path,
+      polyline,
+      cumulative,
+      edgeRanges,
+      approachEdges,
+      targetDistance,
+      pins,
+      totalLength,
+      junctions
+    );
+  }
+
+  // 2) Fallback: first third of the spur past the entrance (far from dest).
+  if (!pin) {
+    let spurTotal = 0;
+    for (let i = entranceNodeIndex; i < path.edges.length; i++) {
+      if (!spur.edgeIds.has(path.edges[i].id)) {
+        if (spurTotal > 0) break;
+        continue;
+      }
+      spurTotal += path.edges[i].lengthMeters;
+    }
+    const earlyBudget = Math.max(800, spurTotal * SPUR_EARLY_LOCK_FRACTION);
+    const spurEdgeIndices: number[] = [];
+    let spurWalked = 0;
+    for (let i = entranceNodeIndex; i < path.edges.length; i++) {
+      const edge = path.edges[i];
+      if (!spur.edgeIds.has(edge.id)) {
+        if (spurEdgeIndices.length > 0) break;
+        continue;
+      }
+      spurEdgeIndices.push(i);
+      spurWalked += edge.lengthMeters;
+      if (spurWalked >= earlyBudget) break;
+    }
+
+    if (spurEdgeIndices.length > 0) {
+      const earlyStart = edgeRanges[spurEdgeIndices[0]]?.startDistance ?? entranceDistance;
+      const targetDistance = earlyStart + Math.min(earlyBudget * 0.5, 1200);
+      pin = pickNearTargetSafePin(
+        path,
+        polyline,
+        cumulative,
+        edgeRanges,
+        spurEdgeIndices,
+        targetDistance,
+        pins,
+        totalLength,
+        junctions
+      );
+    }
+  }
+
+  if (!pin) {
+    // Last resort: promote an existing pin that already sits near the entrance
+    // (within the approach window) — never a distant mid-corridor pin.
+    const candidate = pins
+      .filter(p => Math.abs(p.distanceAlong - entranceDistance) < SPUR_APPROACH_LOCK_WINDOW_METERS)
+      .sort(
+        (a, b) =>
+          Math.abs(a.distanceAlong - entranceDistance) -
+          Math.abs(b.distanceAlong - entranceDistance)
+      )[0];
+    if (candidate) {
+      candidate.protected = true;
+    }
+    return;
+  }
+
+  // If a nearby pin already exists, promote it instead of stacking.
+  const nearby = pins.find(
+    p => Math.abs(p.distanceAlong - pin!.distanceAlong) < MIN_PIN_SEPARATION_METERS
+  );
+  if (nearby) {
+    nearby.protected = true;
+    return;
+  }
+
+  // Make room under the Google Maps 9-pin cap without touching protected pins.
+  if (pins.length >= MAX_WAYPOINTS) {
+    let dropIndex = -1;
+    for (let i = pins.length - 2; i >= 1; i--) {
+      if (pins[i].protected) continue;
+      dropIndex = i;
+      break;
+    }
+    if (dropIndex < 0) return; // cannot free a slot
+    pins.splice(dropIndex, 1);
+  }
+
+  pin.protected = true;
+  pins.push(pin);
+  pins.sort((a, b) => a.distanceAlong - b.distanceAlong);
+}
+
+/** Path distance at path.nodeIds[nodeIndex] (boundary after edge nodeIndex-1). */
+function distanceAlongAtNodeIndex(
+  edgeRanges: EdgeDistanceRange[],
+  nodeIndex: number
+): number | null {
+  if (nodeIndex <= 0) return 0;
+  const range = edgeRanges[nodeIndex - 1];
+  if (!range || range.endDistance < 0 || !Number.isFinite(range.endDistance)) return null;
+  return range.endDistance;
+}
+
+/**
+ * Like pickJunctionSafePin, but prioritizes proximity to `targetDistance`
+ * among junction-safe candidates. Used for destination-spur entrance locks
+ * where sitting near the mouth matters more than maximizing edge length.
+ */
+function pickNearTargetSafePin(
+  path: GraphPath,
+  polyline: { point: Coordinates; edgeIndex: number }[],
+  cumulative: number[],
+  edgeRanges: EdgeDistanceRange[],
+  candidateEdgeIndices: number[],
+  targetDistance: number,
+  existing: DivergencePin[],
+  totalLength: number,
+  junctions: Coordinates[]
+): DivergencePin | null {
+  if (
+    targetDistance < ENDPOINT_CLEARANCE_METERS ||
+    totalLength - targetDistance < ENDPOINT_CLEARANCE_METERS
+  ) {
+    return null;
+  }
+
+  interface Candidate {
+    edgeIndex: number;
+    polylineIndex: number;
+    distanceAlong: number;
+    clearance: number;
+    targetDelta: number;
+  }
+
+  const candidates: Candidate[] = [];
+  for (const edgeIndex of candidateEdgeIndices) {
+    const edge = path.edges[edgeIndex];
+    const range = edgeRanges[edgeIndex];
+    if (!range || range.startIndex < 0 || range.endIndex <= range.startIndex + 1) continue;
+    if (edge.highway === 'residential' && edge.twistiness < 2.5) continue;
+
+    for (let i = range.startIndex + 1; i < range.endIndex; i++) {
+      const distanceAlong = cumulative[i];
+      if (
+        distanceAlong < ENDPOINT_CLEARANCE_METERS ||
+        totalLength - distanceAlong < ENDPOINT_CLEARANCE_METERS
+      ) {
+        continue;
+      }
+      if (existing.some(p => Math.abs(p.distanceAlong - distanceAlong) < MIN_PIN_SEPARATION_METERS)) {
+        continue;
+      }
+      // Stay in a tight window around the requested target.
+      if (Math.abs(distanceAlong - targetDistance) > PIN_SEARCH_WINDOW_METERS / 2) continue;
+
+      const clearance = clearanceToJunctions(polyline[i].point, junctions);
+      if (clearance < MIN_JUNCTION_CLEARANCE_METERS) continue;
+
+      candidates.push({
+        edgeIndex,
+        polylineIndex: i,
+        distanceAlong,
+        clearance,
+        targetDelta: Math.abs(distanceAlong - targetDistance),
+      });
+    }
+  }
+
+  if (candidates.length === 0) return null;
+
+  candidates.sort((a, b) => {
+    // Closest to target first; break ties with more junction clearance.
+    if (Math.abs(a.targetDelta - b.targetDelta) > 40) return a.targetDelta - b.targetDelta;
+    return b.clearance - a.clearance;
+  });
+
+  const best = candidates[0];
+  const entryNode = path.nodeIds[best.edgeIndex];
+  const exitNode = path.nodeIds[best.edgeIndex + 1];
+  const edge = path.edges[best.edgeIndex];
+  const anchorNodeId = edge.from === entryNode || edge.to === exitNode ? exitNode : entryNode;
+
+  return {
+    edgeIndex: best.edgeIndex,
+    distanceAlong: best.distanceAlong,
+    polylineIndex: best.polylineIndex,
+    anchorNodeId,
+  };
+}
+
+/**
+ * True when removing pins[index] leaves no meaningful scenic skip between its
+ * two neighboring pins (must not be start/end — caller enforces mid-corridor).
+ */
+function canRemovePin(
+  path: GraphPath,
+  graph: RoadGraph,
+  pins: DivergencePin[],
+  index: number,
+  avoidHighways: boolean
+): boolean {
+  const prev = pins[index - 1];
+  const next = pins[index + 1];
+  if (!prev || !next) return false;
+
+  const from: PathAnchor = {
+    nodeIndex: prev.edgeIndex + 1,
+    nodeId: prev.anchorNodeId,
+    distanceAlong: prev.distanceAlong,
+  };
+  const to: PathAnchor = {
+    nodeIndex: next.edgeIndex + 1,
+    nodeId: next.anchorNodeId,
+    distanceAlong: next.distanceAlong,
+  };
+  if (from.nodeIndex >= to.nodeIndex) return true;
+
+  return !hasMeaningfulScenicSkip(path, graph, from, to, avoidHighways);
+}
+
+/** Whether avoid=highways fastest(from→to) skips a meaningful scenic stretch. */
+function hasMeaningfulScenicSkip(
+  path: GraphPath,
+  graph: RoadGraph,
+  from: PathAnchor,
+  to: PathAnchor,
+  avoidHighways: boolean
+): boolean {
+  const scenicEdgeIndices: number[] = [];
+  for (let edgeIndex = from.nodeIndex; edgeIndex < to.nodeIndex; edgeIndex++) {
+    scenicEdgeIndices.push(edgeIndex);
+  }
+  if (scenicEdgeIndices.length === 0) return false;
+
+  const fastest = findFastestPath(graph, from.nodeId, to.nodeId, { avoidHighways });
+  if (!fastest) {
+    // Cannot verify — keep the pin rather than risk peeling off.
+    return true;
+  }
+
+  const fastestIds = new Set(fastest.edges.map(e => e.id));
+  const skipped = scenicEdgeIndices.filter(idx => !fastestIds.has(path.edges[idx].id));
+  if (skipped.length === 0) return false;
+
+  for (const run of contiguousRuns(skipped)) {
+    const canyonRun = run.filter(idx => isCanyonClass(path.edges[idx]));
+    const candidateIndices = canyonRun.length > 0 ? extractMaximalSubRun(canyonRun) : run;
+    const candidate = scoreStretch(path, candidateIndices);
+    if (candidate.weightedLength >= SKIP_TOLERANCE_WEIGHTED_METERS) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isDuplicatePin(

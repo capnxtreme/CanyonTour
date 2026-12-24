@@ -67,7 +67,9 @@ The app's main feature is a topology-based routing engine over OSM data:
   route profiles (plus an edge-penalized alternative), emits Google Maps pin
   waypoints via iterative fastest-path divergence anchoring (only pin where a
   travel-time shortest path would skip the scenic corridor; ≤9 intermediates),
-  and fetches real directions per option.
+  densifies long canyon runs, locks the far entrance of a destination spur
+  (protected from pruning so Google cannot near-side U-turn), then backward-
+  prunes redundant mid-corridor pins, and fetches real directions per option.
 - **`geoUtils.ts`** - Geographic calculations and utilities
 - **`routeAnalysis.ts`** - Validates Google-returned geometry for
   out-and-back patterns (Google can still deviate between pins)
@@ -172,8 +174,11 @@ interface RouteOption {
 - Maximum 9 pin waypoints per route (Google Maps share-URL intermediate cap)
 - Pins are placed only where a travel-time ("fastest") graph path would diverge
   from the scenic route — mid-segment on the largest skipped scenic stretch;
-  zero pins when fastest already matches; minimum ~2.5 km separation
+  zero pins when fastest already matches; minimum ~1.6 km separation; long
+  canyon runs get a coverage densify pass, then mid-corridor pins are
+  backward-pruned when neighboring pins already lock avoid=highways fastest
 - Pins are never placed within 1.5 km of start/end (Google handles approach)
+- Retained pins keep ≥200 m clearance from snap-risk junctions
 - Overpass bbox uses wide scenic padding (45% of chord, 15–40 km) so bowed
   corridors like Lyons Valley → Sunrise Hwy stay inside the fetch
 - Endpoints snap per connected component (minimizing combined snap distance)

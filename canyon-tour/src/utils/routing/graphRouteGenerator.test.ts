@@ -7,6 +7,10 @@ import {
 } from './graphRouteGenerator';
 import { buildRoadGraph } from './roadGraph';
 import { findBestPath, findFastestPath, ROUTE_PROFILES } from './graphRouter';
+import {
+  findDestinationScenicSpur,
+  findScenicPathWithCorridorCompletion,
+} from './scenicSpur';
 import { Coordinates } from '../../types';
 import { getDirections } from '../../services/googleMapsService';
 import { makeMockDirectionsResult } from '../../testUtils/mockDirections';
@@ -227,10 +231,10 @@ describe('pathToWaypoints (fastest-path divergence anchoring)', () => {
     const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, ROUTE_PROFILES[0])!;
     const waypoints = pathToWaypoints(path, ROUTE_PROFILES[0], graph);
 
-    // Divergence + coverage anchors the canyon but must stay within the
-    // Google Maps 9-waypoint budget (and well under it on a short synthetic).
+    // Divergence + coverage may densify, then backward pruning collapses to
+    // the minimum pins that still lock the canyon against the primary bypass.
     expect(waypoints.length).toBeGreaterThan(0);
-    expect(waypoints.length).toBeLessThanOrEqual(9);
+    expect(waypoints.length).toBeLessThanOrEqual(3);
   });
 
   test('prefers a long uninterrupted edge over a short edge next to a side-street junction', () => {
@@ -277,6 +281,289 @@ describe('pathToWaypoints (fastest-path divergence anchoring)', () => {
     expect(clearanceToJunctions(placed.coordinates, junctions)).toBeGreaterThanOrEqual(200);
   });
 });
+
+describe('pathToWaypoints (backward pruning)', () => {
+  test('prunes redundant mid-corridor pins once the canyon is already locked', () => {
+    // Long scenic secondary (~55 km) with a parallel primary bypass. Coverage
+    // densifies many mid-canyon pins; pruning must collapse redundant interior
+    // pins while keeping outermost locks so avoid=highways cannot peel off.
+    const osm = buildLongCanyonWithArterialBypass();
+    const graph = buildRoadGraph(osm);
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, ROUTE_PROFILES[0])!;
+    expect(path.edges.some(e => e.tags.name === 'Long Canyon')).toBe(true);
+
+    const fastestAvoiding = findFastestPath(graph, NODE_A_ID, NODE_B_ID, { avoidHighways: true })!;
+    expect(fastestAvoiding.edges.some(e => e.tags.name === 'Arterial Bypass')).toBe(true);
+    expect(fastestAvoiding.edges.some(e => e.tags.name === 'Long Canyon')).toBe(false);
+
+    const waypoints = pathToWaypoints(path, ROUTE_PROFILES[0], graph);
+    expect(waypoints.length).toBeGreaterThan(0);
+    // Well under the 9-pin budget — dense coverage along one locked corridor
+    // must not survive pruning.
+    expect(waypoints.length).toBeLessThanOrEqual(3);
+    expect(waypoints.every(wp => wp.location === 'Long Canyon')).toBe(true);
+
+    // Every retained pin still clears snap-risk junctions (≥200 m).
+    const junctions = collectJunctionCoordinates(graph);
+    waypoints.forEach(wp => {
+      expect(clearanceToJunctions(wp.coordinates!, junctions)).toBeGreaterThanOrEqual(200);
+    });
+  });
+
+  test('retains a pin when removing it would peel onto a primary shortcut', () => {
+    const osm = buildScenicWithHighwayBypass();
+    const graph = buildRoadGraph(osm);
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, ROUTE_PROFILES[0])!;
+    const waypoints = pathToWaypoints(path, ROUTE_PROFILES[0], graph);
+
+    expect(waypoints.length).toBeGreaterThan(0);
+    expect(waypoints.every(wp => wp.location === 'Canyon Road')).toBe(true);
+
+    // With zero intermediates, avoid=highways takes the primary — so at least
+    // one retained pin must be doing real divergence work.
+    const fastestOpen = findFastestPath(graph, NODE_A_ID, NODE_B_ID, { avoidHighways: true })!;
+    expect(fastestOpen.edges.some(e => e.tags.name === 'State Route Bypass')).toBe(true);
+  });
+
+  test('emits zero pins on an unbranched corridor with no alternate', () => {
+    const osm = buildSingleCorridorNetwork();
+    const graph = buildRoadGraph(osm);
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, ROUTE_PROFILES[0])!;
+    expect(pathToWaypoints(path, ROUTE_PROFILES[0], graph)).toEqual([]);
+  });
+});
+
+describe('pathToWaypoints (destination-spur far-entrance lock)', () => {
+  test('locks the far spur entrance so a near-side out-and-back cannot win', () => {
+    // Destination at the west tip of a twisty spur; a cheap cross-cut enters
+    // mid-spur from the north. Without a far-entrance lock, Google can reach
+    // a destination-side pin from the near side and U-turn. The lock must sit
+    // on the through-road approach (or early spur) and survive pruning.
+    const osm = buildSpurNetworkForEntranceLock();
+    const graph = buildRoadGraph(osm);
+    const profile = ROUTE_PROFILES[0];
+    const startNode = graph.nodes.get(1)!;
+    const endNode = graph.nodes.get(8)!;
+
+    const spur = findDestinationScenicSpur(graph, endNode);
+    expect(spur).not.toBeNull();
+    expect(spur!.entranceNodeId).toBe(5);
+
+    const path = findScenicPathWithCorridorCompletion(
+      graph,
+      startNode.id,
+      endNode.id,
+      profile,
+      spur
+    )!;
+    expect(path.nodeIds).toContain(spur!.entranceNodeId);
+    expect(path.edges.some(e => e.tags.name === 'Cross Cut')).toBe(false);
+
+    const waypoints = pathToWaypoints(path, profile, graph, spur);
+    expect(waypoints.length).toBeGreaterThan(0);
+
+    const entrance = graph.nodes.get(spur!.entranceNodeId)!;
+    const spurLen = spur!.totalLengthMeters;
+    // Far-entrance lock: closer to the entrance than to the destination, and
+    // within the approach / first-third of the spur (never dest-half only).
+    const lock = waypoints.find(wp => {
+      const dEnt = calculateDistance(wp.coordinates!, entrance);
+      const dEnd = calculateDistance(wp.coordinates!, endNode);
+      return dEnt < spurLen * 0.4 && dEnt < dEnd;
+    });
+    expect(lock).toBeDefined();
+    // Prefer through-road approach; early spur is acceptable fallback.
+    expect(
+      lock!.location === 'Through Highway' || lock!.location === 'Canyon Spur'
+    ).toBe(true);
+
+    // Junction clearance preserved on the lock.
+    const junctions = collectJunctionCoordinates(graph);
+    expect(clearanceToJunctions(lock!.coordinates!, junctions)).toBeGreaterThanOrEqual(200);
+
+    // Naive scenic routing (no spur completion) takes the near-side cross-cut
+    // — proving a destination-only pin would be approachable the wrong way.
+    const naive = findBestPath(graph, startNode.id, endNode.id, profile)!;
+    expect(naive.edges.some(e => e.tags.name === 'Cross Cut')).toBe(true);
+
+    // Forcing the lock as a via (Google visiting the entrance pin) requires
+    // the through-highway far-junction approach — not the cross-cut.
+    const viaEntrance = findFastestPath(graph, startNode.id, spur!.entranceNodeId, {
+      avoidHighways: true,
+    })!;
+    expect(viaEntrance.edges.some(e => e.tags.name === 'Through Highway')).toBe(true);
+    expect(viaEntrance.edges.some(e => e.tags.name === 'Cross Cut')).toBe(false);
+
+    // Pruning must not drop the entrance lock (protected): still present after
+    // a full pathToWaypoints pass that includes backward pruning.
+    const stillLocked = waypoints.some(wp => {
+      const dEnt = calculateDistance(wp.coordinates!, entrance);
+      const dEnd = calculateDistance(wp.coordinates!, endNode);
+      return dEnt < spurLen * 0.4 && dEnt < dEnd;
+    });
+    expect(stillLocked).toBe(true);
+  });
+});
+
+/**
+ * Destination spur with a near-side cross-cut. Geometry stays within the
+ * spur detector's extent (~8 km from the destination) while the through-
+ * highway approach is long enough for a junction-cleared entrance lock.
+ *
+ *   Start ── Through Highway (primary) ──────────────── East junction (5)
+ *                │                                            │
+ *                │ Cross Cut                                  │ Canyon Spur
+ *                │                                            │
+ *                └────────── Mid spur (7) ────────────────────┘
+ *                              │
+ *                           End (8, west tip)
+ */
+function buildSpurNetworkForEntranceLock(): { elements: any[] } {
+  const elements: any[] = [];
+  const addNode = (id: number, lat: number, lon: number) => {
+    elements.push({ type: 'node', id, lat, lon });
+  };
+
+  addNode(1, 32.70, -117.12); // start
+  addNode(5, 32.76, -116.90); // east spur/primary junction
+  addNode(7, 32.76, -116.96); // mid spur
+  addNode(8, 32.76, -117.00); // spur west tip = end (~9 km from entrance)
+
+  // Long primary approach so a lock can sit ≥1.5 km from endpoints and
+  // ≥200 m from the spur mouth junction.
+  const primaryNodes = [1];
+  for (let i = 1; i <= 12; i++) {
+    const id = 10 + i;
+    addNode(id, 32.70 + (0.06 * i) / 12, -117.12 + (0.22 * i) / 12);
+    primaryNodes.push(id);
+  }
+  primaryNodes.push(5);
+  elements.push({
+    type: 'way',
+    id: 100,
+    nodes: primaryNodes,
+    tags: {
+      highway: 'primary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '55 mph',
+      name: 'Through Highway',
+    },
+  });
+
+  const spurNodes = [5];
+  for (let i = 1; i <= 5; i++) {
+    const id = 100 + i;
+    addNode(id, 32.76 + (i % 2 === 1 ? 0.012 : 0), -116.90 - (0.06 * i) / 6);
+    spurNodes.push(id);
+  }
+  spurNodes.push(7);
+  for (let i = 1; i <= 5; i++) {
+    const id = 120 + i;
+    addNode(id, 32.76 + (i % 2 === 1 ? 0.012 : 0), -116.96 - (0.04 * i) / 6);
+    spurNodes.push(id);
+  }
+  spurNodes.push(8);
+  elements.push({
+    type: 'way',
+    id: 200,
+    nodes: spurNodes,
+    tags: {
+      highway: 'tertiary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '35 mph',
+      name: 'Canyon Spur',
+    },
+  });
+
+  // Cross-cut from an early primary node into mid spur (near-side cheat).
+  const leavePrimary = 13;
+  const cutNodes = [leavePrimary];
+  for (let i = 1; i <= 8; i++) {
+    const id = 200 + i;
+    addNode(id, 32.73 + (i % 2 === 1 ? 0.01 : 0), -117.05 + (0.09 * i) / 9);
+    cutNodes.push(id);
+  }
+  cutNodes.push(7);
+  elements.push({
+    type: 'way',
+    id: 300,
+    nodes: cutNodes,
+    tags: {
+      highway: 'tertiary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '30 mph',
+      name: 'Cross Cut',
+    },
+  });
+
+  return { elements };
+}
+
+/**
+ * Long twisty secondary (~55 km) with a parallel primary arterial. Models a
+ * Lyons-style canyon where coverage densifies mid-corridor pins that pruning
+ * should later collapse.
+ */
+function buildLongCanyonWithArterialBypass(): { elements: any[] } {
+  const elements: any[] = [];
+  const addNode = (id: number, lat: number, lon: number) => {
+    elements.push({ type: 'node', id, lat, lon });
+  };
+
+  const westLon = -117.15;
+  const eastLon = -116.55; // ~56 km
+  const baseLat = 32.72;
+
+  addNode(NODE_A_ID, baseLat, westLon);
+  addNode(NODE_B_ID, baseLat, eastLon);
+
+  const arterialIds = [NODE_A_ID];
+  for (let i = 1; i <= 10; i++) {
+    const id = 400 + i;
+    addNode(id, baseLat - 0.012, westLon + (eastLon - westLon) * (i / 11));
+    arterialIds.push(id);
+  }
+  arterialIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 6100,
+    nodes: arterialIds,
+    tags: {
+      highway: 'primary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '55 mph',
+      name: 'Arterial Bypass',
+    },
+  });
+
+  const canyonIds = [NODE_A_ID];
+  const steps = 28;
+  for (let i = 1; i < steps; i++) {
+    const id = 500 + i;
+    const lat = baseLat + (i % 2 === 1 ? 0.014 : 0);
+    addNode(id, lat, westLon + (eastLon - westLon) * (i / steps));
+    canyonIds.push(id);
+  }
+  canyonIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 6200,
+    nodes: canyonIds,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '40 mph',
+      name: 'Long Canyon',
+    },
+  });
+
+  return { elements };
+}
 
 /**
  * West→east secondary corridor with a residential side street branching at a

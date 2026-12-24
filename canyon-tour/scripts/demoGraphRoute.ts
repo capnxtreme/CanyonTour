@@ -70,7 +70,7 @@ async function main() {
     }
     routes.push({ name: profile.name, path });
     describeRoute(profile.name, path);
-    const pins = pathToWaypoints(path, profile);
+    const pins = pathToWaypoints(path, profile, graph);
     console.log(`  Pin waypoints (${pins.length}):`);
     pins.forEach(pin =>
       console.log(

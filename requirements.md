@@ -65,6 +65,55 @@ A web application that helps users plan and share scenic canyon drives with frie
 - Lint: ESLint (flat config)
 - CI: GitHub Actions (`.github/workflows/ci.yml`) runs `npm ci`, `lint`, `test`, and `build` on pushes/PRs to `main` (Node 22)
 
+## Scenic Routing & Google Maps Share Links (current)
+
+Gold-standard San Diego corridor used for tuning: Hooley's Public House
+(Jamacha Rd) → Lyons Valley Rd → Japatul Valley Rd → Sunrise Hwy (S1) or
+CA-79 → Julian → CA-78 → Wynola Rd.
+
+Requirements that drive the graph router and share-URL pins:
+1. **Paved-only / no-dirt**: hard-exclude unpaved surfaces and `<2` lanes from
+   the road graph (OSM metadata only — never street names).
+2. **Prefer canyon classes**: secondary / tertiary / unclassified with high
+   geometry-derived twistiness; 2-lane and 45–65 mph get soft cost discounts.
+3. **Wide Overpass bbox**: scenic padding must cover bowed mountain corridors
+   off the start→end chord (not just a tight chord buffer).
+4. **Google Maps pin budget**: at most **9** intermediate waypoints in the
+   share URL. Place pins via **iterative fastest-path divergence anchoring**:
+   only add a mid-segment pin where a travel-time shortest path on the OSM
+   graph would skip the scenic corridor (avoiding ambiguous junctions). Use
+   fewer than 9 — including zero — when Google would already stay on-route.
+5. **Universal share URLs**: emit official Google Maps Directions Universal
+   URLs (`https://www.google.com/maps/dir/?api=1&origin=…&destination=…&waypoints=…&travelmode=driving`).
+   Scenic / twisty profiles always include `avoid=highways` (optionally
+   `tolls`); Most Direct omits highway avoidance unless the user preference
+   requests it. With `avoid=highways` on the share link, the fastest-path
+   divergence check also skips motorway/trunk edges so pins only fight
+   non-freeway shortcuts (e.g. CA-94 / CA-78 skipping Lyons or Wynola).
+6. **Corridor completion (name-free)**: when the destination sits on a long
+   twisty spur, approach via its far primary junction (so local cross-streets
+   cannot cut the corridor short). Likewise complete long high-twist secondary
+   canyons from their **start-facing** primary/trunk mouth: grow the connected
+   scenic corridor by graph distance (not an asymmetric lat/lon box) and pick
+   the primary junction with the minimum projection onto the start→end travel
+   vector, only when that mouth adds contiguous coverage without out-and-back
+   retracing. Logic must be direction-agnostic (west→east, east→west,
+   south→north, etc.). Pin divergence stays tight (up to 9 pins) with an
+   extra canyon-coverage pass after the first divergence pin.
+6b. **Junction-clearance pins**: waypoints are placed at midpoints of long
+   uninterrupted edges with ≥200 m clearance from snap-risk junctions
+   (degree≥3 nodes that touch residential / tertiary / unclassified side
+   streets) so Google Maps cannot snap onto nearby side streets. Pure primary
+   through-junctions do not block placement.
+7. **No retracing / contiguous routes**: Dijkstra never revisits a node within
+   a single search. Across concatenated corridor-completion legs, out-and-back
+   spurs (reversed undirected edges on the same road) are stripped, and canyon-
+   mouth completion is abandoned if it would still backtrack — prefer a
+   contiguous mid-corridor entry over tagging a mouth that forces a spur.
+   Mild residential parallels off a primary are cost-penalized.
+8. **Offline-safe tests**: router scoring and waypoint placement covered by
+   synthetic / fixture tests in CI (no live Overpass or Google required).
+
 ## Development Phases
 1. Basic route planning and map integration
 2. QR code generation and sharing

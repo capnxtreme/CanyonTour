@@ -155,3 +155,132 @@ export function buildSyntheticNetworkWithAlternatives(): { elements: any[] } {
 
   return { elements };
 }
+
+/**
+ * Single paved corridor with no alternate. Fastest path == scenic path, so
+ * divergence-based Google Maps pinning should emit zero waypoints.
+ */
+export function buildSingleCorridorNetwork(): { elements: any[] } {
+  const elements: any[] = [];
+  const addNode = (id: number, lat: number, lon: number) => {
+    elements.push({ type: 'node', id, lat, lon });
+  };
+
+  addNode(NODE_A_ID, BASE_LAT, WEST_LON);
+  addNode(NODE_B_ID, BASE_LAT, EAST_LON);
+
+  const nodeIds = [NODE_A_ID];
+  for (let i = 1; i <= 8; i++) {
+    const id = 100 + i;
+    // Mild zigzag so the road has geometry, but there is still no alternate.
+    const lat = BASE_LAT + (i % 2 === 1 ? 0.008 : 0);
+    addNode(id, lat, WEST_LON + (EAST_LON - WEST_LON) * (i / 9));
+    nodeIds.push(id);
+  }
+  nodeIds.push(NODE_B_ID);
+
+  elements.push({
+    type: 'way',
+    id: 4000,
+    nodes: nodeIds,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '45 mph',
+      name: 'Only Road',
+    },
+  });
+
+  return { elements };
+}
+
+/**
+ * Scenic canyon road with parallel freeway + non-freeway shortcuts
+ * (models I-8 + CA-94 vs Lyons Valley). With avoid=highways, Google uses
+ * the primary state-route bypass; divergence pins must land mid-Canyon Road.
+ *
+ *   Node 1 (west) ── Canyon Road (twisty secondary, slower) ── Node 2 (east)
+ *                └── State Route Bypass (straight primary) ──┘
+ *                └── Interstate Bypass (straight motorway) ──┘
+ */
+export function buildScenicWithHighwayBypass(): { elements: any[] } {
+  const elements: any[] = [];
+  const addNode = (id: number, lat: number, lon: number) => {
+    elements.push({ type: 'node', id, lat, lon });
+  };
+
+  const westLon = -117.0;
+  const eastLon = -116.7; // ~28 km
+  const baseLat = 32.75;
+
+  addNode(NODE_A_ID, baseLat, westLon);
+  addNode(NODE_B_ID, baseLat, eastLon);
+
+  // Fast straight freeway (default Google without avoid=highways).
+  const highwayIds = [NODE_A_ID];
+  for (let i = 1; i <= 6; i++) {
+    const id = 100 + i;
+    addNode(id, baseLat - 0.02, westLon + (eastLon - westLon) * (i / 7));
+    highwayIds.push(id);
+  }
+  highwayIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 5001,
+    nodes: highwayIds,
+    tags: {
+      highway: 'motorway',
+      lanes: '4',
+      surface: 'asphalt',
+      maxspeed: '70 mph',
+      name: 'Interstate Bypass',
+    },
+  });
+
+  // Non-freeway arterial shortcut (CA-94 style — still used with avoid=highways).
+  const srIds = [NODE_A_ID];
+  for (let i = 1; i <= 6; i++) {
+    const id = 300 + i;
+    addNode(id, baseLat - 0.01, westLon + (eastLon - westLon) * (i / 7));
+    srIds.push(id);
+  }
+  srIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 5003,
+    nodes: srIds,
+    tags: {
+      highway: 'primary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '55 mph',
+      name: 'State Route Bypass',
+    },
+  });
+
+  // Slower twisty canyon (scenic choice).
+  const canyonIds = [NODE_A_ID];
+  const steps = 16;
+  for (let i = 1; i < steps; i++) {
+    const id = 200 + i;
+    const lat = baseLat + (i % 2 === 1 ? 0.015 : 0);
+    addNode(id, lat, westLon + (eastLon - westLon) * (i / steps));
+    canyonIds.push(id);
+  }
+  canyonIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 5002,
+    nodes: canyonIds,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '40 mph',
+      name: 'Canyon Road',
+    },
+  });
+
+  return { elements };
+}

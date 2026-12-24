@@ -26,8 +26,10 @@ export function getRoadSuitability(tags: any): RoadSuitability {
     }
   }
 
-  // Rule: Exclude roads with less than 2 lanes
-  if (tags.lanes) {
+  // Rule: Exclude roads with less than 2 lanes (freeway classes exempt —
+  // ramps are often tagged lanes=1 but are required for I-8 / CA-94 access).
+  const isFreewayClass = ['motorway', 'trunk', 'motorway_link', 'trunk_link'].includes(tags.highway);
+  if (tags.lanes && !isFreewayClass) {
     const lanes = parseInt(tags.lanes, 10);
     if (!isNaN(lanes) && lanes < 2) {
       reasons.push(`Exclude: less than 2 lanes (${lanes})`);
@@ -36,7 +38,7 @@ export function getRoadSuitability(tags: any): RoadSuitability {
   }
 
   // Rule: Exclude roads that are too narrow (proxy for < 2 lanes)
-  if (tags.width) {
+  if (tags.width && !isFreewayClass) {
     const width = parseFloat(tags.width);
     if (!isNaN(width) && width < 5.5) { // Assuming a 2-lane road needs at least 5.5m
       reasons.push(`Exclude: road too narrow (${width}m)`);

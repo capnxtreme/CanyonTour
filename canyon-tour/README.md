@@ -11,17 +11,16 @@ you and your friends can navigate them.
 2. The app fetches raw road data for the corridor from the OpenStreetMap
    Overpass API and builds a **topology road graph** (ways split into edges at
    shared junction nodes — no street-name matching).
-3. A cost-based shortest-path search runs per route profile: twisty,
-   2-lane, secondary, 45–65 mph roads cost *less* than their physical length,
-   so the optimal path naturally detours onto them. Unpaved and sub-2-lane
-   roads never enter the graph. Retracing steps is impossible by construction.
-4. Pin waypoints are emitted along the chosen path so Google Maps follows the
+3. A single **unified scenic** cost search prefers twisty, 2-lane, secondary,
+   45–65 mph roads (they cost *less* than their physical length). Unpaved and
+   sub-2-lane roads never enter the graph. Retracing steps is impossible by
+   construction. Up to **3 corridor-diverse options** are produced by soft-
+   penalizing interior edges of earlier winners — same driving taste, different
+   canyon corridors — and labeled from the roads they use (`via Lyons Valley
+   Rd & CA-79`).
+4. Pin waypoints are emitted along each chosen path so Google Maps follows the
    selected roads.
 5. Share the result as a Google Maps URL, QR code, Waze links, or a GPX file.
-
-Route profiles: **Twisty Explorer** (max curves, generous detours),
-**Balanced Scenic**, **Most Direct**, plus up to two meaningfully different
-**Alternative** scenic routes when parallel corridors exist.
 
 ## Quick start
 

@@ -7,7 +7,7 @@
 import { existsSync, readFileSync, writeFileSync } from 'fs';
 import { osmClient } from '../src/services/osm/osmClient';
 import { buildRoadGraph, snapEndpointsToSharedComponent } from '../src/utils/routing/roadGraph';
-import { findBestPath, edgeCost, ROUTE_PROFILES } from '../src/utils/routing/graphRouter';
+import { findBestPath, edgeCost, CORE_SCENIC_PROFILE } from '../src/utils/routing/graphRouter';
 
 const START = { lat: 32.7435, lon: -116.9355 };
 const END = { lat: 33.0985, lon: -116.6445 };
@@ -35,7 +35,7 @@ async function main() {
   const osmData = await loadOsm();
   const graph = buildRoadGraph(osmData);
   const snapped = snapEndpointsToSharedComponent(graph, START, END)!;
-  const twisty = ROUTE_PROFILES[0];
+  const twisty = CORE_SCENIC_PROFILE;
 
   const wynola = [...graph.edges.values()].filter(
     e => typeof e.tags.name === 'string' && e.tags.name.toLowerCase().includes('wynola')
@@ -86,7 +86,7 @@ async function main() {
     );
   }
 
-  console.log('\nCost/km under Twisty Explorer:');
+  console.log('\nCost/km under unified scenic core:');
   for (const name of [
     'Lyons Valley',
     'Dehesa',

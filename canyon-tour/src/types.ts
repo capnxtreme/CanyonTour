@@ -51,4 +51,10 @@ export interface Coordinates {
     routeAnalysis?: any; // Will contain the route analysis data
     /** Full road geometry of the selected graph path (for GPX export / rendering). */
     pathGeometry?: Coordinates[];
+    /**
+     * Whether this option's Google Maps share URL / pin divergence should use
+     * `avoid=highways`. False when the scenic graph path uses motorway bridge
+     * edges; true when the path stays on non-freeway canyon roads.
+     */
+    avoidHighways?: boolean;
   } 

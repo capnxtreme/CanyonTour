@@ -2,7 +2,7 @@ import { routeToGpx, gpxFilename } from './gpxExport';
 import { RouteOption } from '../types';
 
 const makeOption = (overrides: Partial<RouteOption> = {}): RouteOption => ({
-  name: 'Twisty Explorer',
+  name: 'via Lyons Valley Rd & CA-79',
   description: 'A twisty route',
   waypoints: [
     {
@@ -61,8 +61,8 @@ describe('routeToGpx', () => {
 
 describe('gpxFilename', () => {
   test('slugifies the route name', () => {
-    expect(gpxFilename(makeOption({ name: 'Twisty Explorer (Alternative)' }))).toBe(
-      'twisty_explorer_alternative.gpx'
+    expect(gpxFilename(makeOption({ name: 'via Lyons Valley Rd & Sunrise Hwy' }))).toBe(
+      'via_lyons_valley_rd_sunrise_hwy.gpx'
     );
   });
 

@@ -224,20 +224,16 @@ function App() {
   };
 
   const generateRouteURL = (waypoints: (string | { lat: number, lon: number })[]) => {
-    const selected = selectedRouteIndex !== null ? routeOptions[selectedRouteIndex] : null;
-    const isMostDirect = selected?.strategy === 'Most Direct' || selected?.name === 'Most Direct';
-    // Scenic/twisty share links always avoid highways (official Universal URL).
-    // Most Direct follows the preferences panel.
-    const avoidHighways = isMostDirect ? preferences.avoidHighways : true;
-    const avoidTolls = preferences.avoidTolls;
-
+    // Per-option: pure canyon paths keep avoid=highways; paths that use a
+    // motorway bridge omit it so Google can follow that short freeway link.
+    // Toll avoidance still follows the preferences panel.
     return buildGoogleMapsDirUrl({
       origin: route.start,
       destination: route.end,
       waypoints,
       travelmode: 'driving',
-      avoidHighways,
-      avoidTolls,
+      avoidHighways: selectedRoute?.avoidHighways !== false,
+      avoidTolls: preferences.avoidTolls,
     });
   };
 

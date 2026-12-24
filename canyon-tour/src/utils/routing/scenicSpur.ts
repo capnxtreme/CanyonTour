@@ -101,14 +101,16 @@ export function findBestPathViaDestinationSpur(
   startNodeId: number,
   endNodeId: number,
   profile: RouteProfile,
-  spur: ScenicSpur
+  spur: ScenicSpur,
+  edgePenalties?: Map<string, number>
 ): GraphPath | null {
   return findScenicPathWithCorridorCompletion(
     graph,
     startNodeId,
     endNodeId,
     profile,
-    spur
+    spur,
+    edgePenalties
   );
 }
 
@@ -118,13 +120,18 @@ export function findBestPathViaDestinationSpur(
  * 2. Optional long high-twist secondary canyon entry from its start-facing
  *    primary/trunk junction so the approach covers the corridor contiguously
  *    without out-and-back mouth tagging.
+ *
+ * @param edgePenalties optional soft multipliers (>1) merged into every
+ *   Dijkstra leg — used to diversify corridor alternatives without changing
+ *   the core scenic taste profile.
  */
 export function findScenicPathWithCorridorCompletion(
   graph: RoadGraph,
   startNodeId: number,
   endNodeId: number,
   profile: RouteProfile,
-  destinationSpur: ScenicSpur | null
+  destinationSpur: ScenicSpur | null,
+  edgePenalties?: Map<string, number>
 ): GraphPath | null {
   // Draft path (with destination spur if available) so we can detect a long
   // high-twist secondary canyon to complete from its primary entrance.
@@ -135,9 +142,11 @@ export function findScenicPathWithCorridorCompletion(
         endNodeId,
         profile,
         [destinationSpur.entranceNodeId],
-        [destinationSpur.edgeIds]
+        [destinationSpur.edgeIds],
+        undefined,
+        edgePenalties
       )
-    : findBestPath(graph, startNodeId, endNodeId, profile);
+    : findBestPath(graph, startNodeId, endNodeId, profile, edgePenalties);
   if (!draft) return null;
 
   const canyon = findLongCanyonPrimaryEntrance(graph, draft, startNodeId, endNodeId);
@@ -167,7 +176,8 @@ export function findScenicPathWithCorridorCompletion(
     profile,
     vias,
     banOnApproach,
-    banBetweenVias
+    banBetweenVias,
+    edgePenalties
   );
   if (!viaMouth) {
     return stripOutAndBackSpurs(draft);
@@ -363,7 +373,8 @@ function routeViaNodes(
   profile: RouteProfile,
   vias: number[],
   banOnFirstLeg: Set<string>[] = [],
-  banBetweenVias: Array<Set<string> | undefined> = []
+  banBetweenVias: Array<Set<string> | undefined> = [],
+  softEdgePenalties?: Map<string, number>
 ): GraphPath | null {
   const waypoints = [...vias, endNodeId];
   let from = startNodeId;
@@ -372,11 +383,18 @@ function routeViaNodes(
   for (let i = 0; i < waypoints.length; i++) {
     const to = waypoints[i];
     const penalties = new Map<string, number>();
+    softEdgePenalties?.forEach((mult, id) => penalties.set(id, mult));
     if (i === 0) {
-      banOnFirstLeg.forEach(set => set.forEach(id => penalties.set(id, SPUR_APPROACH_PENALTY)));
+      banOnFirstLeg.forEach(set =>
+        set.forEach(id =>
+          penalties.set(id, Math.max(penalties.get(id) ?? 1, SPUR_APPROACH_PENALTY))
+        )
+      );
     } else {
       const ban = banBetweenVias[i];
-      ban?.forEach(id => penalties.set(id, SPUR_APPROACH_PENALTY));
+      ban?.forEach(id =>
+        penalties.set(id, Math.max(penalties.get(id) ?? 1, SPUR_APPROACH_PENALTY))
+      );
     }
     const leg = findBestPath(
       graph,

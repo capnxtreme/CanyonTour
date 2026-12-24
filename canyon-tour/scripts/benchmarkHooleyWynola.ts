@@ -1,8 +1,9 @@
 /**
  * Live benchmark: Hooley's Public House -> Wynola corridor.
  *
- * Prints ordered road breakdowns, divergence pins, Google Maps URLs, and
- * verifies each pin sequence against public OSRM (real fastest-time router).
+ * Runs the unified scenic multi-option generator, prints titles / road
+ * breakdowns / pins / Google Maps URLs, and verifies each pin sequence
+ * against public OSRM (real fastest-time router).
  *
  * Run: npx tsx scripts/benchmarkHooleyWynola.ts
  * Optional: CACHE=/tmp/hooley_wynola_osm.json (delete cache after Overpass query changes)
@@ -12,8 +13,19 @@ import { existsSync, readFileSync, writeFileSync } from 'fs';
 import { osmClient } from '../src/services/osm/osmClient';
 import { getEnhancedRouteBoundingBoxFromCoords } from '../src/services/googleMapsService';
 import { buildRoadGraph, snapEndpointsToSharedComponent } from '../src/utils/routing/roadGraph';
-import { findBestPath, findFastestPath, pathOverlapFraction, ROUTE_PROFILES } from '../src/utils/routing/graphRouter';
-import { pathToWaypoints } from '../src/utils/routing/graphRouteGenerator';
+import {
+  findFastestPath,
+  pathOverlapFraction,
+  CORE_SCENIC_PROFILE,
+  GraphPath,
+  scenicPathAvoidsHighways,
+} from '../src/utils/routing/graphRouter';
+import {
+  deriveRouteOptionTitles,
+  pathToWaypoints,
+  selectCorridorDiversePaths,
+  summarizeProminentRoads,
+} from '../src/utils/routing/graphRouteGenerator';
 import {
   findDestinationScenicSpur,
   findScenicPathWithCorridorCompletion,
@@ -252,33 +264,43 @@ async function main() {
     console.log('\nDestination spur: (none)');
   }
 
-  for (const profile of ROUTE_PROFILES) {
-    const path =
-      profile.name === 'Most Direct'
-        ? findBestPath(graph, snapped.startNode.id, snapped.endNode.id, profile)
-        : findScenicPathWithCorridorCompletion(
-            graph,
-            snapped.startNode.id,
-            snapped.endNode.id,
-            profile,
-            destinationSpur
-          );
-    if (!path) {
-      console.log(`\n${profile.name}: NO PATH`);
-      continue;
-    }
+  const primary = findScenicPathWithCorridorCompletion(
+    graph,
+    snapped.startNode.id,
+    snapped.endNode.id,
+    CORE_SCENIC_PROFILE,
+    destinationSpur
+  );
+  if (!primary) {
+    console.error('Unified scenic algorithm found no path');
+    process.exit(1);
+  }
 
-    const avoidHighways = profile.name !== 'Most Direct';
+  const paths: GraphPath[] = selectCorridorDiversePaths(
+    graph,
+    snapped.startNode.id,
+    snapped.endNode.id,
+    CORE_SCENIC_PROFILE,
+    destinationSpur,
+    primary
+  );
+  const titles = deriveRouteOptionTitles(paths);
+
+  console.log(`\n=== Unified scenic options (${paths.length}) ===`);
+
+  for (let i = 0; i < paths.length; i++) {
+    const path = paths[i];
+    const title = titles[i];
     const seq = orderedRoadBreakdown(path);
     const lyonsKm = seq.filter(s => s.name.includes('Lyons Valley')).reduce((a, s) => a + s.meters, 0) / 1000;
     const lyonsInGraph = (byName.get('Lyons Valley')?.meters || 0) / 1000;
 
-    console.log(`\n=== ${profile.name} ===`);
+    console.log(`\n=== Option ${i + 1}: ${title} ===`);
     console.log(
       `  ${(path.totalLengthMeters / 1000).toFixed(1)} km, twistiness ${path.averageTwistiness.toFixed(2)}, ${path.edges.length} edges`
     );
+    console.log(`  Prominent roads: ${summarizeProminentRoads(path, 4).join(', ') || '(unnamed)'}`);
     console.log(`  Lyons Valley coverage: ${lyonsKm.toFixed(1)} / ${lyonsInGraph.toFixed(1)} km in graph`);
-    console.log(`  Share URL avoid=highways: ${avoidHighways}`);
     console.log('  Ordered roads (>0.8 km):');
     seq.filter(s => s.meters > 800).forEach(s => console.log(`    - ${s.name}: ${(s.meters / 1000).toFixed(1)} km`));
 
@@ -292,8 +314,19 @@ async function main() {
     );
     console.log(`  Forbidden detours (>0.5km): ${badDetours.join(', ') || '(none)'}`);
 
-    const spurForPins = profile.name === 'Most Direct' ? null : destinationSpur;
-    const pins = pathToWaypoints(path, profile, graph, spurForPins);
+    if (i > 0) {
+      console.log(
+        `  Overlap vs option 1: ${(pathOverlapFraction(path, paths[0]) * 100).toFixed(1)}%`
+      );
+    }
+
+    const pins = pathToWaypoints(
+      path,
+      CORE_SCENIC_PROFILE,
+      graph,
+      destinationSpur,
+      paths.slice(0, i)
+    );
     console.log(`  Pins (${pins.length}):`);
     pins.forEach(pin =>
       console.log(
@@ -302,7 +335,21 @@ async function main() {
       )
     );
 
-    const url = buildGoogleMapsUrl(START, END, pins.map(p => p.coordinates!), avoidHighways);
+    const avoidHighways = scenicPathAvoidsHighways(path);
+    const motorKm =
+      path.edges
+        .filter(e => e.highway === 'motorway' || e.highway === 'motorway_link')
+        .reduce((s, e) => s + e.lengthMeters, 0) / 1000;
+    console.log(
+      `  Motorway edges: ${motorKm.toFixed(2)} km; avoidHighways=${avoidHighways}`
+    );
+
+    const url = buildGoogleMapsUrl(
+      START,
+      END,
+      pins.map(p => p.coordinates!),
+      avoidHighways
+    );
     console.log(`  Google Maps Universal URL (${pins.length} intermediates):\n  ${url}`);
     const urlParams = new URL(url).searchParams;
     console.log(
@@ -323,18 +370,6 @@ async function main() {
     } catch (err) {
       console.log(`  OSRM verification failed: ${(err as Error).message}`);
     }
-  }
-
-  const twisty = findScenicPathWithCorridorCompletion(
-    graph,
-    snapped.startNode.id,
-    snapped.endNode.id,
-    ROUTE_PROFILES[0],
-    destinationSpur
-  );
-  const direct = findBestPath(graph, snapped.startNode.id, snapped.endNode.id, ROUTE_PROFILES[2]);
-  if (twisty && direct) {
-    console.log(`\nTwisty vs Direct overlap: ${(pathOverlapFraction(twisty, direct) * 100).toFixed(1)}%`);
   }
 }
 

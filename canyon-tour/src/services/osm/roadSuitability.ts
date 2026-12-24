@@ -4,12 +4,46 @@ export interface RoadSuitability {
   reasons: string[];
 }
 
+/** OSM surface values that are not paved enough for a sports-car scenic drive. */
+const UNPAVED_SURFACES = new Set([
+  'unpaved',
+  'dirt',
+  'earth',
+  'ground',
+  'gravel',
+  'fine_gravel',
+  'pebblestone',
+  'compacted',
+  'sand',
+  'mud',
+  'grass',
+  'wood',
+  'rock',
+  'clay',
+  'cobblestone',
+]);
+
+/** Non-public access / motor_vehicle values — never enter the road graph. */
+const RESTRICTED_ACCESS = new Set([
+  'private',
+  'no',
+  'forestry',
+  'agricultural',
+  'customers',
+  'delivery',
+  'destination',
+  'permit',
+  'military',
+  'restricted',
+  'emergency',
+]);
+
 /**
  * Determines if a road is suitable for scenic driving by checking for exclusion criteria
  * and applying penalties for undesirable characteristics.
  *
  * Decisions are based purely on OSM metadata (surface, lanes, width, access,
- * smoothness) — never on street names, per the routing rules.
+ * tracktype, smoothness) — never on street names, per the routing rules.
  */
 export function getRoadSuitability(tags: any): RoadSuitability {
   const reasons: string[] = [];
@@ -17,13 +51,20 @@ export function getRoadSuitability(tags: any): RoadSuitability {
   let exclude = false;
 
   // --- EXCLUSION RULES ---
-  // Rule: Exclude unpaved roads
+  // Rule: Exclude unpaved / non-paved surfaces
   if (tags.surface) {
-    const surface = tags.surface.toLowerCase();
-    if (['unpaved', 'dirt', 'gravel', 'ground', 'sand', 'grass', 'compacted'].includes(surface)) {
+    const surface = String(tags.surface).toLowerCase();
+    if (UNPAVED_SURFACES.has(surface)) {
       reasons.push(`Exclude: unpaved surface ('${surface}')`);
       exclude = true;
     }
+  }
+
+  // Rule: Any tracktype tag marks a forest/track-style road — exclude even when
+  // surface=asphalt (common on USFS roads that Google flags as restricted).
+  if (tags.tracktype) {
+    reasons.push(`Exclude: tracktype ('${tags.tracktype}')`);
+    exclude = true;
   }
 
   // Rule: Exclude roads with less than 2 lanes (freeway classes exempt —
@@ -53,8 +94,22 @@ export function getRoadSuitability(tags: any): RoadSuitability {
   }
 
   // Rule: Exclude roads with prohibitive access or vehicle restrictions
-  if (tags.access === 'private' || tags.access === 'no' || tags.motor_vehicle === 'no' || tags.vehicle === 'no' || tags['4wd_only'] === 'yes') {
+  const access = tags.access != null ? String(tags.access).toLowerCase() : '';
+  const motorVehicle = tags.motor_vehicle != null ? String(tags.motor_vehicle).toLowerCase() : '';
+  const vehicle = tags.vehicle != null ? String(tags.vehicle).toLowerCase() : '';
+  if (
+    RESTRICTED_ACCESS.has(access) ||
+    RESTRICTED_ACCESS.has(motorVehicle) ||
+    vehicle === 'no' ||
+    tags['4wd_only'] === 'yes'
+  ) {
     reasons.push(`Exclude: restricted access or vehicle type`);
+    exclude = true;
+  }
+
+  // Impassable smoothness is undriveable — hard exclude.
+  if (tags.smoothness && String(tags.smoothness).toLowerCase() === 'impassable') {
+    reasons.push(`Exclude: impassable smoothness`);
     exclude = true;
   }
 
@@ -70,19 +125,24 @@ export function getRoadSuitability(tags: any): RoadSuitability {
     const maxWidth = parseFloat(tags['maxwidth:physical']);
     if (!isNaN(maxWidth) && maxWidth < 3.0) {
       reasons.push(`Penalty: tight physical width restriction (${maxWidth}m)`);
-      penaltyScore += 2.0;
+      penaltyScore += 0.4;
     }
   }
 
-  // Penalize for poor smoothness
+  // Smoothness: keep intermediate mild; strongly penalize bad and worse so
+  // rough frontage cannot beat a clean short freeway bridge between canyons.
+  // Applied in edgeCost as multiplier *= (1 + penaltyScore).
   if (tags.smoothness) {
-    const smoothness = tags.smoothness.toLowerCase();
-    if (['very_bad', 'horrible', 'very_horrible', 'impassable'].includes(smoothness)) {
+    const smoothness = String(tags.smoothness).toLowerCase();
+    if (['very_bad', 'horrible', 'very_horrible'].includes(smoothness)) {
       reasons.push(`Penalty: poor smoothness ('${smoothness}')`);
-      penaltyScore += 1.5;
-    } else if (['bad'].includes(smoothness)) {
+      penaltyScore += 3.0;
+    } else if (smoothness === 'bad') {
       reasons.push(`Penalty: rough surface ('${smoothness}')`);
-      penaltyScore += 0.8;
+      penaltyScore += 1.8;
+    } else if (smoothness === 'intermediate') {
+      reasons.push(`Penalty: middling smoothness ('${smoothness}')`);
+      penaltyScore += 0.2;
     }
   }
 
@@ -91,4 +151,4 @@ export function getRoadSuitability(tags: any): RoadSuitability {
     penaltyScore,
     reasons
   };
-} 
+}

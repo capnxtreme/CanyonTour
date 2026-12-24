@@ -284,3 +284,197 @@ export function buildScenicWithHighwayBypass(): { elements: any[] } {
 
   return { elements };
 }
+
+/**
+ * Multi-corridor network that supports both partial-corridor swaps and a
+ * full alternate canyon (models Lyons Valley + CA-79 vs Lyons Valley +
+ * Sunrise vs a different west-side canyon):
+ *
+ *   A ── Shared Canyon Rd (twisty) ── J ── South Mesa Rd (optimal 2nd leg) ── B
+ *                                     └── North Ridge Rd (longer 2nd leg) ── B
+ *   A ── West Fork Canyon (long twisty full alternate) ──────────────────── B
+ *
+ * Option 1 prefers Shared + South (shorter high-twist). Soft-penalizing the
+ * South interior surfaces Shared + North (partial swap) and/or West Fork
+ * (full corridor swap).
+ */
+export function buildMultiCorridorSwapNetwork(): { elements: any[] } {
+  const elements: any[] = [];
+  const addNode = (id: number, lat: number, lon: number) => {
+    elements.push({ type: 'node', id, lat, lon });
+  };
+
+  // Stretch ~0.25° lon (~23 km) so interior penalties clear the 4 km
+  // endpoint-protect window and leave room for half-corridor slices.
+  const westLon = -117.05;
+  const midLon = -116.92;
+  const eastLon = -116.8;
+  const baseLat = 32.7;
+  const junctionId = 50;
+
+  addNode(NODE_A_ID, baseLat, westLon);
+  addNode(junctionId, baseLat, midLon);
+  addNode(NODE_B_ID, baseLat, eastLon);
+
+  // Shared first leg: twisty secondary A → J.
+  const sharedIds = [NODE_A_ID];
+  for (let i = 1; i < 10; i++) {
+    const id = 100 + i;
+    const lat = baseLat + (i % 2 === 1 ? 0.012 : 0);
+    addNode(id, lat, westLon + (midLon - westLon) * (i / 10));
+    sharedIds.push(id);
+  }
+  sharedIds.push(junctionId);
+  elements.push({
+    type: 'way',
+    id: 6100,
+    nodes: sharedIds,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '45 mph',
+      name: 'Shared Canyon Rd',
+    },
+  });
+
+  // South second leg (optimal): shorter high-twist J → B — wins under the
+  // scenic cost floor where cost ≈ length for high-twist secondaries.
+  const southIds = [junctionId];
+  for (let i = 1; i < 10; i++) {
+    const id = 300 + i;
+    const lat = baseLat - (i % 2 === 1 ? 0.012 : 0);
+    addNode(id, lat, midLon + (eastLon - midLon) * (i / 10));
+    southIds.push(id);
+  }
+  southIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 6300,
+    nodes: southIds,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '45 mph',
+      name: 'South Mesa Rd',
+    },
+  });
+
+  // North second leg (partial-swap alternative): longer high-twist detour.
+  const northIds = [junctionId];
+  for (let i = 1; i < 14; i++) {
+    const id = 200 + i;
+    const lat = baseLat + (i % 2 === 1 ? 0.018 : 0);
+    addNode(id, lat, midLon + (eastLon - midLon) * (i / 14));
+    northIds.push(id);
+  }
+  northIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 6200,
+    nodes: northIds,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '45 mph',
+      name: 'North Ridge Rd',
+    },
+  });
+
+  // Full alternate corridor A → B (never uses the shared junction).
+  const altIds = [NODE_A_ID];
+  for (let i = 1; i < 18; i++) {
+    const id = 400 + i;
+    const lat = baseLat + 0.05 + (i % 2 === 1 ? 0.015 : 0);
+    addNode(id, lat, westLon + (eastLon - westLon) * (i / 18));
+    altIds.push(id);
+  }
+  altIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 6400,
+    nodes: altIds,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '40 mph',
+      name: 'West Fork Canyon',
+    },
+  });
+
+  return { elements };
+}
+
+/**
+ * Two corridors where the alternative is travel-time competitive (so
+ * divergence / pruning may emit no pin) while remaining a distinct scenic
+ * option. Used to assert unique-corridor lock pins on Option 2+.
+ *
+ *   A ── Twisty Scenic Rd (high twist, slower) ── B
+ *   A ── Fast Alt Corridor (milder, faster) ──── B
+ */
+export function buildTravelTimeCompetitiveAltNetwork(): { elements: any[] } {
+  const elements: any[] = [];
+  const addNode = (id: number, lat: number, lon: number) => {
+    elements.push({ type: 'node', id, lat, lon });
+  };
+
+  const westLon = -117.05;
+  const eastLon = -116.85; // ~19 km
+  const baseLat = 32.7;
+
+  addNode(NODE_A_ID, baseLat, westLon);
+  addNode(NODE_B_ID, baseLat, eastLon);
+
+  // Scenic winner: shorter high-twist secondary (cost floor ≈ length), slower.
+  const scenicIds = [NODE_A_ID];
+  for (let i = 1; i < 12; i++) {
+    const id = 200 + i;
+    const lat = baseLat + (i % 2 === 1 ? 0.014 : 0);
+    addNode(id, lat, westLon + (eastLon - westLon) * (i / 12));
+    scenicIds.push(id);
+  }
+  scenicIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 7100,
+    nodes: scenicIds,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '35 mph',
+      name: 'Twisty Scenic Rd',
+    },
+  });
+
+  // Alternative: moderately twisty + faster posted speed. Scenic cost still
+  // prefers Twisty Scenic Rd, but travel-time routing prefers this corridor,
+  // so Option 2 can look "already locked" to the OSM model unless a unique-
+  // corridor pin is forced.
+  const altIds = [NODE_A_ID];
+  for (let i = 1; i < 18; i++) {
+    const id = 300 + i;
+    const lat = baseLat - 0.02 - (i % 2 === 1 ? 0.01 : 0);
+    addNode(id, lat, westLon + (eastLon - westLon) * (i / 18));
+    altIds.push(id);
+  }
+  altIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 7200,
+    nodes: altIds,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '55 mph',
+      name: 'Fast Alt Corridor',
+    },
+  });
+
+  return { elements };
+}

@@ -30,10 +30,14 @@ class OsmClient {
     // Include motorway/trunk so the travel-time ("fastest") graph can see
     // real freeways (I-8, CA-94 freeway segments). Scenic profiles price them
     // out of the chosen canyon drive; paved-only filtering still applies.
+    // Surface + tracktype filters are defense-in-depth; roadSuitability also
+    // hard-excludes unpaved / tracktype / restricted-access ways when building
+    // the graph (cached Overpass payloads may predate these query clauses).
     return `[out:json][timeout:90];
 (
   way["highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link)$"]
-     ["surface"!~"unpaved|gravel|dirt|sand|ground|mud|earth|compacted"]
+     ["surface"!~"unpaved|gravel|fine_gravel|dirt|sand|ground|mud|earth|compacted|pebblestone|grass|wood|rock|clay|cobblestone"]
+     ["tracktype"!~"."]
      (${bboxString});
 );
 (._;>;);

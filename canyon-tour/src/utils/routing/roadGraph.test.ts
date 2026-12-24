@@ -1,5 +1,5 @@
 import { buildRoadGraph, findNearestNode, snapEndpointsToSharedComponent } from './roadGraph';
-import { findBestPath, ROUTE_PROFILES } from './graphRouter';
+import { findBestPath, CORE_SCENIC_PROFILE } from './graphRouter';
 import lyonsValleyFixture from '../../services/osm/__fixtures__/lyons_valley.json';
 import { buildSyntheticNetwork, NODE_A_ID, NODE_B_ID } from '../../testUtils/syntheticOsm';
 
@@ -28,7 +28,7 @@ describe('buildRoadGraph', () => {
       .map(([id]) => id);
     expect(terminals).toHaveLength(2);
 
-    const path = findBestPath(graph, terminals[0], terminals[1], ROUTE_PROFILES[0]);
+    const path = findBestPath(graph, terminals[0], terminals[1], CORE_SCENIC_PROFILE);
     expect(path).not.toBeNull();
     expect(path!.edges.length).toBeGreaterThanOrEqual(9);
     expect(path!.totalLengthMeters).toBeGreaterThan(10000); // long corridor
@@ -44,7 +44,7 @@ describe('buildRoadGraph', () => {
     });
   });
 
-  test('excludes unpaved roads and roads with fewer than 2 lanes from the graph', () => {
+  test('excludes unpaved, tracktype, restricted-access, and <2-lane roads from the graph', () => {
     const someNodes = lyonsData.elements.find(e => e.type === 'way').nodes;
     const augmented = {
       elements: [
@@ -52,12 +52,58 @@ describe('buildRoadGraph', () => {
         { type: 'way', id: 999901, nodes: someNodes, tags: { highway: 'secondary', surface: 'dirt' } },
         { type: 'way', id: 999902, nodes: someNodes, tags: { highway: 'secondary', surface: 'asphalt', lanes: '1' } },
         { type: 'way', id: 999903, nodes: someNodes, tags: { highway: 'track' } },
+        {
+          type: 'way',
+          id: 999904,
+          nodes: someNodes,
+          tags: { highway: 'unclassified', surface: 'gravel', lanes: '2' },
+        },
+        {
+          type: 'way',
+          id: 999905,
+          nodes: someNodes,
+          tags: {
+            highway: 'unclassified',
+            surface: 'asphalt',
+            tracktype: 'grade1',
+            lanes: '2',
+          },
+        },
+        {
+          type: 'way',
+          id: 999906,
+          nodes: someNodes,
+          tags: { highway: 'secondary', surface: 'asphalt', lanes: '2', access: 'private' },
+        },
+        {
+          type: 'way',
+          id: 999907,
+          nodes: someNodes,
+          tags: {
+            highway: 'secondary',
+            surface: 'asphalt',
+            lanes: '2',
+            access: 'forestry',
+          },
+        },
+        {
+          type: 'way',
+          id: 999908,
+          nodes: someNodes,
+          tags: {
+            highway: 'secondary',
+            surface: 'asphalt',
+            lanes: '2',
+            motor_vehicle: 'permit',
+          },
+        },
       ],
     };
 
     const graph = buildRoadGraph(augmented);
+    const excludedIds = [999901, 999902, 999903, 999904, 999905, 999906, 999907, 999908];
     graph.edges.forEach(edge => {
-      expect([999901, 999902, 999903]).not.toContain(edge.wayId);
+      expect(excludedIds).not.toContain(edge.wayId);
     });
   });
 
@@ -99,23 +145,15 @@ describe('buildRoadGraph (synthetic network)', () => {
 
 describe('findBestPath (synthetic network)', () => {
   const graph = buildRoadGraph(buildSyntheticNetwork());
-  const twistyProfile = ROUTE_PROFILES.find(p => p.name === 'Twisty Explorer')!;
-  const directProfile = ROUTE_PROFILES.find(p => p.name === 'Most Direct')!;
 
-  test('Twisty Explorer takes the longer, curvier road', () => {
-    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, twistyProfile);
+  test('unified scenic core takes the longer, curvier road', () => {
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE);
     expect(path).not.toBeNull();
     expect(path!.edges[0].wayId).toBe(2000);
   });
 
-  test('Most Direct takes the shorter, straighter road', () => {
-    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, directProfile);
-    expect(path).not.toBeNull();
-    expect(path!.edges[0].wayId).toBe(1000);
-  });
-
   test('never revisits a node (no retraced steps by construction)', () => {
-    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, twistyProfile)!;
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
     const uniqueNodes = new Set(path.nodeIds);
     expect(uniqueNodes.size).toBe(path.nodeIds.length);
   });
@@ -146,7 +184,7 @@ describe('findBestPath (synthetic network)', () => {
     // ...but component-aware snapping picks nodes that can actually reach each other.
     const snapped = snapEndpointsToSharedComponent(graphWithIsland, start, end);
     expect(snapped).not.toBeNull();
-    const path = findBestPath(graphWithIsland, snapped!.startNode.id, snapped!.endNode.id, ROUTE_PROFILES[0]);
+    const path = findBestPath(graphWithIsland, snapped!.startNode.id, snapped!.endNode.id, CORE_SCENIC_PROFILE);
     expect(path).not.toBeNull();
     expect(path!.totalLengthMeters).toBeGreaterThan(1000);
   });
@@ -164,6 +202,6 @@ describe('findBestPath (synthetic network)', () => {
       }
     );
     const islandGraph = buildRoadGraph(disconnected);
-    expect(findBestPath(islandGraph, NODE_A_ID, 900, twistyProfile)).toBeNull();
+    expect(findBestPath(islandGraph, NODE_A_ID, 900, CORE_SCENIC_PROFILE)).toBeNull();
   });
 });

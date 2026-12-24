@@ -83,9 +83,16 @@ Requirements that drive the graph router and share-URL pins:
    only add a mid-segment pin where a travel-time shortest path on the OSM
    graph would skip the scenic corridor (avoiding ambiguous junctions). Use
    fewer than 9 — including zero — when Google would already stay on-route.
-5. **No retracing**: Dijkstra never revisits a node, so out-and-backs are
+5. **Universal share URLs**: emit official Google Maps Directions Universal
+   URLs (`https://www.google.com/maps/dir/?api=1&origin=…&destination=…&waypoints=…&travelmode=driving`).
+   Scenic / twisty profiles always include `avoid=highways` (optionally
+   `tolls`); Most Direct omits highway avoidance unless the user preference
+   requests it. With `avoid=highways` on the share link, the fastest-path
+   divergence check also skips motorway/trunk edges so pins only fight
+   non-freeway shortcuts (e.g. CA-94 / CA-78 skipping Lyons or Wynola).
+6. **No retracing**: Dijkstra never revisits a node, so out-and-backs are
    impossible by construction; loops that do not retrace are allowed.
-6. **Offline-safe tests**: router scoring and waypoint placement covered by
+7. **Offline-safe tests**: router scoring and waypoint placement covered by
    synthetic / fixture tests in CI (no live Overpass or Google required).
 
 ## Development Phases

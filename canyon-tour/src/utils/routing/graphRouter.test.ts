@@ -1,4 +1,4 @@
-import { edgeCost, findFastestPath, ROUTE_PROFILES } from './graphRouter';
+import { edgeCost, findBestPath, findFastestPath, ROUTE_PROFILES } from './graphRouter';
 import { buildRoadGraph, GraphEdge } from './roadGraph';
 import { buildScenicWithHighwayBypass, NODE_A_ID, NODE_B_ID } from '../../testUtils/syntheticOsm';
 
@@ -73,13 +73,66 @@ describe('edgeCost', () => {
 
     expect(edgeCost(tertiary, twisty)).toBeLessThan(edgeCost(primary, twisty));
   });
+
+  test('discounts high-twist canyon secondaries far below mild-twist parallels', () => {
+    // Models Lyons Valley (twist ~3.8) vs Dehesa (twist ~1.4): cost/m on the
+    // canyon must be low enough that a ~2× longer corridor can still win.
+    const longCanyon = makeEdge({
+      twistiness: 3.77,
+      lengthMeters: 12400,
+      highway: 'secondary',
+      tags: { highway: 'secondary', lanes: '2', surface: 'asphalt', maxspeed: '40 mph' },
+    });
+    const shortParallel = makeEdge({
+      twistiness: 1.4,
+      lengthMeters: 6000,
+      highway: 'secondary',
+      tags: { highway: 'secondary', lanes: '2', surface: 'asphalt', maxspeed: '45 mph' },
+    });
+
+    const canyonPerM = edgeCost(longCanyon, twisty) / longCanyon.lengthMeters;
+    const parallelPerM = edgeCost(shortParallel, twisty) / shortParallel.lengthMeters;
+    expect(canyonPerM).toBeLessThan(parallelPerM * 0.55);
+  });
+
+  test('penalizes low-twist tertiary shortcuts relative to canyon approaches', () => {
+    const skylineLike = makeEdge({
+      twistiness: 0.8,
+      lengthMeters: 5000,
+      highway: 'tertiary',
+      tags: { highway: 'tertiary', lanes: '2', surface: 'asphalt' },
+    });
+    const jamulLike = makeEdge({
+      twistiness: 1.5,
+      lengthMeters: 5000,
+      highway: 'tertiary',
+      tags: { highway: 'tertiary', lanes: '2', surface: 'asphalt' },
+    });
+
+    expect(edgeCost(skylineLike, twisty)).toBeGreaterThan(edgeCost(jamulLike, twisty));
+  });
 });
 
 describe('findFastestPath', () => {
-  test('prefers the faster highway over a slower scenic canyon', () => {
+  test('prefers the motorway bypass over a slower scenic canyon', () => {
     const graph = buildRoadGraph(buildScenicWithHighwayBypass());
     const fastest = findFastestPath(graph, NODE_A_ID, NODE_B_ID)!;
     expect(fastest).toBeDefined();
-    expect(fastest.edges.every(e => e.tags.name === 'Express Highway')).toBe(true);
+    expect(fastest.edges.every(e => e.tags.name === 'Interstate Bypass')).toBe(true);
+    expect(fastest.edges.every(e => e.highway === 'motorway')).toBe(true);
+  });
+
+  test('with avoidHighways, prefers the primary state-route over the canyon', () => {
+    const graph = buildRoadGraph(buildScenicWithHighwayBypass());
+    const fastest = findFastestPath(graph, NODE_A_ID, NODE_B_ID, { avoidHighways: true })!;
+    expect(fastest).toBeDefined();
+    expect(fastest.edges.every(e => e.tags.name === 'State Route Bypass')).toBe(true);
+    expect(fastest.edges.every(e => e.highway === 'primary')).toBe(true);
+  });
+
+  test('scenic profiles refuse the motorway even when it is fastest', () => {
+    const graph = buildRoadGraph(buildScenicWithHighwayBypass());
+    const scenic = findBestPath(graph, NODE_A_ID, NODE_B_ID, ROUTE_PROFILES[0])!;
+    expect(scenic.edges.every(e => e.tags.name === 'Canyon Road')).toBe(true);
   });
 });

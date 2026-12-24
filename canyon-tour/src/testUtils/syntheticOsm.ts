@@ -196,12 +196,13 @@ export function buildSingleCorridorNetwork(): { elements: any[] } {
 }
 
 /**
- * Scenic canyon road with a parallel fast highway shortcut between the same
- * endpoints. Divergence anchoring should place its pin on Canyon Road (the
- * stretch Google's fastest path would skip), not on the highway.
+ * Scenic canyon road with parallel freeway + non-freeway shortcuts
+ * (models I-8 + CA-94 vs Lyons Valley). With avoid=highways, Google uses
+ * the primary state-route bypass; divergence pins must land mid-Canyon Road.
  *
  *   Node 1 (west) ── Canyon Road (twisty secondary, slower) ── Node 2 (east)
- *                └── Express Highway (straight primary, fast) ──┘
+ *                └── State Route Bypass (straight primary) ──┘
+ *                └── Interstate Bypass (straight motorway) ──┘
  */
 export function buildScenicWithHighwayBypass(): { elements: any[] } {
   const elements: any[] = [];
@@ -216,11 +217,11 @@ export function buildScenicWithHighwayBypass(): { elements: any[] } {
   addNode(NODE_A_ID, baseLat, westLon);
   addNode(NODE_B_ID, baseLat, eastLon);
 
-  // Fast straight highway (Google's default).
+  // Fast straight freeway (default Google without avoid=highways).
   const highwayIds = [NODE_A_ID];
   for (let i = 1; i <= 6; i++) {
     const id = 100 + i;
-    addNode(id, baseLat, westLon + (eastLon - westLon) * (i / 7));
+    addNode(id, baseLat - 0.02, westLon + (eastLon - westLon) * (i / 7));
     highwayIds.push(id);
   }
   highwayIds.push(NODE_B_ID);
@@ -229,11 +230,32 @@ export function buildScenicWithHighwayBypass(): { elements: any[] } {
     id: 5001,
     nodes: highwayIds,
     tags: {
+      highway: 'motorway',
+      lanes: '4',
+      surface: 'asphalt',
+      maxspeed: '70 mph',
+      name: 'Interstate Bypass',
+    },
+  });
+
+  // Non-freeway arterial shortcut (CA-94 style — still used with avoid=highways).
+  const srIds = [NODE_A_ID];
+  for (let i = 1; i <= 6; i++) {
+    const id = 300 + i;
+    addNode(id, baseLat - 0.01, westLon + (eastLon - westLon) * (i / 7));
+    srIds.push(id);
+  }
+  srIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 5003,
+    nodes: srIds,
+    tags: {
       highway: 'primary',
       lanes: '2',
       surface: 'asphalt',
-      maxspeed: '65 mph',
-      name: 'Express Highway',
+      maxspeed: '55 mph',
+      name: 'State Route Bypass',
     },
   });
 

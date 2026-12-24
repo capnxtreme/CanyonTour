@@ -48,8 +48,8 @@ export interface RoadGraph {
 
 /** Road classes we are willing to drive on (rules exclude tracks/paths/etc.). */
 const DRIVABLE_HIGHWAYS = new Set([
-  'primary', 'secondary', 'tertiary', 'unclassified', 'residential',
-  'primary_link', 'secondary_link', 'tertiary_link',
+  'motorway', 'trunk', 'primary', 'secondary', 'tertiary', 'unclassified', 'residential',
+  'motorway_link', 'trunk_link', 'primary_link', 'secondary_link', 'tertiary_link',
 ]);
 
 export function buildRoadGraph(osmData: { elements: any[] }): RoadGraph {

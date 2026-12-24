@@ -27,9 +27,12 @@ class OsmClient {
     // Fetch all paved drivable road classes in the bounding box, selected by
     // OSM metadata only (no street-name filters). Unnamed rural roads are
     // often the best scenic roads, so no ["name"] requirement.
-    return `[out:json][timeout:45];
+    // Include motorway/trunk so the travel-time ("fastest") graph can see
+    // real freeways (I-8, CA-94 freeway segments). Scenic profiles price them
+    // out of the chosen canyon drive; paved-only filtering still applies.
+    return `[out:json][timeout:90];
 (
-  way["highway"~"^(primary|secondary|tertiary|unclassified|residential)$"]
+  way["highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link)$"]
      ["surface"!~"unpaved|gravel|dirt|sand|ground|mud|earth|compacted"]
      (${bboxString});
 );

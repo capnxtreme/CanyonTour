@@ -150,24 +150,34 @@ describe('pathToWaypoints (fastest-path divergence anchoring)', () => {
     expect(waypoints).toEqual([]);
   });
 
-  test('places its waypoint on the bypassed scenic road, not the fast highway', () => {
+  test('places its waypoint mid-canyon against the non-freeway shortcut', () => {
     const osm = buildScenicWithHighwayBypass();
     const graph = buildRoadGraph(osm);
     const profile = ROUTE_PROFILES[0];
     const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, profile)!;
     expect(path).toBeDefined();
 
-    // Scenic choice uses Canyon Road; fastest uses Express Highway.
+    // Scenic choice uses Canyon Road; avoid=highways fastest uses the primary SR.
     expect(path.edges.some(e => e.tags.name === 'Canyon Road')).toBe(true);
-    const fastest = findFastestPath(graph, NODE_A_ID, NODE_B_ID)!;
-    expect(fastest.edges.some(e => e.tags.name === 'Express Highway')).toBe(true);
-    expect(fastest.edges.some(e => e.tags.name === 'Canyon Road')).toBe(false);
+    const fastestAvoiding = findFastestPath(graph, NODE_A_ID, NODE_B_ID, { avoidHighways: true })!;
+    expect(fastestAvoiding.edges.some(e => e.tags.name === 'State Route Bypass')).toBe(true);
+    expect(fastestAvoiding.edges.some(e => e.tags.name === 'Canyon Road')).toBe(false);
+    expect(fastestAvoiding.edges.some(e => e.tags.name === 'Interstate Bypass')).toBe(false);
 
     const waypoints = pathToWaypoints(path, profile, graph);
     expect(waypoints.length).toBeGreaterThan(0);
     expect(waypoints.length).toBeLessThanOrEqual(9);
     expect(waypoints.every(wp => wp.location === 'Canyon Road')).toBe(true);
-    expect(waypoints.some(wp => wp.location === 'Express Highway')).toBe(false);
+    expect(waypoints.some(wp => wp.location === 'Interstate Bypass')).toBe(false);
+    expect(waypoints.some(wp => wp.location === 'State Route Bypass')).toBe(false);
+
+    // Pin must sit near the middle of the canyon (not the far east stub).
+    const westLon = -117.0;
+    const eastLon = -116.7;
+    const midLon = (westLon + eastLon) / 2;
+    const firstPinLon = waypoints[0].coordinates!.lon;
+    expect(Math.abs(firstPinLon - midLon)).toBeLessThan(0.06);
+    expect(firstPinLon).toBeLessThan(eastLon - 0.05);
 
     // Mid-segment: not on edge endpoints (ambiguous junctions).
     const junctionKeys = new Set<string>();

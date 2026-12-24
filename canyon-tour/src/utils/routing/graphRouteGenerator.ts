@@ -238,11 +238,14 @@ export function pathToWaypoints(
   const totalLength = cumulative[cumulative.length - 1];
   if (totalLength === 0) return [];
 
+  // Scenic share links use avoid=highways; Most Direct does not.
+  const avoidHighways = profile.name !== 'Most Direct';
+
   const edgeRanges = buildEdgeDistanceRanges(path, polyline, cumulative);
   const pins: DivergencePin[] = [];
 
   while (pins.length < MAX_WAYPOINTS) {
-    const stretch = findLargestSkippedStretch(path, graph, pins);
+    const stretch = findLargestSkippedStretch(path, graph, pins, avoidHighways);
     if (!stretch || stretch.weightedLength < SKIP_TOLERANCE_WEIGHTED_METERS) {
       break;
     }
@@ -280,14 +283,23 @@ function stretchScore(edge: GraphEdge): number {
   return edge.lengthMeters * (1 + edge.twistiness);
 }
 
+/** Canyon-class roads we must force Google onto (not freeways / arterials). */
+function isCanyonClass(edge: GraphEdge): boolean {
+  return edge.highway === 'secondary' || edge.highway === 'tertiary' || edge.highway === 'unclassified';
+}
+
 /**
- * Among all consecutive anchor pairs, find the biggest contiguous scenic
- * stretch that the travel-time path skips.
+ * Among all consecutive anchor pairs, find the biggest high-value scenic
+ * stretch that the travel-time path skips. When the whole scenic path is
+ * skipped (typical once motorways are in the fastest graph), we score
+ * canyon-class sub-runs (secondary/tertiary/unclassified) so the pin lands
+ * mid-Lyons rather than mid-route on CA-79.
  */
 function findLargestSkippedStretch(
   path: GraphPath,
   graph: RoadGraph,
-  pins: DivergencePin[]
+  pins: DivergencePin[],
+  avoidHighways: boolean
 ): SkippedStretch | null {
   const anchors = buildAnchors(path, pins);
   const alreadyPinned = new Set(pins.map(p => p.edgeIndex));
@@ -305,29 +317,45 @@ function findLargestSkippedStretch(
     }
     if (scenicEdgeIndices.length === 0) continue;
 
-    const fastest = findFastestPath(graph, from.nodeId, to.nodeId);
+    // With avoid=highways, divergence only fights non-freeway shortcuts
+    // (CA-94 / CA-78 skipping Lyons or Wynola) — not I-8.
+    const fastest = findFastestPath(graph, from.nodeId, to.nodeId, { avoidHighways });
     if (!fastest) continue;
 
     const fastestIds = new Set(fastest.edges.map(e => e.id));
-    const skippedFlags = scenicEdgeIndices.map(idx => !fastestIds.has(path.edges[idx].id));
+    const skipped = scenicEdgeIndices.filter(idx => !fastestIds.has(path.edges[idx].id));
+    if (skipped.length === 0) continue;
 
-    // Contiguous runs of skipped scenic edges within this pair.
-    let runStart = -1;
-    for (let j = 0; j <= skippedFlags.length; j++) {
-      const skipping = j < skippedFlags.length && skippedFlags[j];
-      if (skipping && runStart === -1) runStart = j;
-      if (!skipping && runStart !== -1) {
-        const edgeIndices = scenicEdgeIndices.slice(runStart, j);
-        const candidate = scoreStretch(path, edgeIndices);
-        if (!best || candidate.weightedLength > best.weightedLength) {
-          best = candidate;
-        }
-        runStart = -1;
+    // Prefer contiguous canyon-class sub-runs inside the skipped set.
+    for (const run of contiguousRuns(skipped)) {
+      const canyonRun = run.filter(idx => isCanyonClass(path.edges[idx]));
+      const candidateIndices = canyonRun.length > 0 ? extractMaximalSubRun(canyonRun) : run;
+      const candidate = scoreStretch(path, candidateIndices);
+      if (!best || candidate.weightedLength > best.weightedLength) {
+        best = candidate;
       }
     }
   }
 
   return best;
+}
+
+/** Split a sorted list of edge indices into maximal contiguous runs. */
+function contiguousRuns(indices: number[]): number[][] {
+  if (indices.length === 0) return [];
+  const sorted = [...indices].sort((a, b) => a - b);
+  const runs: number[][] = [[sorted[0]]];
+  for (let i = 1; i < sorted.length; i++) {
+    if (sorted[i] === sorted[i - 1] + 1) runs[runs.length - 1].push(sorted[i]);
+    else runs.push([sorted[i]]);
+  }
+  return runs;
+}
+
+/** Longest contiguous sub-run (by count) within an already-filtered index list. */
+function extractMaximalSubRun(indices: number[]): number[] {
+  const runs = contiguousRuns(indices);
+  return runs.reduce((best, run) => (run.length > best.length ? run : best), runs[0] ?? []);
 }
 
 function scoreStretch(path: GraphPath, edgeIndices: number[]): SkippedStretch {
@@ -336,7 +364,9 @@ function scoreStretch(path: GraphPath, edgeIndices: number[]): SkippedStretch {
   for (const idx of edgeIndices) {
     const edge = path.edges[idx];
     rawLength += edge.lengthMeters;
-    weightedLength += stretchScore(edge);
+    // Boost secondary so a Lyons Valley run beats a shorter tertiary spur.
+    const classBoost = edge.highway === 'secondary' ? 1.4 : edge.highway === 'tertiary' ? 1.1 : 1;
+    weightedLength += stretchScore(edge) * classBoost;
   }
   return { edgeIndices, weightedLength, rawLength };
 }
@@ -378,32 +408,47 @@ function placePinOnStretch(
   existing: DivergencePin[],
   totalLength: number
 ): DivergencePin | null {
-  // Prefer the highest-scoring individual edge in the stretch (usually the
-  // longest / twistiest mid-segment), then fall back across the run.
-  const ranked = [...stretch.edgeIndices].sort(
-    (a, b) => stretchScore(path.edges[b]) - stretchScore(path.edges[a])
-  );
+  // Pin at the geographic midpoint of the whole skipped stretch (not the
+  // single highest-scoring edge). The old max-edge heuristic parked the
+  // Lyons pin on the far east stub so Google could reach it via I-8/CA-94
+  // without driving Lyons at all.
+  const firstRange = edgeRanges[stretch.edgeIndices[0]];
+  const lastRange = edgeRanges[stretch.edgeIndices[stretch.edgeIndices.length - 1]];
+  if (!firstRange || !lastRange || firstRange.startIndex < 0 || lastRange.endIndex < 0) {
+    return null;
+  }
 
-  for (const edgeIndex of ranked) {
+  const stretchMidDistance = (firstRange.startDistance + lastRange.endDistance) / 2;
+  if (
+    stretchMidDistance < ENDPOINT_CLEARANCE_METERS ||
+    totalLength - stretchMidDistance < ENDPOINT_CLEARANCE_METERS
+  ) {
+    return null;
+  }
+  if (existing.some(p => Math.abs(p.distanceAlong - stretchMidDistance) < MIN_PIN_SEPARATION_METERS)) {
+    return null;
+  }
+
+  // Find which stretch edge contains the midpoint; fall back across neighbors.
+  let targetEdgeIndex = stretch.edgeIndices[0];
+  for (const edgeIndex of stretch.edgeIndices) {
     const range = edgeRanges[edgeIndex];
-    if (!range || range.startIndex < 0) continue;
-
-    const midDistance = (range.startDistance + range.endDistance) / 2;
-    if (
-      midDistance < ENDPOINT_CLEARANCE_METERS ||
-      totalLength - midDistance < ENDPOINT_CLEARANCE_METERS
-    ) {
-      continue;
+    if (range && stretchMidDistance >= range.startDistance && stretchMidDistance <= range.endDistance) {
+      targetEdgeIndex = edgeIndex;
+      break;
     }
-    if (existing.some(p => Math.abs(p.distanceAlong - midDistance) < MIN_PIN_SEPARATION_METERS)) {
-      continue;
-    }
+  }
 
-    const interiorIndex = pickInteriorVertex(polyline, cumulative, range, midDistance);
-    if (interiorIndex === null) continue;
+  const tryEdge = (edgeIndex: number): DivergencePin | null => {
+    const range = edgeRanges[edgeIndex];
+    if (!range || range.startIndex < 0) return null;
+    const targetDistance = Math.min(
+      Math.max(stretchMidDistance, range.startDistance),
+      range.endDistance
+    );
+    const interiorIndex = pickInteriorVertex(polyline, cumulative, range, targetDistance);
+    if (interiorIndex === null) return null;
 
-    // Anchor Dijkstra at the scenic-path node at the far end of this edge so
-    // subsequent pairs split cleanly around the forced corridor.
     const entryNode = path.nodeIds[edgeIndex];
     const exitNode = path.nodeIds[edgeIndex + 1];
     const edge = path.edges[edgeIndex];
@@ -415,8 +460,16 @@ function placePinOnStretch(
       polylineIndex: interiorIndex,
       anchorNodeId,
     };
-  }
+  };
 
+  const ordered = [
+    targetEdgeIndex,
+    ...stretch.edgeIndices.filter(i => i !== targetEdgeIndex),
+  ];
+  for (const edgeIndex of ordered) {
+    const pin = tryEdge(edgeIndex);
+    if (pin) return pin;
+  }
   return null;
 }
 

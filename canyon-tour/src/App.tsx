@@ -12,6 +12,7 @@ import { geocodeLocation } from './services/googleMapsService';
 import { fetchOsmRoadData } from './services/osm';
 import { generateScenicRouteOptions } from './utils/routingUtils';
 import { Logger } from './utils/logger';
+import { buildGoogleMapsDirUrl } from './utils/googleMapsUrl';
 import { SavedRoute, getSavedRoutes, saveRoute, deleteSavedRoute, renameSavedRoute } from './utils/savedRoutes';
 import type { LocationSuggestion } from './components/LocationAutocomplete';
 
@@ -223,26 +224,21 @@ function App() {
   };
 
   const generateRouteURL = (waypoints: (string | { lat: number, lon: number })[]) => {
-    const locations = [
-      route.start,
-      ...waypoints.map(wp => {
-        if (typeof wp === 'string') return wp;
-        return `${wp.lat},${wp.lon}`;
-      }),
-      route.end
-    ];
+    const selected = selectedRouteIndex !== null ? routeOptions[selectedRouteIndex] : null;
+    const isMostDirect = selected?.strategy === 'Most Direct' || selected?.name === 'Most Direct';
+    // Scenic/twisty share links always avoid highways (official Universal URL).
+    // Most Direct follows the preferences panel.
+    const avoidHighways = isMostDirect ? preferences.avoidHighways : true;
+    const avoidTolls = preferences.avoidTolls;
 
-    const baseUrl = 'https://www.google.com/maps/dir/';
-    let url = baseUrl + locations.map(loc => encodeURIComponent(loc)).join('/');
-
-    const avoidOptions = [];
-    if (preferences.avoidHighways) avoidOptions.push('highways');
-    if (preferences.avoidTolls) avoidOptions.push('tolls');
-
-    if (avoidOptions.length > 0) {
-      url += '/?avoid=' + avoidOptions.join(',');
-    }
-    return url;
+    return buildGoogleMapsDirUrl({
+      origin: route.start,
+      destination: route.end,
+      waypoints,
+      travelmode: 'driving',
+      avoidHighways,
+      avoidTolls,
+    });
   };
 
   const wazeSegments = useMemo<WazeSegment[]>(() => {

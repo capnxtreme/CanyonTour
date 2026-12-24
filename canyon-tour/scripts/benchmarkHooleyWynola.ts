@@ -62,20 +62,19 @@ async function main() {
     `Direct distance: ${(calculateDistance(START, END) / 1000).toFixed(1)} km`
   );
 
-  let osmData: { elements: any[] } | null = null;
+  let osmData: { elements: any[] };
   if (existsSync(CACHE)) {
     console.log('Loading cached OSM from', CACHE);
     osmData = JSON.parse(readFileSync(CACHE, 'utf8'));
   } else {
-    osmData = await osmClient.fetchRoadData(START, END);
-    if (osmData) {
-      writeFileSync(CACHE, JSON.stringify(osmData));
-      console.log('Cached OSM to', CACHE);
+    const fetched = await osmClient.fetchRoadData(START, END);
+    if (!fetched) {
+      console.error('Overpass fetch failed');
+      process.exit(1);
     }
-  }
-  if (!osmData) {
-    console.error('Overpass fetch failed');
-    process.exit(1);
+    osmData = fetched;
+    writeFileSync(CACHE, JSON.stringify(osmData));
+    console.log('Cached OSM to', CACHE);
   }
 
   const ways = osmData.elements.filter((e: any) => e.type === 'way' && e.tags);

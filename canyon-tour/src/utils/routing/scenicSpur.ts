@@ -1,14 +1,15 @@
 import { RoadGraph, GraphEdge, GraphNode } from './roadGraph';
 import { GraphPath, RouteProfile, findBestPath } from './graphRouter';
 import { calculateDistance } from './geoUtils';
+import { hasUndirectedRetrace, stripOutAndBackSpurs } from './pathContiguity';
 
 /**
  * Destination scenic-spur completion (name-free).
  *
  * When the destination sits at one end of a long twisty secondary/tertiary
- * corridor (e.g. Wynola Rd), a naive shortest-cost path often cuts in via a
- * local cross-street (Farmer Rd) and skips the corridor's entrance from the
- * through-highway (Banner Grade / CA-78) plus the far half of the spur.
+ * corridor, a naive shortest-cost path often cuts in via a local cross-street
+ * and skips the corridor's entrance from the through-highway plus the far
+ * half of the spur.
  *
  * Fix: locate the spur near the end, route to its far/primary junction while
  * excluding the spur edges themselves, then finish along the spur.
@@ -22,8 +23,8 @@ const SPUR_MIN_LENGTH_METERS = 4000;
 /** How far from the end node we search for spur seed edges. */
 const SPUR_SEARCH_RADIUS_METERS = 4000;
 /**
- * Cap spur growth so we don't absorb unrelated tertiary corridors
- * (Farmer / mountain connectors) into the destination spur.
+ * Cap spur growth (radial from the destination) so we don't absorb
+ * unrelated tertiary corridors into the destination spur.
  */
 const SPUR_MAX_EXTENT_METERS = 8000;
 /** Soft ban when approaching the spur entrance (must not use the spur itself). */
@@ -43,6 +44,8 @@ export interface ScenicSpur {
   entranceNodeId: number;
   /** Edges that make up the spur corridor. */
   edgeIds: Set<string>;
+  /** Nodes touched by spur/canyon edges (for approach leak bans). */
+  nodeIds: Set<number>;
   totalLengthMeters: number;
 }
 
@@ -72,7 +75,7 @@ export function findDestinationScenicSpur(
   if (component.totalLengthMeters < SPUR_MIN_LENGTH_METERS) return null;
 
   // Prefer an entrance that touches a primary/trunk outside the spur —
-  // that's the through-highway junction (Banner Grade into Wynola).
+  // that's the through-highway junction into the spur corridor.
   const entrance = pickSpurEntrance(graph, component, endNode);
   if (entrance === null) return null;
 
@@ -84,6 +87,7 @@ export function findDestinationScenicSpur(
   return {
     entranceNodeId: entrance,
     edgeIds: component.edgeIds,
+    nodeIds: component.nodeIds,
     totalLengthMeters: component.totalLengthMeters,
   };
 }
@@ -110,10 +114,10 @@ export function findBestPathViaDestinationSpur(
 
 /**
  * Scenic path with name-free corridor completion:
- * 1. Optional destination spur (Banner → full Wynola).
- * 2. Optional long high-twist secondary canyon entrance from its western
- *    primary junction (CA-94 → full Lyons) so local approaches can't skip
- *    the canyon mouth.
+ * 1. Optional destination spur (enter at far primary junction, drive full spur).
+ * 2. Optional long high-twist secondary canyon entry from its start-facing
+ *    primary/trunk junction so the approach covers the corridor contiguously
+ *    without out-and-back mouth tagging.
  */
 export function findScenicPathWithCorridorCompletion(
   graph: RoadGraph,
@@ -136,12 +140,15 @@ export function findScenicPathWithCorridorCompletion(
     : findBestPath(graph, startNodeId, endNodeId, profile);
   if (!draft) return null;
 
-  const canyon = findLongCanyonPrimaryEntrance(graph, draft);
+  const canyon = findLongCanyonPrimaryEntrance(graph, draft, startNodeId, endNodeId);
   if (!canyon) {
-    return draft;
+    return stripOutAndBackSpurs(draft);
   }
 
-  const banOnApproach = [canyon.edgeIds];
+  // Approach must reach the canyon mouth without using the canyon itself —
+  // otherwise finish retraverses those stubs and creates an out-and-back.
+  const canyonApproachBan = buildCanyonApproachBan(graph, canyon);
+  const banOnApproach = [canyonApproachBan];
   if (destinationSpur) banOnApproach.push(destinationSpur.edgeIds);
 
   const vias: number[] = [canyon.entranceNodeId];
@@ -153,7 +160,7 @@ export function findScenicPathWithCorridorCompletion(
     banBetweenVias.push(destinationSpur.edgeIds);
   }
 
-  return routeViaNodes(
+  const viaMouth = routeViaNodes(
     graph,
     startNodeId,
     endNodeId,
@@ -162,38 +169,76 @@ export function findScenicPathWithCorridorCompletion(
     banOnApproach,
     banBetweenVias
   );
+  if (!viaMouth) {
+    return stripOutAndBackSpurs(draft);
+  }
+
+  const cleaned = stripOutAndBackSpurs(viaMouth);
+  // If mouth completion still backtracks, prefer the contiguous draft.
+  if (hasUndirectedRetrace(cleaned)) {
+    return stripOutAndBackSpurs(draft);
+  }
+  return cleaned;
 }
 
 /**
- * Long high-twist secondary canyon on `path` + its westernmost primary junction.
+ * Ban every secondary/unclassified edge near the canyon so the approach to
+ * the primary mouth cannot leak onto the canyon itself.
  */
-function findLongCanyonPrimaryEntrance(
+function buildCanyonApproachBan(graph: RoadGraph, canyon: ScenicSpur): Set<string> {
+  const ban = new Set(canyon.edgeIds);
+  const entrance = graph.nodes.get(canyon.entranceNodeId);
+
+  for (const nodeId of canyon.nodeIds) {
+    for (const { edgeId } of graph.adjacency.get(nodeId) || []) {
+      const edge = graph.edges.get(edgeId);
+      if (!edge) continue;
+      if (edge.highway === 'secondary' || edge.highway === 'unclassified') {
+        ban.add(edgeId);
+      }
+    }
+  }
+
+  // Catch near-mouth secondary stubs that aren't in the high-twist core yet.
+  if (entrance) {
+    for (const edge of graph.edges.values()) {
+      if (edge.highway !== 'secondary' && edge.highway !== 'unclassified') continue;
+      const mid = edge.geometry[Math.floor(edge.geometry.length / 2)];
+      if (calculateDistance(entrance, mid) <= 10000) {
+        ban.add(edge.id);
+      }
+    }
+  }
+
+  return ban;
+}
+
+/**
+ * Max graph-distance (meters) from seed *nodes* when growing the canyon.
+ * Covers a full long secondary corridor from a mid-path seed without a
+ * compass-biased lat/lon box.
+ */
+const CANYON_GROWTH_METERS = 25000;
+
+/**
+ * Long high-twist secondary canyon on `path` + its start-facing primary/trunk
+ * junction. Direction-agnostic: grows by graph distance (not a lat/lon box)
+ * and picks the primary junction closest to `start` along the travel vector.
+ */
+export function findLongCanyonPrimaryEntrance(
   graph: RoadGraph,
-  path: GraphPath
+  path: GraphPath,
+  startNodeId: number,
+  endNodeId: number
 ): ScenicSpur | null {
+  const startNode = graph.nodes.get(startNodeId);
+  const endNode = graph.nodes.get(endNodeId);
+  if (!startNode || !endNode) return null;
+
   const coreSeeds = path.edges.filter(
     e => e.highway === 'secondary' && e.twistiness >= 2.2 && e.lengthMeters >= 1500
   );
   if (coreSeeds.length === 0) return null;
-
-  let minLat = Infinity;
-  let maxLat = -Infinity;
-  let minLon = Infinity;
-  let maxLon = -Infinity;
-  for (const edge of coreSeeds) {
-    for (const p of edge.geometry) {
-      minLat = Math.min(minLat, p.lat);
-      maxLat = Math.max(maxLat, p.lat);
-      minLon = Math.min(minLon, p.lon);
-      maxLon = Math.max(maxLon, p.lon);
-    }
-  }
-  // Expand west so the canyon mouth / primary junction is included; keep a
-  // tight north/south band so parallel corridors aren't absorbed.
-  minLat -= 0.025;
-  maxLat += 0.025;
-  minLon -= 0.12;
-  maxLon += 0.02;
 
   const seedIds = new Set(coreSeeds.map(e => e.id));
   for (const edge of graph.edges.values()) {
@@ -203,31 +248,37 @@ function findLongCanyonPrimaryEntrance(
     }
   }
 
+  // Grow along secondary/unclassified by graph distance from seed nodes
+  // (isotropic — no compass-direction bbox). Seed nodes sit at distance 0.
   const edgeIds = new Set(seedIds);
   const nodeIds = new Set<number>();
-  const queue = [...seedIds];
-  const touch = (edge: GraphEdge) => {
-    nodeIds.add(edge.from);
-    nodeIds.add(edge.to);
-  };
-  seedIds.forEach(id => touch(graph.edges.get(id)!));
+  const nodeDist = new Map<number, number>();
+  const queue: number[] = [];
+
+  seedIds.forEach(id => {
+    const edge = graph.edges.get(id)!;
+    for (const nodeId of [edge.from, edge.to]) {
+      if (nodeDist.has(nodeId)) continue;
+      nodeDist.set(nodeId, 0);
+      nodeIds.add(nodeId);
+      queue.push(nodeId);
+    }
+  });
 
   while (queue.length > 0) {
-    const edgeId = queue.pop()!;
-    const edge = graph.edges.get(edgeId)!;
-    for (const endpoint of [edge.from, edge.to]) {
-      for (const { edgeId: nextId } of graph.adjacency.get(endpoint) || []) {
-        if (edgeIds.has(nextId)) continue;
-        const next = graph.edges.get(nextId)!;
-        if (next.highway !== 'secondary' && next.highway !== 'unclassified') continue;
-        const mid = next.geometry[Math.floor(next.geometry.length / 2)];
-        if (mid.lat < minLat || mid.lat > maxLat || mid.lon < minLon || mid.lon > maxLon) {
-          continue;
-        }
-        edgeIds.add(nextId);
-        touch(next);
-        queue.push(nextId);
-      }
+    const nodeId = queue.shift()!;
+    const baseDist = nodeDist.get(nodeId) ?? 0;
+    for (const { edgeId: nextId, neighbor } of graph.adjacency.get(nodeId) || []) {
+      const next = graph.edges.get(nextId)!;
+      if (next.highway !== 'secondary' && next.highway !== 'unclassified') continue;
+      const nextDist = baseDist + next.lengthMeters;
+      if (nextDist > CANYON_GROWTH_METERS) continue;
+      edgeIds.add(nextId);
+      nodeIds.add(neighbor);
+      const prev = nodeDist.get(neighbor);
+      if (prev !== undefined && prev <= nextDist) continue;
+      nodeDist.set(neighbor, nextDist);
+      queue.push(neighbor);
     }
   }
 
@@ -242,8 +293,17 @@ function findLongCanyonPrimaryEntrance(
   });
   if (totalLengthMeters < 8000) return null;
 
-  // Westernmost primary junction = canyon mouth (CA-94 into Lyons).
-  let west: { nodeId: number; lon: number } | null = null;
+  // Draft's first high-twist canyon node — mouth is only useful if it sits
+  // further toward the start than this entry (more corridor coverage).
+  const firstSeedIndex = path.edges.findIndex(e => seedIds.has(e.id));
+  const draftEntryNode =
+    firstSeedIndex >= 0 ? graph.nodes.get(path.nodeIds[firstSeedIndex]) : null;
+  const draftEntryProj = draftEntryNode
+    ? travelProjection(draftEntryNode, startNode, endNode)
+    : Infinity;
+
+  // Start-facing primary/trunk junction: minimum projection onto start→end.
+  let best: { nodeId: number; proj: number } | null = null;
   for (const nodeId of nodeIds) {
     const touchesPrimary = (graph.adjacency.get(nodeId) || []).some(({ edgeId }) => {
       if (edgeIds.has(edgeId)) return false;
@@ -252,15 +312,43 @@ function findLongCanyonPrimaryEntrance(
     });
     if (!touchesPrimary) continue;
     const node = graph.nodes.get(nodeId)!;
-    if (!west || node.lon < west.lon) west = { nodeId, lon: node.lon };
+    const proj = travelProjection(node, startNode, endNode);
+    // Must sit toward the start relative to where the draft already entered.
+    if (proj >= draftEntryProj - 1e-6) continue;
+    if (!best || proj < best.proj) best = { nodeId, proj };
   }
-  if (!west) return null;
+  if (!best) return null;
+
+  // Mouth must be meaningfully ahead of the draft entry along the corridor.
+  if (draftEntryNode) {
+    const entranceNode = graph.nodes.get(best.nodeId)!;
+    if (calculateDistance(entranceNode, draftEntryNode) < 1500) return null;
+  }
 
   return {
-    entranceNodeId: west.nodeId,
+    entranceNodeId: best.nodeId,
     edgeIds,
+    nodeIds,
     totalLengthMeters,
   };
+}
+
+/**
+ * Scalar projection of `point` onto the start→end travel direction.
+ * Smaller values are closer to the start along the trip axis (direction-agnostic).
+ */
+export function travelProjection(
+  point: { lat: number; lon: number },
+  start: { lat: number; lon: number },
+  end: { lat: number; lon: number }
+): number {
+  const cosLat = Math.cos((start.lat * Math.PI) / 180);
+  const dx = (end.lon - start.lon) * cosLat;
+  const dy = end.lat - start.lat;
+  const len = Math.hypot(dx, dy) || 1;
+  const px = (point.lon - start.lon) * cosLat;
+  const py = point.lat - start.lat;
+  return (px * dx + py * dy) / len;
 }
 
 /**

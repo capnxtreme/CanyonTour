@@ -26,7 +26,7 @@ function formatWaypoint(wp: MapsWaypoint): string {
 
 /**
  * Build an official Google Maps Universal Directions URL.
- * Scenic/twisty routes should pass avoidHighways=true so Google stays off I-8.
+ * Scenic/twisty routes should pass avoidHighways=true so Google stays off freeways.
  */
 export function buildGoogleMapsDirUrl(options: GoogleMapsDirUrlOptions): string {
   const params = new URLSearchParams();

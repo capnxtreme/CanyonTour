@@ -41,11 +41,11 @@ export const ROUTE_PROFILES: RouteProfile[] = [
   {
     name: 'Twisty Explorer',
     description: 'Maximizes curvy 2-lane secondary roads, accepting longer detours.',
-    // Prefer continuous secondary canyon corridors (Lyons Valley) over northern
-    // parallels (Dehesa) and low-twist tertiary shortcuts (Skyline). Tertiary
-    // stays cheap enough for canyon approaches (Jamul Drive) but low/mild
-    // twist penalties below keep Skyline / Riverside / Viejas expensive.
-    // Freeways stay in the graph for fastest-path pin checks, costed out here.
+    // Prefer continuous secondary canyon corridors over parallel arterials and
+    // low-twist tertiary shortcuts. Tertiary stays cheap enough for canyon
+    // approaches but low/mild twist penalties below keep straight shortcuts
+    // expensive. Freeways stay in the graph for fastest-path pin checks,
+    // costed out here.
     twistinessWeight: 0.7,
     highwayMultipliers: {
       secondary: 0.42,
@@ -114,8 +114,8 @@ const MIN_FULL_TWISTINESS_LENGTH_METERS = 800;
 
 /**
  * Floor for edge cost multipliers. Must sit below the deepest twistiness
- * discount on long canyon secondaries (otherwise Lyons' best segment is
- * capped and a shorter northern parallel like Dehesa wins).
+ * discount on long canyon secondaries (otherwise a shorter parallel corridor
+ * can win when the scenic secondary's discount is capped).
  */
 const MIN_COST_MULTIPLIER = 0.1;
 
@@ -138,15 +138,15 @@ export function edgeCost(edge: GraphEdge, profile: RouteProfile, edgePenalties?:
   multiplier *= 1 - profile.twistinessWeight * twistinessFactor;
 
   // Only penalize sustained straight stretches. Short junction stubs on an
-  // otherwise twisty secondary (e.g. Lyons Valley Rd) used to accumulate so
-  // much straightPenalty that Twisty Explorer preferred parallel corridors.
+  // otherwise twisty secondary used to accumulate so much straightPenalty
+  // that Twisty Explorer preferred parallel corridors.
   if (edge.twistiness < 0.3 && edge.lengthMeters >= MIN_STRAIGHT_PENALTY_LENGTH_METERS) {
     multiplier *= profile.straightPenalty;
   }
 
   // Scenic profiles: further deprioritize low/mild twist so tertiary canyon
-  // approaches (Jamul) stay usable while low-twist shortcuts (Skyline) and
-  // medium-twist northern parallels lose to long twisty secondaries (Lyons).
+  // approaches stay usable while low-twist shortcuts and medium-twist
+  // parallel corridors lose to long twisty secondaries.
   if (profile.twistinessWeight > 0 && edge.lengthMeters >= MIN_STRAIGHT_PENALTY_LENGTH_METERS) {
     if (edge.twistiness < LOW_TWIST_THRESHOLD) {
       multiplier *= LOW_TWIST_PENALTY;
@@ -167,6 +167,17 @@ export function edgeCost(edge: GraphEdge, profile: RouteProfile, edgePenalties?:
 
   // Soft suitability penalties (rough surface, tight width restrictions).
   multiplier += edge.penalty * 0.1;
+
+  // Scenic profiles: discourage mild-twist residential parallels that leave a
+  // primary and return. High-twist residential is rare; destination spurs are
+  // tertiary/secondary, not residential.
+  if (
+    profile.twistinessWeight > 0 &&
+    edge.highway === 'residential' &&
+    edge.twistiness < 2.5
+  ) {
+    multiplier *= 1.7;
+  }
 
   // Penalty used to force alternative routes away from already-used edges.
   const extraPenalty = edgePenalties?.get(edge.id) ?? 1;
@@ -340,7 +351,7 @@ const FREEWAY_HIGHWAYS = new Set(['motorway', 'trunk', 'motorway_link', 'trunk_l
 export interface FastestPathOptions {
   /**
    * When true, skip motorway/trunk edges — matches Google Maps Universal URL
-   * `avoid=highways` so pin divergence targets non-freeway shortcuts (CA-94, etc.).
+   * `avoid=highways` so pin divergence targets non-freeway arterial shortcuts.
    */
   avoidHighways?: boolean;
 }

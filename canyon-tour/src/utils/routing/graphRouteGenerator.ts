@@ -39,7 +39,7 @@ const MIN_PIN_SEPARATION_METERS = 1600;
 /**
  * Stop adding divergence pins once the largest remaining skipped scenic stretch
  * is below this twistiness-weighted length (meters * (1 + twistiness)).
- * Kept tight so long canyons (Lyons) keep getting anchors up to the 9-pin budget.
+ * Kept tight so long canyon corridors keep getting anchors up to the 9-pin budget.
  */
 const SKIP_TOLERANCE_WEIGHTED_METERS = 400;
 /**
@@ -51,8 +51,8 @@ const CANYON_COVERAGE_SPACING_METERS = 5500;
 /**
  * Keep pins this far from snap-risk junctions (degree≥3 nodes that touch a
  * residential / tertiary / unclassified side street). Primary through-
- * junctions alone do not count — we still need west-Lyons anchors near CA-94.
- * 200 m rejects the Vista (32 m) / Skyline (150 m) placements Google snapped.
+ * junctions alone do not count — canyon-mouth anchors near a state route
+ * must remain placeable. 200 m rejects side-street snaps within ~150 m.
  */
 const MIN_JUNCTION_CLEARANCE_METERS = 200;
 /** Prefer uninterrupted edges at least this long when placing a pin. */
@@ -104,9 +104,9 @@ export async function generateScenicRouteOptions(
 
   const paths: { profile: RouteProfile; path: GraphPath; nameSuffix?: string }[] = [];
 
-  // Scenic profiles: if the destination sits on a long twisty spur (Wynola-
-  // class), approach via the spur's far/primary junction so local cross-
-  // streets can't cut the corridor short.
+  // Scenic profiles: if the destination sits on a long twisty spur, approach
+  // via the spur's far/primary junction so local cross-streets can't cut the
+  // corridor short.
   const destinationSpur =
     findDestinationScenicSpur(graph, endNode);
 
@@ -387,7 +387,7 @@ function isCanyonClass(edge: GraphEdge): boolean {
  * stretch that the travel-time path skips. When the whole scenic path is
  * skipped (typical once motorways are in the fastest graph), we score
  * canyon-class sub-runs (secondary/tertiary/unclassified) so the pin lands
- * mid-Lyons rather than mid-route on CA-79.
+ * mid-canyon rather than mid-route on a parallel arterial.
  */
 function findLargestSkippedStretch(
   path: GraphPath,
@@ -412,7 +412,7 @@ function findLargestSkippedStretch(
     if (scenicEdgeIndices.length === 0) continue;
 
     // With avoid=highways, divergence only fights non-freeway shortcuts
-    // (CA-94 / CA-78 skipping Lyons or Wynola) — not I-8.
+    // (primary/arterial peels) — not freeways.
     const fastest = findFastestPath(graph, from.nodeId, to.nodeId, { avoidHighways });
     if (!fastest) continue;
 
@@ -458,7 +458,7 @@ function scoreStretch(path: GraphPath, edgeIndices: number[]): SkippedStretch {
   for (const idx of edgeIndices) {
     const edge = path.edges[idx];
     rawLength += edge.lengthMeters;
-    // Boost secondary so a Lyons Valley run beats a shorter tertiary spur.
+    // Boost secondary so a long canyon run beats a shorter tertiary spur.
     const classBoost = edge.highway === 'secondary' ? 1.4 : edge.highway === 'tertiary' ? 1.1 : 1;
     weightedLength += stretchScore(edge) * classBoost;
   }
@@ -557,7 +557,7 @@ function isDuplicatePin(
 /**
  * Snap-risk junctions: degree≥3 nodes that touch a residential/tertiary/
  * unclassified side street. Pure primary/secondary through-junctions are
- * omitted so west-canyon anchors near a state route remain placeable.
+ * omitted so canyon-mouth anchors near a state route remain placeable.
  */
 export function collectJunctionCoordinates(graph: RoadGraph): Coordinates[] {
   const junctions: Coordinates[] = [];
@@ -626,6 +626,8 @@ export function pickJunctionSafePin(
     const edge = path.edges[edgeIndex];
     const range = edgeRanges[edgeIndex];
     if (!range || range.startIndex < 0 || range.endIndex <= range.startIndex + 1) continue;
+    // Never pin on mild residential stubs paralleling a primary.
+    if (edge.highway === 'residential' && edge.twistiness < 2.5) continue;
 
     const edgeMid = (range.startDistance + range.endDistance) / 2;
     // Only consider edges that overlap the search window around the target,

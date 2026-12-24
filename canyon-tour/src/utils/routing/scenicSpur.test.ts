@@ -1,8 +1,10 @@
-import { buildRoadGraph } from './roadGraph';
-import { findBestPath, ROUTE_PROFILES } from './graphRouter';
+import { buildRoadGraph, RoadGraph } from './roadGraph';
+import { findBestPath, GraphPath, ROUTE_PROFILES } from './graphRouter';
 import {
   findDestinationScenicSpur,
+  findLongCanyonPrimaryEntrance,
   findScenicPathWithCorridorCompletion,
+  travelProjection,
 } from './scenicSpur';
 
 /**
@@ -142,5 +144,282 @@ describe('destination scenic spur', () => {
         .filter(e => e.tags.name === 'Canyon Spur')
         .reduce((s, e) => s + e.lengthMeters, 0) / 1000;
     expect(spurKm).toBeGreaterThan(8);
+  });
+});
+
+/**
+ * Long high-twist secondary canyon with primary mouths at both ends and a
+ * mid-corridor tertiary approach. Orientation is parameterized so the same
+ * topology can run west→east, east→west, or south→north.
+ *
+ *   MouthA ── Primary arterial ──────────────────────── MouthB
+ *      │                                                   │
+ *      └──────── Canyon (twisty secondary) ────────────────┘
+ *                          │
+ *                     Mid junction
+ *                          │
+ *                    Approach tertiary
+ */
+function buildOrientedCanyon(axis: 'ew' | 'ns'): {
+  elements: any[];
+  mouthA: number;
+  mouthB: number;
+  mid: number;
+  startNearA: number;
+  startNearB: number;
+} {
+  const elements: any[] = [];
+  const addNode = (id: number, lat: number, lon: number) => {
+    elements.push({ type: 'node', id, lat, lon });
+  };
+
+  // Place along major axis with enough length for ≥8 km canyon + ≥1.5 km seed edges.
+  const origin = { lat: 32.70, lon: -117.00 };
+  const along = (t: number, zigzag = 0) => {
+    if (axis === 'ew') {
+      return { lat: origin.lat + zigzag, lon: origin.lon + t };
+    }
+    return { lat: origin.lat + t, lon: origin.lon + zigzag };
+  };
+
+  const mouthA = 1;
+  const mid = 2;
+  const mouthB = 3;
+  const startNearA = 4;
+  const startNearB = 5;
+
+  const a = along(0);
+  const m = along(0.08);
+  const b = along(0.16);
+  addNode(mouthA, a.lat, a.lon);
+  addNode(mid, m.lat, m.lon);
+  addNode(mouthB, b.lat, b.lon);
+
+  // Start nodes slightly off-axis toward the approach side.
+  const startA = along(-0.01, axis === 'ew' ? -0.02 : 0.02);
+  const startB = along(0.17, axis === 'ew' ? -0.02 : 0.02);
+  addNode(startNearA, startA.lat, startA.lon);
+  addNode(startNearB, startB.lat, startB.lon);
+
+  // Twisty canyon mouthA → mid (high-twist seed).
+  const canyonANodes = [mouthA];
+  for (let i = 1; i <= 12; i++) {
+    const id = 100 + i;
+    const t = (0.08 * i) / 13;
+    const zig = i % 2 === 1 ? 0.012 : 0;
+    const p = along(t, zig);
+    addNode(id, p.lat, p.lon);
+    canyonANodes.push(id);
+  }
+  canyonANodes.push(mid);
+  elements.push({
+    type: 'way',
+    id: 1000,
+    nodes: canyonANodes,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '45 mph',
+      name: 'Canyon Corridor',
+    },
+  });
+
+  // Twisty canyon mid → mouthB.
+  const canyonBNodes = [mid];
+  for (let i = 1; i <= 12; i++) {
+    const id = 200 + i;
+    const t = 0.08 + (0.08 * i) / 13;
+    const zig = i % 2 === 1 ? 0.012 : 0;
+    const p = along(t, zig);
+    addNode(id, p.lat, p.lon);
+    canyonBNodes.push(id);
+  }
+  canyonBNodes.push(mouthB);
+  elements.push({
+    type: 'way',
+    id: 2000,
+    nodes: canyonBNodes,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '45 mph',
+      name: 'Canyon Corridor',
+    },
+  });
+
+  // Primary arterial linking the mouths (and beyond).
+  const primaryNodes = [mouthA];
+  for (let i = 1; i <= 8; i++) {
+    const id = 300 + i;
+    const t = (0.16 * i) / 9;
+    const p = along(t, axis === 'ew' ? 0.03 : -0.03);
+    addNode(id, p.lat, p.lon);
+    primaryNodes.push(id);
+  }
+  primaryNodes.push(mouthB);
+  elements.push({
+    type: 'way',
+    id: 3000,
+    nodes: primaryNodes,
+    tags: {
+      highway: 'primary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '55 mph',
+      name: 'Through Highway',
+    },
+  });
+
+  // Tertiary approach from startNearA into mid (models a local canyon shortcut).
+  const approachA = [startNearA];
+  for (let i = 1; i <= 4; i++) {
+    const id = 400 + i;
+    const t = -0.01 + ((0.08 - -0.01) * i) / 5;
+    const zig = axis === 'ew' ? -0.02 + (0.02 * i) / 5 : 0.02 - (0.02 * i) / 5;
+    const p = along(t, zig);
+    addNode(id, p.lat, p.lon);
+    approachA.push(id);
+  }
+  approachA.push(mid);
+  elements.push({
+    type: 'way',
+    id: 4000,
+    nodes: approachA,
+    tags: {
+      highway: 'tertiary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '35 mph',
+      name: 'Approach A',
+    },
+  });
+
+  // Tertiary approach from startNearB into mid.
+  const approachB = [startNearB];
+  for (let i = 1; i <= 4; i++) {
+    const id = 500 + i;
+    const t = 0.17 - ((0.17 - 0.08) * i) / 5;
+    const zig = axis === 'ew' ? -0.02 + (0.02 * i) / 5 : 0.02 - (0.02 * i) / 5;
+    const p = along(t, zig);
+    addNode(id, p.lat, p.lon);
+    approachB.push(id);
+  }
+  approachB.push(mid);
+  elements.push({
+    type: 'way',
+    id: 5000,
+    nodes: approachB,
+    tags: {
+      highway: 'tertiary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '35 mph',
+      name: 'Approach B',
+    },
+  });
+
+  return { elements, mouthA, mouthB, mid, startNearA, startNearB };
+}
+
+/** Draft path that enters the canyon at mid and drives toward `towardMouth`. */
+function draftFromMidToward(
+  graph: RoadGraph,
+  mid: number,
+  towardMouth: number
+): GraphPath {
+  const path = findBestPath(graph, mid, towardMouth, ROUTE_PROFILES[0]);
+  if (!path) throw new Error('expected mid→mouth path');
+  // Ensure we only keep canyon-class edges for a clean seed set.
+  expect(path.edges.every(e => e.highway === 'secondary')).toBe(true);
+  expect(path.totalLengthMeters).toBeGreaterThan(1500);
+  return path;
+}
+
+describe('findLongCanyonPrimaryEntrance (direction-agnostic)', () => {
+  test('travelProjection ranks points by start→end axis, not compass', () => {
+    const start = { lat: 32.7, lon: -117.1 };
+    const end = { lat: 32.7, lon: -116.9 }; // due east
+    const west = { lat: 32.7, lon: -117.08 };
+    const east = { lat: 32.7, lon: -116.95 };
+    expect(travelProjection(west, start, end)).toBeLessThan(travelProjection(east, start, end));
+
+    // Rotate: travel westbound — eastern point now faces the start.
+    expect(travelProjection(east, end, start)).toBeLessThan(travelProjection(west, end, start));
+
+    // Rotate: south→north.
+    const south = { lat: 32.68, lon: -117.0 };
+    const north = { lat: 32.72, lon: -117.0 };
+    const s = { lat: 32.65, lon: -117.0 };
+    const n = { lat: 32.75, lon: -117.0 };
+    expect(travelProjection(south, s, n)).toBeLessThan(travelProjection(north, s, n));
+  });
+
+  test('west→east travel picks the western (start-facing) primary mouth', () => {
+    const { elements, mouthA, mouthB, mid, startNearA, startNearB } = buildOrientedCanyon('ew');
+    const graph = buildRoadGraph({ elements });
+    const draft = draftFromMidToward(graph, mid, mouthB);
+
+    const canyon = findLongCanyonPrimaryEntrance(
+      graph,
+      draft,
+      startNearA,
+      startNearB
+    );
+    expect(canyon).not.toBeNull();
+    expect(canyon!.entranceNodeId).toBe(mouthA);
+  });
+
+  test('east→west travel picks the eastern (start-facing) primary mouth', () => {
+    const { elements, mouthA, mouthB, mid, startNearA, startNearB } = buildOrientedCanyon('ew');
+    const graph = buildRoadGraph({ elements });
+    const draft = draftFromMidToward(graph, mid, mouthA);
+
+    const canyon = findLongCanyonPrimaryEntrance(
+      graph,
+      draft,
+      startNearB,
+      startNearA
+    );
+    expect(canyon).not.toBeNull();
+    expect(canyon!.entranceNodeId).toBe(mouthB);
+  });
+
+  test('south→north travel picks the southern (start-facing) primary mouth', () => {
+    const { elements, mouthA, mouthB, mid, startNearA, startNearB } = buildOrientedCanyon('ns');
+    const graph = buildRoadGraph({ elements });
+    const draft = draftFromMidToward(graph, mid, mouthB);
+
+    const canyon = findLongCanyonPrimaryEntrance(
+      graph,
+      draft,
+      startNearA,
+      startNearB
+    );
+    expect(canyon).not.toBeNull();
+    expect(canyon!.entranceNodeId).toBe(mouthA);
+  });
+
+  test('never prefers westernmost junction when travel faces the opposite mouth', () => {
+    // Same geometry as west→east, but travel is east→west: a lon-min rule
+    // would still pick mouthA; travel-vector rule must pick mouthB.
+    const { elements, mouthA, mouthB, mid, startNearA, startNearB } = buildOrientedCanyon('ew');
+    const graph = buildRoadGraph({ elements });
+    const draft = draftFromMidToward(graph, mid, mouthA);
+
+    const mouthANode = graph.nodes.get(mouthA)!;
+    const mouthBNode = graph.nodes.get(mouthB)!;
+    expect(mouthANode.lon).toBeLessThan(mouthBNode.lon); // A is westernmost
+
+    const canyon = findLongCanyonPrimaryEntrance(
+      graph,
+      draft,
+      startNearB,
+      startNearA
+    );
+    expect(canyon).not.toBeNull();
+    expect(canyon!.entranceNodeId).not.toBe(mouthA);
+    expect(canyon!.entranceNodeId).toBe(mouthB);
   });
 });

@@ -227,10 +227,10 @@ describe('pathToWaypoints (fastest-path divergence anchoring)', () => {
     const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, ROUTE_PROFILES[0])!;
     const waypoints = pathToWaypoints(path, ROUTE_PROFILES[0], graph);
 
-    // Divergence + coverage anchors the canyon but must stay within the
-    // Google Maps 9-waypoint budget (and well under it on a short synthetic).
+    // Divergence + coverage may densify, then backward pruning collapses to
+    // the minimum pins that still lock the canyon against the primary bypass.
     expect(waypoints.length).toBeGreaterThan(0);
-    expect(waypoints.length).toBeLessThanOrEqual(9);
+    expect(waypoints.length).toBeLessThanOrEqual(3);
   });
 
   test('prefers a long uninterrupted edge over a short edge next to a side-street junction', () => {
@@ -277,6 +277,120 @@ describe('pathToWaypoints (fastest-path divergence anchoring)', () => {
     expect(clearanceToJunctions(placed.coordinates, junctions)).toBeGreaterThanOrEqual(200);
   });
 });
+
+describe('pathToWaypoints (backward pruning)', () => {
+  test('prunes redundant mid-corridor pins once the canyon is already locked', () => {
+    // Long scenic secondary (~55 km) with a parallel primary bypass. Coverage
+    // densifies many mid-canyon pins; pruning must collapse redundant interior
+    // pins while keeping outermost locks so avoid=highways cannot peel off.
+    const osm = buildLongCanyonWithArterialBypass();
+    const graph = buildRoadGraph(osm);
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, ROUTE_PROFILES[0])!;
+    expect(path.edges.some(e => e.tags.name === 'Long Canyon')).toBe(true);
+
+    const fastestAvoiding = findFastestPath(graph, NODE_A_ID, NODE_B_ID, { avoidHighways: true })!;
+    expect(fastestAvoiding.edges.some(e => e.tags.name === 'Arterial Bypass')).toBe(true);
+    expect(fastestAvoiding.edges.some(e => e.tags.name === 'Long Canyon')).toBe(false);
+
+    const waypoints = pathToWaypoints(path, ROUTE_PROFILES[0], graph);
+    expect(waypoints.length).toBeGreaterThan(0);
+    // Well under the 9-pin budget — dense coverage along one locked corridor
+    // must not survive pruning.
+    expect(waypoints.length).toBeLessThanOrEqual(3);
+    expect(waypoints.every(wp => wp.location === 'Long Canyon')).toBe(true);
+
+    // Every retained pin still clears snap-risk junctions (≥200 m).
+    const junctions = collectJunctionCoordinates(graph);
+    waypoints.forEach(wp => {
+      expect(clearanceToJunctions(wp.coordinates!, junctions)).toBeGreaterThanOrEqual(200);
+    });
+  });
+
+  test('retains a pin when removing it would peel onto a primary shortcut', () => {
+    const osm = buildScenicWithHighwayBypass();
+    const graph = buildRoadGraph(osm);
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, ROUTE_PROFILES[0])!;
+    const waypoints = pathToWaypoints(path, ROUTE_PROFILES[0], graph);
+
+    expect(waypoints.length).toBeGreaterThan(0);
+    expect(waypoints.every(wp => wp.location === 'Canyon Road')).toBe(true);
+
+    // With zero intermediates, avoid=highways takes the primary — so at least
+    // one retained pin must be doing real divergence work.
+    const fastestOpen = findFastestPath(graph, NODE_A_ID, NODE_B_ID, { avoidHighways: true })!;
+    expect(fastestOpen.edges.some(e => e.tags.name === 'State Route Bypass')).toBe(true);
+  });
+
+  test('emits zero pins on an unbranched corridor with no alternate', () => {
+    const osm = buildSingleCorridorNetwork();
+    const graph = buildRoadGraph(osm);
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, ROUTE_PROFILES[0])!;
+    expect(pathToWaypoints(path, ROUTE_PROFILES[0], graph)).toEqual([]);
+  });
+});
+
+/**
+ * Long twisty secondary (~55 km) with a parallel primary arterial. Models a
+ * Lyons-style canyon where coverage densifies mid-corridor pins that pruning
+ * should later collapse.
+ */
+function buildLongCanyonWithArterialBypass(): { elements: any[] } {
+  const elements: any[] = [];
+  const addNode = (id: number, lat: number, lon: number) => {
+    elements.push({ type: 'node', id, lat, lon });
+  };
+
+  const westLon = -117.15;
+  const eastLon = -116.55; // ~56 km
+  const baseLat = 32.72;
+
+  addNode(NODE_A_ID, baseLat, westLon);
+  addNode(NODE_B_ID, baseLat, eastLon);
+
+  const arterialIds = [NODE_A_ID];
+  for (let i = 1; i <= 10; i++) {
+    const id = 400 + i;
+    addNode(id, baseLat - 0.012, westLon + (eastLon - westLon) * (i / 11));
+    arterialIds.push(id);
+  }
+  arterialIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 6100,
+    nodes: arterialIds,
+    tags: {
+      highway: 'primary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '55 mph',
+      name: 'Arterial Bypass',
+    },
+  });
+
+  const canyonIds = [NODE_A_ID];
+  const steps = 28;
+  for (let i = 1; i < steps; i++) {
+    const id = 500 + i;
+    const lat = baseLat + (i % 2 === 1 ? 0.014 : 0);
+    addNode(id, lat, westLon + (eastLon - westLon) * (i / steps));
+    canyonIds.push(id);
+  }
+  canyonIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 6200,
+    nodes: canyonIds,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '40 mph',
+      name: 'Long Canyon',
+    },
+  });
+
+  return { elements };
+}
 
 /**
  * West→east secondary corridor with a residential side street branching at a

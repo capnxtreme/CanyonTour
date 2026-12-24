@@ -105,6 +105,14 @@ Requirements that drive the graph router and share-URL pins:
    (degree≥3 nodes that touch residential / tertiary / unclassified side
    streets) so Google Maps cannot snap onto nearby side streets. Pure primary
    through-junctions do not block placement.
+6c. **Backward waypoint pruning**: after divergence + coverage placement,
+   iteratively remove **mid-corridor** intermediate pins (last→first) when
+   both neighbors are other pins (not route start/end) and the fastest
+   `avoid=highways` graph path between those neighbors still follows the
+   chosen scenic corridor within the skip tolerance. Outermost pins
+   (approach / spur mouths) are kept. Retained pins remain a subset of
+   junction-cleared placements (≥200 m). Name-free: topology and OSM
+   metadata only.
 7. **No retracing / contiguous routes**: Dijkstra never revisits a node within
    a single search. Across concatenated corridor-completion legs, out-and-back
    spurs (reversed undirected edges on the same road) are stripped, and canyon-

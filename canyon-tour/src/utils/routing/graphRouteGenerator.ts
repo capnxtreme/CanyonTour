@@ -26,7 +26,8 @@ import {
  *    are cheap and boring roads are expensive.
  * 3. Emit Google Maps pin waypoints via iterative fastest-path divergence
  *    anchoring — only pin where a travel-time shortest path would skip our
- *    scenic corridor (up to 9 intermediates).
+ *    scenic corridor (up to 9 intermediates), densify long canyon runs, then
+ *    backward-prune any pin whose neighbors already lock the corridor.
  * 4. Fetch real directions per option and rank the results.
  */
 
@@ -287,6 +288,9 @@ interface SkippedStretch {
  * 4. Drop one mid-segment pin on that stretch (away from junctions).
  * 5. Repeat until the fastest stitch follows the scenic route (within
  *    tolerance) or we hit the 9-waypoint cap.
+ * 6. Densify long canyon-class runs (coverage pass).
+ * 7. Backward-prune any pin whose neighbors already lock the corridor
+ *    (fastest avoid=highways path follows scenic within tolerance).
  */
 export function pathToWaypoints(
   path: GraphPath,
@@ -348,6 +352,13 @@ export function pathToWaypoints(
       totalLength,
       junctions
     );
+  }
+
+  // Backward prune: drop redundant mid-corridor pins whose neighboring pins
+  // already lock the scenic corridor. Outermost pins stay (Google may need
+  // mouth locks our travel-time model underestimates).
+  if (pins.length > 0) {
+    pruneRedundantPins(path, graph, pins, avoidHighways);
   }
 
   return pins.map((pin, i) => {
@@ -535,6 +546,105 @@ function ensureCanyonCoveragePins(
       }
     }
   }
+}
+
+/**
+ * Iteratively remove mid-corridor intermediate pins (last→first) when the
+ * fastest avoid=highways path between a pin's neighboring *pins* still
+ * follows the scenic corridor within SKIP_TOLERANCE_WEIGHTED_METERS.
+ *
+ * Candidates must have other pins on both sides (not route start/end) — that
+ * thins redundant mid-canyon densification (coverage or repeat divergence
+ * anchors) while preserving outermost approach/spur locks that Google may
+ * need even when our travel-time model already agrees.
+ *
+ * Name-free: graph topology, edge IDs, and OSM highway class only. Retained
+ * pins stay a subset of junction-cleared placements (≥200 m).
+ */
+export function pruneRedundantPins(
+  path: GraphPath,
+  graph: RoadGraph,
+  pins: DivergencePin[],
+  avoidHighways: boolean
+): void {
+  let removed = true;
+  while (removed && pins.length > 0) {
+    removed = false;
+    for (let i = pins.length - 1; i >= 0; i--) {
+      // Outermost pins (neighboring start or end) are not mid-corridor.
+      if (i === 0 || i === pins.length - 1) continue;
+      if (canRemovePin(path, graph, pins, i, avoidHighways)) {
+        pins.splice(i, 1);
+        removed = true;
+        break; // restart from the end after each removal
+      }
+    }
+  }
+}
+
+/**
+ * True when removing pins[index] leaves no meaningful scenic skip between its
+ * two neighboring pins (must not be start/end — caller enforces mid-corridor).
+ */
+function canRemovePin(
+  path: GraphPath,
+  graph: RoadGraph,
+  pins: DivergencePin[],
+  index: number,
+  avoidHighways: boolean
+): boolean {
+  const prev = pins[index - 1];
+  const next = pins[index + 1];
+  if (!prev || !next) return false;
+
+  const from: PathAnchor = {
+    nodeIndex: prev.edgeIndex + 1,
+    nodeId: prev.anchorNodeId,
+    distanceAlong: prev.distanceAlong,
+  };
+  const to: PathAnchor = {
+    nodeIndex: next.edgeIndex + 1,
+    nodeId: next.anchorNodeId,
+    distanceAlong: next.distanceAlong,
+  };
+  if (from.nodeIndex >= to.nodeIndex) return true;
+
+  return !hasMeaningfulScenicSkip(path, graph, from, to, avoidHighways);
+}
+
+/** Whether avoid=highways fastest(from→to) skips a meaningful scenic stretch. */
+function hasMeaningfulScenicSkip(
+  path: GraphPath,
+  graph: RoadGraph,
+  from: PathAnchor,
+  to: PathAnchor,
+  avoidHighways: boolean
+): boolean {
+  const scenicEdgeIndices: number[] = [];
+  for (let edgeIndex = from.nodeIndex; edgeIndex < to.nodeIndex; edgeIndex++) {
+    scenicEdgeIndices.push(edgeIndex);
+  }
+  if (scenicEdgeIndices.length === 0) return false;
+
+  const fastest = findFastestPath(graph, from.nodeId, to.nodeId, { avoidHighways });
+  if (!fastest) {
+    // Cannot verify — keep the pin rather than risk peeling off.
+    return true;
+  }
+
+  const fastestIds = new Set(fastest.edges.map(e => e.id));
+  const skipped = scenicEdgeIndices.filter(idx => !fastestIds.has(path.edges[idx].id));
+  if (skipped.length === 0) return false;
+
+  for (const run of contiguousRuns(skipped)) {
+    const canyonRun = run.filter(idx => isCanyonClass(path.edges[idx]));
+    const candidateIndices = canyonRun.length > 0 ? extractMaximalSubRun(canyonRun) : run;
+    const candidate = scoreStretch(path, candidateIndices);
+    if (candidate.weightedLength >= SKIP_TOLERANCE_WEIGHTED_METERS) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isDuplicatePin(

@@ -453,7 +453,7 @@ describe('pathToWaypoints (fastest-path divergence anchoring)', () => {
     const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
     const waypoints = pathToWaypoints(path, CORE_SCENIC_PROFILE, graph);
 
-    // Protected canyon locks (~1 / 10 km) + pruned densify stay well under 9.
+    // Protected canyon locks (~1 / 15 km) + pruned densify stay well under 9.
     expect(waypoints.length).toBeGreaterThan(0);
     expect(waypoints.length).toBeLessThanOrEqual(5);
   });
@@ -507,7 +507,7 @@ describe('pathToWaypoints (backward pruning)', () => {
   test('prunes redundant densify pins but keeps protected canyon locks', () => {
     // Long scenic secondary (~55 km) with a parallel primary bypass. Coverage
     // densifies many mid-canyon pins; pruning must collapse unprotected densify
-    // while retaining protected canyon locks (~1 / 10 km).
+    // while retaining protected canyon locks (~1 / 15 km).
     const osm = buildLongCanyonWithArterialBypass();
     const graph = buildRoadGraph(osm);
     const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
@@ -560,7 +560,7 @@ describe('pathToWaypoints (backward pruning)', () => {
     expect(fastest.edges.map(e => e.id)).toEqual(path.edges.map(e => e.id));
 
     const waypoints = pathToWaypoints(path, CORE_SCENIC_PROFILE, graph);
-    // ~25 km canyon → at least 2 protected locks (~1 / 10 km).
+    // ~25 km canyon → at least 2 protected locks (~1 / 15 km).
     expect(waypoints.length).toBeGreaterThanOrEqual(2);
     expect(waypoints.length).toBeLessThanOrEqual(5);
     expect(waypoints.every(wp => wp.location === 'Lone Canyon')).toBe(true);
@@ -715,7 +715,7 @@ function buildSpurNetworkForEntranceLock(): { elements: any[] } {
   addNode(7, 32.76, -116.96); // mid spur
   addNode(8, 32.76, -117.00); // spur west tip = end (~9 km from entrance)
 
-  // Long primary approach so a lock can sit ≥1.5 km from endpoints and
+  // Long primary approach so a lock can sit ≥4 km from endpoints and
   // ≥200 m from the spur mouth junction.
   const primaryNodes = [1];
   for (let i = 1; i <= 12; i++) {
@@ -996,7 +996,7 @@ function buildLongCanyonWithArterialBypass(): { elements: any[] } {
  *                         │
  *                         └ residential spur
  *
- * Approach is long enough that the junction sits past ENDPOINT_CLEARANCE.
+ * Approach is long enough that the junction sits past start clearance (~4 km).
  */
 function buildCorridorWithSideStreetJunction(): { elements: any[] } {
   const elements: any[] = [];
@@ -1005,26 +1005,26 @@ function buildCorridorWithSideStreetJunction(): { elements: any[] } {
   };
 
   addNode(1, 32.70, -117.10); // start
-  // Long approach so the junction is >1.5 km from the start endpoint.
+  // Long approach so the junction is >4 km from the start endpoint.
   const approach = [1];
-  for (let i = 1; i <= 8; i++) {
+  for (let i = 1; i <= 10; i++) {
     const id = 20 + i;
-    addNode(id, 32.70, -117.10 + (0.08 * i) / 8);
+    addNode(id, 32.70, -117.10 + (0.10 * i) / 10);
     approach.push(id);
   }
-  addNode(50, 32.70, -117.02); // junction with residential
+  addNode(50, 32.70, -117.00); // junction with residential
   approach.push(50);
-  addNode(55, 32.708, -117.02); // residential tip
-  addNode(60, 32.70, -117.015); // east of short post-junction edge
+  addNode(55, 32.708, -117.00); // residential tip
+  addNode(60, 32.70, -116.995); // east of short post-junction edge
 
   // Long uninterrupted stretch toward the end (~10+ km).
   const longNodes = [60];
   for (let i = 1; i <= 16; i++) {
     const id = 100 + i;
-    addNode(id, 32.70 + (i % 2 === 1 ? 0.005 : 0), -117.015 + (0.14 * i) / 16);
+    addNode(id, 32.70 + (i % 2 === 1 ? 0.005 : 0), -116.995 + (0.14 * i) / 16);
     longNodes.push(id);
   }
-  addNode(2, 32.70, -116.875); // end
+  addNode(2, 32.70, -116.855); // end
   longNodes.push(2);
 
   elements.push({

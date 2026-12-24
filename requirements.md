@@ -122,10 +122,11 @@ Requirements that drive the graph router and share-URL pins:
 3. **Rotated Overpass corridor polygon**: arterials are fetched inside a
    rotated rectangle oriented along the start→end chord (not an axis-aligned
    county-scale bbox). Half-width is a fraction of chord length (clamped
-   ~15–34 km) so bowed canyon corridors (Lyons Valley, Sunrise Hwy) stay
-   inside while downtown San Diego / Chula Vista / Escondido / coast stay
-   out. End-caps extend past Start (~6 km) and End (~12.5 km) for canyon
-   mouths and destination spurs.
+   ~15–36 km) so bowed canyon corridors (Lyons Valley, Sunrise Hwy / Mount
+   Laguna connector) stay inside while downtown San Diego / Chula Vista /
+   Escondido / coast stay out on the gold-standard Wynola chord. End-caps
+   extend past Start (~6 km) and End (~12.5 km) for canyon mouths and
+   destination spurs.
 3b. **Scoped Overpass fetch (responsive UI)**: inside the corridor polygon,
    query only arterials + links (`motorway|trunk|primary|secondary|tertiary|
    unclassified` and their `_link` classes) with unpaved/tracktype exclusions.
@@ -158,9 +159,12 @@ Requirements that drive the graph router and share-URL pins:
 4c. **Protected canyon corridor locks**: independently of divergence, every
    contiguous secondary/tertiary/unclassified run ≥~4.5 km with elevated
    twistiness (≥1.2 length-weighted) gets junction-cleared (≥200 m)
-   **protected** anchor pins (~1 per 10 km on long canyons, so 2–3 on a
-   15–30 km Lyons Valley–class corridor). `pruneRedundantPins` never drops
-   these locks (still respects the 9-pin cap and ≥1.6 km pin separation).
+   **protected** anchor pins (~1 per 15 km on long canyons, so ~2 clean
+   pins on a ~28 km Lyons Valley–class corridor). Pins are never placed
+   within ~4 km of Start (so short approach connectors cannot force a
+   Google U-turn) or ~1.5 km of End (so destination spurs can still lock).
+   `pruneRedundantPins` never drops these locks (still respects the 9-pin
+   cap and ≥1.6 km pin separation).
 5. **Universal share URLs**: emit official Google Maps Directions Universal
    URLs (`https://www.google.com/maps/dir/?api=1&origin=…&destination=…&waypoints=…&travelmode=driving`).
    `avoid=highways` is **conditional per option**: when the scenic `GraphPath`

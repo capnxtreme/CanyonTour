@@ -40,8 +40,25 @@ import { formatMiles } from '../formatRouteCopy';
 
 /** Google Maps share URLs reliably accept at most 9 intermediate waypoints. */
 const MAX_WAYPOINTS = 9;
-/** Don't pin within this distance of start/end; Google handles the approach. */
-const ENDPOINT_CLEARANCE_METERS = 1500;
+/**
+ * Don't pin this close to Start — Google handles the approach, and short
+ * start-approach connectors (Steele Canyon–class spurs off the arterial)
+ * must never get a divergence pin that forces a U-turn back onto CA-94.
+ */
+const START_ENDPOINT_CLEARANCE_METERS = 4000;
+/**
+ * Don't pin this close to End. Kept tighter than Start so a destination
+ * spur (Wynola-class, ~6–7 km) can still host a mid-spur / entrance lock.
+ */
+const END_ENDPOINT_CLEARANCE_METERS = 1500;
+
+/** True when `distanceAlong` is too close to Start or End for a pin. */
+function tooCloseToEndpoints(distanceAlong: number, totalLength: number): boolean {
+  return (
+    distanceAlong < START_ENDPOINT_CLEARANCE_METERS ||
+    totalLength - distanceAlong < END_ENDPOINT_CLEARANCE_METERS
+  );
+}
 /** Minimum spacing between pins so Google doesn't collapse neighboring stops. */
 const MIN_PIN_SEPARATION_METERS = 1600;
 /**
@@ -54,8 +71,9 @@ const SKIP_TOLERANCE_WEIGHTED_METERS = 400;
  * Along long canyon-class runs, place an extra coverage pin at least this often
  * even when our travel-time model thinks Google would already stay on-route
  * (Google's avoid=highways still uses primary arterials our model may not).
+ * Wider than protected lock spacing so densify stays lean before prune.
  */
-const CANYON_COVERAGE_SPACING_METERS = 5500;
+const CANYON_COVERAGE_SPACING_METERS = 8000;
 /**
  * Substantial contiguous canyon runs (secondary/tertiary/unclassified) at or
  * above this length get at least one protected anchor pin — independent of
@@ -64,7 +82,7 @@ const CANYON_COVERAGE_SPACING_METERS = 5500;
  */
 const MIN_PROTECTED_CANYON_METERS = 4500;
 /** Protected canyon locks: roughly one pin per this spacing on long runs. */
-const PROTECTED_CANYON_SPACING_METERS = 10000;
+const PROTECTED_CANYON_SPACING_METERS = 15000;
 /** Length-weighted average twistiness required to treat a run as a canyon lock. */
 const MIN_PROTECTED_CANYON_TWISTINESS = 1.2;
 /**
@@ -770,7 +788,7 @@ interface SkippedStretch {
  *    when canyon locks later fill the 9-pin budget.
  * 7. Guarantee protected canyon-corridor anchors on every substantial
  *    twisty secondary/tertiary/unclassified run (≥~4.5 km, elevated
- *    twistiness) — independent of divergence — with ~1 pin per 10 km on
+ *    twistiness) — independent of divergence — with ~1 pin per 15 km on
  *    long canyons so prune cannot strip Lyons Valley–class corridors to 0.
  * 8. Densify long canyon-class runs (unprotected coverage pass).
  * 9. For corridor-diverse alternatives, lock the longest unique stretch
@@ -852,7 +870,7 @@ export function pathToWaypoints(
   }
 
   // Guaranteed canyon locks: every substantial twisty canyon run gets
-  // protected junction-cleared anchors (~1 per 10 km) even when our local
+  // protected junction-cleared anchors (~1 per 15 km) even when our local
   // travel-time model already agrees with the scenic path (so prune cannot
   // wipe Lyons Valley–class corridors back to 0 pins). Leaves the spur-
   // entrance slot alone (never drops spur_entrance to free capacity).
@@ -1056,8 +1074,9 @@ function runTwistiness(path: GraphPath, run: number[]): number {
 /**
  * Guarantee protected junction-cleared anchors on every substantial twisty
  * canyon corridor — independent of findFastestPath divergence. Long runs
- * (Lyons Valley–class, 15–30+ km) get ~1 protected pin per 10 km (2–3+ pins);
- * shorter qualifying runs get at least one. Prune never drops these locks.
+ * (Lyons Valley–class, 15–30+ km) get ~1 protected pin per 15 km (2 clean
+ * pins on a ~28 km canyon); shorter qualifying runs get at least one.
+ * Prune never drops these locks.
  * `reservedSlots` keeps room for a destination-spur entrance lock already
  * placed (or about to be required) under the Google Maps 9-pin cap.
  */
@@ -1603,10 +1622,7 @@ function pickNearTargetSafePin(
   totalLength: number,
   junctions: Coordinates[]
 ): DivergencePin | null {
-  if (
-    targetDistance < ENDPOINT_CLEARANCE_METERS ||
-    totalLength - targetDistance < ENDPOINT_CLEARANCE_METERS
-  ) {
+  if (tooCloseToEndpoints(targetDistance, totalLength)) {
     return null;
   }
 
@@ -1627,10 +1643,7 @@ function pickNearTargetSafePin(
 
     for (let i = range.startIndex + 1; i < range.endIndex; i++) {
       const distanceAlong = cumulative[i];
-      if (
-        distanceAlong < ENDPOINT_CLEARANCE_METERS ||
-        totalLength - distanceAlong < ENDPOINT_CLEARANCE_METERS
-      ) {
+      if (tooCloseToEndpoints(distanceAlong, totalLength)) {
         continue;
       }
       if (existing.some(p => Math.abs(p.distanceAlong - distanceAlong) < MIN_PIN_SEPARATION_METERS)) {
@@ -1803,10 +1816,7 @@ export function pickJunctionSafePin(
   totalLength: number,
   junctions: Coordinates[]
 ): DivergencePin | null {
-  if (
-    targetDistance < ENDPOINT_CLEARANCE_METERS ||
-    totalLength - targetDistance < ENDPOINT_CLEARANCE_METERS
-  ) {
+  if (tooCloseToEndpoints(targetDistance, totalLength)) {
     return null;
   }
   if (existing.some(p => Math.abs(p.distanceAlong - targetDistance) < MIN_PIN_SEPARATION_METERS)) {
@@ -1841,10 +1851,7 @@ export function pickJunctionSafePin(
 
     for (let i = range.startIndex + 1; i < range.endIndex; i++) {
       const distanceAlong = cumulative[i];
-      if (
-        distanceAlong < ENDPOINT_CLEARANCE_METERS ||
-        totalLength - distanceAlong < ENDPOINT_CLEARANCE_METERS
-      ) {
+      if (tooCloseToEndpoints(distanceAlong, totalLength)) {
         continue;
       }
       if (existing.some(p => Math.abs(p.distanceAlong - distanceAlong) < MIN_PIN_SEPARATION_METERS)) {
@@ -1882,10 +1889,7 @@ export function pickJunctionSafePin(
       for (let i = range.startIndex + 1; i < range.endIndex; i++) {
         const distanceAlong = cumulative[i];
         if (Math.abs(distanceAlong - edgeMid) > Math.max(edge.lengthMeters * 0.12, 80)) continue;
-        if (
-          distanceAlong < ENDPOINT_CLEARANCE_METERS ||
-          totalLength - distanceAlong < ENDPOINT_CLEARANCE_METERS
-        ) {
+        if (tooCloseToEndpoints(distanceAlong, totalLength)) {
           continue;
         }
         if (existing.some(p => Math.abs(p.distanceAlong - distanceAlong) < MIN_PIN_SEPARATION_METERS)) {

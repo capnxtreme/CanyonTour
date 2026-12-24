@@ -4,9 +4,7 @@ import 'leaflet/dist/leaflet.css';
 import { Coordinates, RouteOption } from '../types';
 import { formatRouteStats } from '../utils/formatRouteCopy';
 
-const CARTO_VOYAGER =
-  'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png';
-const OSM_FALLBACK = 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png';
+const OSM_TILES = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
 
 const SELECTED_COLOR = '#e63946';
 const GHOST_COLOR = '#64748b';
@@ -96,23 +94,11 @@ const RoutePreview: React.FC<RoutePreviewProps> = ({
       attributionControl: true,
     });
 
-    const carto = L.tileLayer(CARTO_VOYAGER, {
+    L.tileLayer(OSM_TILES, {
       attribution:
-        '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>',
-      subdomains: 'abcd',
-      maxZoom: 20,
-    });
-    carto.addTo(map);
-    carto.on('tileerror', () => {
-      if (!(map as L.Map & { __osmFallback?: boolean }).__osmFallback) {
-        (map as L.Map & { __osmFallback?: boolean }).__osmFallback = true;
-        L.tileLayer(OSM_FALLBACK, {
-          attribution:
-            '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
-          maxZoom: 19,
-        }).addTo(map);
-      }
-    });
+        '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+      maxZoom: 19,
+    }).addTo(map);
 
     layersRef.current = L.layerGroup().addTo(map);
     mapRef.current = map;

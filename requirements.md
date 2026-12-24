@@ -64,7 +64,7 @@ A web application that helps users plan and share scenic canyon drives with frie
 
 ## Technical Stack
 - Frontend: React 19 + TypeScript + Vite (app in `canyon-tour/`)
-- Maps: **Leaflet + Carto Voyager tiles** as the first-class keyless map;
+- Maps: **Leaflet + OpenStreetMap tiles** as the first-class keyless map;
   Google Maps JS API remains optional when `VITE_GOOGLE_MAPS_API_KEY` is set
 - QR Code: qrcode.react
 - Styling: Tailwind CSS
@@ -74,9 +74,9 @@ A web application that helps users plan and share scenic canyon drives with frie
 
 ## UX / Keyless Mode (Phase 1 polish)
 
-1. **Interactive keyless map**: Leaflet with free Carto Voyager tiles (OSM
-   fallback). Selected corridor is a bold polyline with numbered waypoint
-   markers + Start/End; other options render as clickable ghost polylines.
+1. **Interactive keyless map**: Leaflet with keyless OpenStreetMap tiles.
+   Selected corridor is a bold polyline with numbered waypoint markers +
+   Start/End; other options render as clickable ghost polylines.
 2. **Autocomplete**: suggestions dropdown anchors under the input (not the
    label). Labels are compact (`Hooleys, El Cajon, CA`), not full postal dumps.
 3. **Sidebar**: stacked Start/End with swap; full-width Find Scenic Routes.

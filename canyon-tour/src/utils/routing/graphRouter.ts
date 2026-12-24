@@ -147,6 +147,18 @@ export function edgeCost(edge: GraphEdge, profile: RouteProfile, edgePenalties?:
     multiplier *= profile.twoLaneMultiplier;
   }
 
+  // Untagged / sub-2-lane unclassified rural lanes (no OSM lanes≥2 and no
+  // lane_markings=yes) are usually narrow single-track — heavily penalize so
+  // they cannot outrank real 2-lane secondary/tertiary canyons (Sunrise Hwy).
+  if (
+    profile.twistinessWeight > 0 &&
+    edge.highway === 'unclassified' &&
+    !(lanes >= 2) &&
+    edge.tags.lane_markings !== 'yes'
+  ) {
+    multiplier *= 3.2;
+  }
+
   // Soft suitability penalties (rough smoothness, tight width). Multiplicative
   // so smoothness=bad (~1.8) roughly triples edge cost vs a clean peer.
   if (edge.penalty > 0) {

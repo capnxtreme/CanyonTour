@@ -39,11 +39,18 @@ const RESTRICTED_ACCESS = new Set([
 ]);
 
 /**
+ * USFS / National Forest road refs (e.g. `FR 13S03`, `FS 1N09`, `NFSR 2S01`).
+ * These are narrow single-lane backcountry roads — never for spirited scenic drives.
+ * Matched on OSM `ref` only (name-free).
+ */
+const USFS_FOREST_ROAD_REF = /^(FR|FS|NF|NFSR)\b/i;
+
+/**
  * Determines if a road is suitable for scenic driving by checking for exclusion criteria
  * and applying penalties for undesirable characteristics.
  *
  * Decisions are based purely on OSM metadata (surface, lanes, width, access,
- * tracktype, smoothness) — never on street names, per the routing rules.
+ * tracktype, smoothness, ref class) — never on street names, per the routing rules.
  */
 export function getRoadSuitability(tags: any): RoadSuitability {
   const reasons: string[] = [];
@@ -51,6 +58,16 @@ export function getRoadSuitability(tags: any): RoadSuitability {
   let exclude = false;
 
   // --- EXCLUSION RULES ---
+  // Rule: Exclude US Forest Service forest roads (narrow single-lane).
+  if (tags.ref != null && USFS_FOREST_ROAD_REF.test(String(tags.ref).trim())) {
+    reasons.push(`Exclude: USFS forest road ref ('${tags.ref}')`);
+    exclude = true;
+  }
+  if (tags.forest_road === 'yes' || tags['highway:forest_road'] === 'yes') {
+    reasons.push(`Exclude: forest_road tag`);
+    exclude = true;
+  }
+
   // Rule: Exclude unpaved / non-paved surfaces
   if (tags.surface) {
     const surface = String(tags.surface).toLowerCase();

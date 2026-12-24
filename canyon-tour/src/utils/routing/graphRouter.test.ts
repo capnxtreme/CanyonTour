@@ -122,6 +122,44 @@ describe('edgeCost', () => {
   });
 });
 
+describe('unclassified narrow-lane penalty', () => {
+  test('unclassified without lanes≥2 costs far more than a 2-lane secondary', () => {
+    const narrowUnclassified = makeEdge({
+      twistiness: 2.5,
+      lengthMeters: 5000,
+      highway: 'unclassified',
+      tags: { highway: 'unclassified', surface: 'asphalt' },
+    });
+    const twoLaneSecondary = makeEdge({
+      twistiness: 2.5,
+      lengthMeters: 5000,
+      highway: 'secondary',
+      tags: { highway: 'secondary', lanes: '2', surface: 'asphalt', maxspeed: '45 mph' },
+    });
+    expect(edgeCost(narrowUnclassified, CORE_SCENIC_PROFILE)).toBeGreaterThan(
+      edgeCost(twoLaneSecondary, CORE_SCENIC_PROFILE) * 2
+    );
+  });
+
+  test('unclassified with lanes=2 is not massively penalized', () => {
+    const marked = makeEdge({
+      twistiness: 2.5,
+      lengthMeters: 5000,
+      highway: 'unclassified',
+      tags: { highway: 'unclassified', lanes: '2', surface: 'asphalt' },
+    });
+    const unmarked = makeEdge({
+      twistiness: 2.5,
+      lengthMeters: 5000,
+      highway: 'unclassified',
+      tags: { highway: 'unclassified', surface: 'asphalt' },
+    });
+    expect(edgeCost(unmarked, CORE_SCENIC_PROFILE)).toBeGreaterThan(
+      edgeCost(marked, CORE_SCENIC_PROFILE) * 2
+    );
+  });
+});
+
 describe('twistinessSpeedFactor / edgeTravelTimeSeconds', () => {
   test('high-twistiness roads have slower effective speed than straight roads of the same class', () => {
     expect(twistinessSpeedFactor(0.5)).toBe(1);

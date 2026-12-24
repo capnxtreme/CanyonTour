@@ -104,11 +104,16 @@ Requirements that drive the graph router and share-URL pins:
    (OSM metadata only — never street names):
    - unpaved / non-paved `surface` values (dirt, gravel, compacted, cobblestone, …)
    - any `tracktype` tag (USFS / forest-road style, even when surface=asphalt)
+   - USFS / National Forest road refs matching `/^(FR|FS|NF|NFSR)\b/i` (e.g.
+     `FR 13S03`) and `forest_road=yes` — narrow single-lane backcountry roads
    - `highway=track` and non-public `access` / `motor_vehicle` (private, forestry,
      permit, destination, …)
    - roads with `<2` lanes (freeway classes exempt for ramps)
    Rough `smoothness` (`intermediate` mild; `bad` and worse strong) is a **cost
-   penalty**, not a hard exclude (`impassable` is excluded).
+   penalty**, not a hard exclude (`impassable` is excluded). Untagged
+   `unclassified` roads without `lanes≥2` (and without `lane_markings=yes`)
+   get a **heavy scenic cost penalty** so they cannot outrank real 2-lane
+   secondary/tertiary canyons.
 2. **Prefer canyon classes**: secondary / tertiary / unclassified with high
    geometry-derived twistiness; 2-lane and 45–65 mph get soft cost discounts.
    Motorways stay in the graph with a calibrated scenic cost so a **short**
@@ -205,11 +210,15 @@ Requirements that drive the graph router and share-URL pins:
 6d. **Destination-spur far-entrance lock**: when the scenic path approaches
    a destination spur via its far junction (`entranceNodeId`), place a
    junction-cleared (≥200 m) pin on the through-road approach just before
-   that entrance (or, failing that, on the first third of the spur past the
-   entrance — never the destination half). Mark it protected so pruning
-   cannot drop it. A pin only on the destination half of the spur is not
-   enough: an external router can approach that pin from the near side and
-   U-turn back, skipping the far-junction approach.
+   that entrance (or, failing that, on the first ~25–28% of the spur past the
+   entrance — never the destination / exit half). Mark it `spur_entrance`
+   protected so pruning **and** protected canyon locks cannot drop or crowd
+   it out — this lock runs **before** canyon locks and may displace a canyon
+   lock under the 9-pin cap. A mid-spur canyon pin within a few km of the
+   entrance does **not** count as the entrance lock (that still allows a
+   near-side / west-side U-turn, e.g. Wynola). Same rule applies when the
+   destination sits slightly past the spur end on a primary (Farmhouse 78
+   past Wynola on CA-79).
 6e. **Unique-corridor lock for alternative options**: Options 2+ compare
    edge IDs against earlier kept paths and find the longest contiguous
    unique corridor stretch (≥3 km of secondary/tertiary/unclassified/primary).

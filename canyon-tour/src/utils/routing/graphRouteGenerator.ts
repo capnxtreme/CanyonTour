@@ -724,6 +724,8 @@ export function pathToPolyline(path: GraphPath): { point: Coordinates; edgeIndex
   return polyline;
 }
 
+type PinProtectReason = 'spur_entrance' | 'canyon' | 'unique_corridor';
+
 interface DivergencePin {
   /** Index into path.edges for the edge we pinned mid-segment. */
   edgeIndex: number;
@@ -738,6 +740,11 @@ interface DivergencePin {
    * U-turn back.
    */
   protected?: boolean;
+  /**
+   * Why the pin is protected. Destination-spur entrance outranks canyon locks
+   * when freeing a Google Maps pin slot under the 9-pin cap.
+   */
+  protectReason?: PinProtectReason;
 }
 
 interface SkippedStretch {
@@ -757,21 +764,23 @@ interface SkippedStretch {
  * 4. Drop one mid-segment pin on that stretch (away from junctions).
  * 5. Repeat until the fastest stitch follows the scenic route (within
  *    tolerance) or we hit the 9-waypoint cap.
- * 6. Guarantee protected canyon-corridor anchors on every substantial
+ * 6. Lock the far entrance of a destination spur FIRST (approach /
+ *    first ~25% of the spur) — highest priority protected pin so Google
+ *    cannot west-side U-turn a Wynola-class bypass. Reserves a slot even
+ *    when canyon locks later fill the 9-pin budget.
+ * 7. Guarantee protected canyon-corridor anchors on every substantial
  *    twisty secondary/tertiary/unclassified run (≥~4.5 km, elevated
  *    twistiness) — independent of divergence — with ~1 pin per 10 km on
  *    long canyons so prune cannot strip Lyons Valley–class corridors to 0.
- * 7. Densify long canyon-class runs (unprotected coverage pass).
- * 8. Lock the far entrance of a destination spur (approach / first-third)
- *    so Google cannot approach the destination-side pin from the near side
- *    and U-turn — protected from pruning.
+ * 8. Densify long canyon-class runs (unprotected coverage pass).
  * 9. For corridor-diverse alternatives, lock the longest unique stretch
  *    versus earlier options with a protected junction-cleared pin (Google
  *    otherwise snaps back to the previous option's faster corridor).
  * 10. Backward-prune any non-protected mid-corridor pin whose neighbors
  *    already lock the corridor (fastest path under the same avoidHighways
  *    mode as the share URL still follows scenic). Protected canyon / spur /
- *    unique-corridor locks are never removed.
+ *    unique-corridor locks are never removed (spur_entrance outranks canyon
+ *    when a slot must be freed under the 9-pin cap).
  */
 export function pathToWaypoints(
   path: GraphPath,
@@ -825,25 +834,14 @@ export function pathToWaypoints(
     pins.sort((a, b) => a.distanceAlong - b.distanceAlong);
   }
 
-  // Guaranteed canyon locks: every substantial twisty canyon run gets
-  // protected junction-cleared anchors (~1 per 10 km) even when our local
-  // travel-time model already agrees with the scenic path (so prune cannot
-  // wipe Lyons Valley–class corridors back to 0 pins).
-  ensureProtectedCanyonLocks(
-    path,
-    polyline,
-    cumulative,
-    edgeRanges,
-    pins,
-    totalLength,
-    junctions
-  );
-
-  // Coverage densify: extra mid-canyon pins (unprotected) so a primary
-  // arterial can't peel off between sparse locks; prune may thin these.
-  if (pins.length > 0) {
-    ensureCanyonCoveragePins(
+  // Destination-spur far-entrance lock FIRST (before canyon locks fill the
+  // 9-pin budget): a pin only on the destination half of the spur can be
+  // approached from the near side (out-and-back / west-side U-turn). Force a
+  // junction-cleared pin on the far approach / early spur and protect it.
+  if (destinationSpur) {
+    ensureDestinationSpurEntranceLock(
       path,
+      destinationSpur,
       polyline,
       cumulative,
       edgeRanges,
@@ -853,13 +851,27 @@ export function pathToWaypoints(
     );
   }
 
-  // Destination-spur far-entrance lock: a pin only on the destination half of
-  // the spur can be approached from the near side (out-and-back). Force a
-  // junction-cleared pin on the far approach / early spur and protect it.
-  if (destinationSpur) {
-    ensureDestinationSpurEntranceLock(
+  // Guaranteed canyon locks: every substantial twisty canyon run gets
+  // protected junction-cleared anchors (~1 per 10 km) even when our local
+  // travel-time model already agrees with the scenic path (so prune cannot
+  // wipe Lyons Valley–class corridors back to 0 pins). Leaves the spur-
+  // entrance slot alone (never drops spur_entrance to free capacity).
+  ensureProtectedCanyonLocks(
+    path,
+    polyline,
+    cumulative,
+    edgeRanges,
+    pins,
+    totalLength,
+    junctions,
+    destinationSpur ? 1 : 0
+  );
+
+  // Coverage densify: extra mid-canyon pins (unprotected) so a primary
+  // arterial can't peel off between sparse locks; prune may thin these.
+  if (pins.length > 0) {
+    ensureCanyonCoveragePins(
       path,
-      destinationSpur,
       polyline,
       cumulative,
       edgeRanges,
@@ -1046,6 +1058,8 @@ function runTwistiness(path: GraphPath, run: number[]): number {
  * canyon corridor — independent of findFastestPath divergence. Long runs
  * (Lyons Valley–class, 15–30+ km) get ~1 protected pin per 10 km (2–3+ pins);
  * shorter qualifying runs get at least one. Prune never drops these locks.
+ * `reservedSlots` keeps room for a destination-spur entrance lock already
+ * placed (or about to be required) under the Google Maps 9-pin cap.
  */
 function ensureProtectedCanyonLocks(
   path: GraphPath,
@@ -1054,8 +1068,10 @@ function ensureProtectedCanyonLocks(
   edgeRanges: EdgeDistanceRange[],
   pins: DivergencePin[],
   totalLength: number,
-  junctions: Coordinates[]
+  junctions: Coordinates[],
+  reservedSlots: number = 0
 ): void {
+  const pinBudget = Math.max(1, MAX_WAYPOINTS - reservedSlots);
   for (const run of findCanyonClassRuns(path)) {
     const length = runLengthMeters(path, run);
     if (length < MIN_PROTECTED_CANYON_METERS) continue;
@@ -1069,6 +1085,7 @@ function ensureProtectedCanyonLocks(
 
     const lockCount = Math.max(1, Math.round(length / PROTECTED_CANYON_SPACING_METERS));
     for (let i = 0; i < lockCount; i++) {
+      if (pins.length >= pinBudget) return;
       const fraction = (i + 0.5) / lockCount;
       const targetDistance = startDist + (endDist - startDist) * fraction;
       placeProtectedUniqueLockPin(
@@ -1080,7 +1097,9 @@ function ensureProtectedCanyonLocks(
         targetDistance,
         pins,
         totalLength,
-        junctions
+        junctions,
+        'canyon',
+        pinBudget
       );
     }
   }
@@ -1245,7 +1264,8 @@ function ensureUniqueCorridorLocks(
       targetDistance,
       pins,
       totalLength,
-      junctions
+      junctions,
+      'unique_corridor'
     );
   }
 }
@@ -1259,7 +1279,9 @@ function placeProtectedUniqueLockPin(
   targetDistance: number,
   pins: DivergencePin[],
   totalLength: number,
-  junctions: Coordinates[]
+  junctions: Coordinates[],
+  protectReason: PinProtectReason = 'unique_corridor',
+  pinBudget: number = MAX_WAYPOINTS
 ): void {
   const already = pins.find(
     p =>
@@ -1268,6 +1290,10 @@ function placeProtectedUniqueLockPin(
   );
   if (already) {
     already.protected = true;
+    // Never demote a higher-priority spur entrance to a canyon lock.
+    if (already.protectReason !== 'spur_entrance') {
+      already.protectReason = protectReason;
+    }
     return;
   }
 
@@ -1302,20 +1328,31 @@ function placeProtectedUniqueLockPin(
   );
   if (nearby) {
     nearby.protected = true;
+    if (nearby.protectReason !== 'spur_entrance') {
+      nearby.protectReason = protectReason;
+    }
     return;
   }
 
-  if (pins.length >= MAX_WAYPOINTS) {
-    if (!dropUnprotectedPinForCap(pins)) return;
+  if (pins.length >= pinBudget) {
+    if (!dropPinForCap(pins, protectReason)) return;
   }
 
   pin.protected = true;
+  pin.protectReason = protectReason;
   pins.push(pin);
   pins.sort((a, b) => a.distanceAlong - b.distanceAlong);
 }
 
-/** Free one Google Maps pin slot without touching protected locks. */
-function dropUnprotectedPinForCap(pins: DivergencePin[]): boolean {
+/**
+ * Free one Google Maps pin slot. Prefer unprotected densify pins; for a
+ * spur_entrance placement, also allow dropping a canyon lock. Never drop
+ * spur_entrance or unique_corridor locks.
+ */
+function dropPinForCap(
+  pins: DivergencePin[],
+  forReason: PinProtectReason
+): boolean {
   for (let i = pins.length - 2; i >= 1; i--) {
     if (pins[i].protected) continue;
     pins.splice(i, 1);
@@ -1326,7 +1363,55 @@ function dropUnprotectedPinForCap(pins: DivergencePin[]): boolean {
     pins.splice(i, 1);
     return true;
   }
+  if (forReason === 'spur_entrance') {
+    for (let i = pins.length - 1; i >= 0; i--) {
+      if (pins[i].protectReason === 'canyon') {
+        pins.splice(i, 1);
+        return true;
+      }
+    }
+  }
   return false;
+}
+
+/**
+ * True when `pin` actually locks the far entrance — on the through-road
+ * approach just before the entrance, or in the first ~25% of the spur —
+ * NOT a mid/exit-half canyon pin that merely sits within a few km of the
+ * entrance (that still allows a near-side U-turn).
+ */
+function isSpurEntranceApproachLock(
+  pin: DivergencePin,
+  path: GraphPath,
+  spur: ScenicSpur,
+  entranceNodeIndex: number,
+  entranceDistance: number
+): boolean {
+  const edge = path.edges[pin.edgeIndex];
+  if (!edge) return false;
+
+  // Through-road approach before the entrance (not on the spur itself).
+  if (
+    !spur.edgeIds.has(edge.id) &&
+    pin.distanceAlong <= entranceDistance &&
+    entranceDistance - pin.distanceAlong <= SPUR_APPROACH_LOCK_WINDOW_METERS
+  ) {
+    return true;
+  }
+
+  // Early spur only (first SPUR_EARLY_LOCK_FRACTION of spur length).
+  if (!spur.edgeIds.has(edge.id)) return false;
+  let spurTotal = 0;
+  for (let i = entranceNodeIndex; i < path.edges.length; i++) {
+    if (!spur.edgeIds.has(path.edges[i].id)) {
+      if (spurTotal > 0) break;
+      continue;
+    }
+    spurTotal += path.edges[i].lengthMeters;
+  }
+  if (spurTotal <= 0) return false;
+  const earlyEnd = entranceDistance + Math.max(800, spurTotal * SPUR_EARLY_LOCK_FRACTION);
+  return pin.distanceAlong >= entranceDistance && pin.distanceAlong <= earlyEnd;
 }
 
 /**
@@ -1341,7 +1426,8 @@ function dropUnprotectedPinForCap(pins: DivergencePin[]): boolean {
  * 2. Early spur edges in the first SPUR_EARLY_LOCK_FRACTION of spur length
  *    past the entrance (never the destination half).
  *
- * The resulting pin is marked `protected` so pruning cannot drop it.
+ * The resulting pin is marked `protected` (`spur_entrance`) so pruning and
+ * canyon-lock placement cannot drop it — even under the 9-pin cap.
  */
 function ensureDestinationSpurEntranceLock(
   path: GraphPath,
@@ -1359,14 +1445,20 @@ function ensureDestinationSpurEntranceLock(
   const entranceDistance = distanceAlongAtNodeIndex(edgeRanges, entranceNodeIndex);
   if (entranceDistance === null || entranceDistance <= 0) return;
 
-  // Already have a protected lock near the entrance — nothing to do.
+  // Already have a real entrance lock (approach / early spur) — not merely a
+  // mid-spur canyon pin that happens to sit within a few km of the mouth.
   if (
-    pins.some(
-      p =>
-        p.protected &&
-        Math.abs(p.distanceAlong - entranceDistance) < SPUR_APPROACH_LOCK_WINDOW_METERS
+    pins.some(p =>
+      isSpurEntranceApproachLock(p, path, spur, entranceNodeIndex, entranceDistance)
     )
   ) {
+    // Ensure the existing lock is tagged as spur_entrance (highest priority).
+    for (const p of pins) {
+      if (isSpurEntranceApproachLock(p, path, spur, entranceNodeIndex, entranceDistance)) {
+        p.protected = true;
+        p.protectReason = 'spur_entrance';
+      }
+    }
     return;
   }
 
@@ -1403,7 +1495,7 @@ function ensureDestinationSpurEntranceLock(
     );
   }
 
-  // 2) Fallback: first third of the spur past the entrance (far from dest).
+  // 2) Fallback: first ~25% of the spur past the entrance (far from dest).
   if (!pin) {
     let spurTotal = 0;
     for (let i = entranceNodeIndex; i < path.edges.length; i++) {
@@ -1445,10 +1537,12 @@ function ensureDestinationSpurEntranceLock(
   }
 
   if (!pin) {
-    // Last resort: promote an existing pin that already sits near the entrance
-    // (within the approach window) — never a distant mid-corridor pin.
+    // Last resort: promote an existing pin that is a valid entrance approach
+    // lock — never a mid/exit-half canyon pin near the entrance.
     const candidate = pins
-      .filter(p => Math.abs(p.distanceAlong - entranceDistance) < SPUR_APPROACH_LOCK_WINDOW_METERS)
+      .filter(p =>
+        isSpurEntranceApproachLock(p, path, spur, entranceNodeIndex, entranceDistance)
+      )
       .sort(
         (a, b) =>
           Math.abs(a.distanceAlong - entranceDistance) -
@@ -1456,32 +1550,28 @@ function ensureDestinationSpurEntranceLock(
       )[0];
     if (candidate) {
       candidate.protected = true;
+      candidate.protectReason = 'spur_entrance';
     }
     return;
   }
 
-  // If a nearby pin already exists, promote it instead of stacking.
+  // If a nearby pin already exists, promote it to spur_entrance instead of stacking.
   const nearby = pins.find(
     p => Math.abs(p.distanceAlong - pin!.distanceAlong) < MIN_PIN_SEPARATION_METERS
   );
   if (nearby) {
     nearby.protected = true;
+    nearby.protectReason = 'spur_entrance';
     return;
   }
 
-  // Make room under the Google Maps 9-pin cap without touching protected pins.
+  // Make room under the 9-pin cap — may drop a canyon lock; never another spur.
   if (pins.length >= MAX_WAYPOINTS) {
-    let dropIndex = -1;
-    for (let i = pins.length - 2; i >= 1; i--) {
-      if (pins[i].protected) continue;
-      dropIndex = i;
-      break;
-    }
-    if (dropIndex < 0) return; // cannot free a slot
-    pins.splice(dropIndex, 1);
+    if (!dropPinForCap(pins, 'spur_entrance')) return;
   }
 
   pin.protected = true;
+  pin.protectReason = 'spur_entrance';
   pins.push(pin);
   pins.sort((a, b) => a.distanceAlong - b.distanceAlong);
 }

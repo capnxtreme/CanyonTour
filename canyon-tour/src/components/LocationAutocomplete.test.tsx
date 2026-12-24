@@ -243,4 +243,56 @@ describe('LocationAutocomplete', () => {
     });
     expect(onChange).toHaveBeenCalledWith('Jamul, CA');
   });
+
+  test('selecting a suggestion closes the dropdown and does not reopen on value update', async () => {
+    const selectedLabel = 'Jamul, CA';
+    const onChange = vi.fn();
+
+    const { rerender } = render(
+      <LocationAutocomplete
+        id="start"
+        label="Start"
+        value="Jamul"
+        onChange={onChange}
+      />
+    );
+
+    await waitFor(
+      () => {
+        expect(screen.getByRole('listbox')).toBeInTheDocument();
+      },
+      { timeout: 2000 }
+    );
+
+    const fetchCallsBeforeSelect = (fetch as ReturnType<typeof vi.fn>).mock.calls.length;
+    fireEvent.mouseDown(screen.getByText(selectedLabel));
+
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+    expect(onChange).toHaveBeenCalledWith(selectedLabel);
+
+    // Parent updates value to the selected label (controlled input) — must not re-search.
+    rerender(
+      <LocationAutocomplete
+        id="start"
+        label="Start"
+        value={selectedLabel}
+        onChange={onChange}
+      />
+    );
+
+    // StrictMode-style remount/re-effect with the same selected value.
+    rerender(
+      <LocationAutocomplete
+        id="start"
+        label="Start"
+        value={selectedLabel}
+        onChange={onChange}
+      />
+    );
+
+    await new Promise((r) => setTimeout(r, 500));
+
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+    expect((fetch as ReturnType<typeof vi.fn>).mock.calls.length).toBe(fetchCallsBeforeSelect);
+  });
 });

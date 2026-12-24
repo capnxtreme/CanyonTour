@@ -90,9 +90,11 @@ const RoutePreview: React.FC<RoutePreviewProps> = ({
     const map = L.map(containerRef.current, {
       center: DEFAULT_CENTER,
       zoom: 9,
-      zoomControl: true,
+      // Default topleft zoom sits under the route-title pill; place it top-right.
+      zoomControl: false,
       attributionControl: true,
     });
+    L.control.zoom({ position: 'topright' }).addTo(map);
 
     L.tileLayer(OSM_TILES, {
       attribution:

@@ -42,7 +42,9 @@ const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
   const [geoBias, setGeoBias] = useState<LocationBias | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const blurTimeoutRef = useRef<number | null>(null);
-  const skipSearchRef = useRef(false);
+  const debounceTimerRef = useRef<number | null>(null);
+  /** Last label chosen from the dropdown; skips search while value matches. */
+  const lastSelectedValueRef = useRef<string | null>(null);
 
   // Non-blocking geolocation for proximity bias; ignore denial / unavailability.
   useEffect(() => {
@@ -67,13 +69,22 @@ const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
   const effectiveBias = biasPoint ?? geoBias;
 
   useEffect(() => {
-    if (skipSearchRef.current) {
-      skipSearchRef.current = false;
+    const query = value.trim();
+
+    // Keep the dropdown closed after a selection until the user edits the text.
+    if (lastSelectedValueRef.current !== null && query === lastSelectedValueRef.current) {
       return;
     }
+    if (lastSelectedValueRef.current !== null && query !== lastSelectedValueRef.current) {
+      lastSelectedValueRef.current = null;
+    }
 
-    const query = value.trim();
+    if (debounceTimerRef.current != null) {
+      window.clearTimeout(debounceTimerRef.current);
+    }
+
     const timer = window.setTimeout(async () => {
+      debounceTimerRef.current = null;
       if (query.length < 3 || disabled) {
         setSuggestions([]);
         setOpen(false);
@@ -91,6 +102,10 @@ const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
           limit: 5,
           signal: controller.signal,
         });
+        // Selection may have landed while this request was in flight.
+        if (lastSelectedValueRef.current !== null) {
+          return;
+        }
         setSuggestions(unique);
         setOpen(unique.length > 0);
         setActiveIndex(-1);
@@ -102,15 +117,26 @@ const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
         setIsSearching(false);
       }
     }, 350);
+    debounceTimerRef.current = timer;
 
     return () => {
       window.clearTimeout(timer);
+      if (debounceTimerRef.current === timer) {
+        debounceTimerRef.current = null;
+      }
       abortRef.current?.abort();
     };
   }, [value, disabled, effectiveBias]);
 
   const choose = (suggestion: LocationSuggestion) => {
-    skipSearchRef.current = true;
+    lastSelectedValueRef.current = suggestion.label;
+    if (debounceTimerRef.current != null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setIsSearching(false);
     onChange(suggestion.label);
     onSelect?.(suggestion);
     setSuggestions([]);

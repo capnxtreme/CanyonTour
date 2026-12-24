@@ -76,9 +76,12 @@ A web application that helps users plan and share scenic canyon drives with frie
 
 1. **Interactive keyless map**: Leaflet with keyless OpenStreetMap tiles.
    Selected corridor is a bold polyline with numbered waypoint markers +
-   Start/End; other options render as clickable ghost polylines.
+   Start/End; other options render as clickable ghost polylines. Zoom
+   control is top-right so it does not cover the route-title pill.
 2. **Autocomplete**: suggestions dropdown anchors under the input (not the
    label). Labels are compact (`Hooleys, El Cajon, CA`), not full postal dumps.
+   Selecting a suggestion closes the list and blocks re-search until the
+   user edits the text.
 3. **Sidebar**: stacked Start/End with swap; full-width Find Scenic Routes.
    No duplicate Generate button, no dead Avoid highways/tolls checkboxes, no
    non-functional Add Custom Waypoint UI.

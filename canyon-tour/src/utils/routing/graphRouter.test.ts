@@ -1,4 +1,4 @@
-import { edgeCost, findBestPath, findFastestPath, ROUTE_PROFILES } from './graphRouter';
+import { edgeCost, findBestPath, findFastestPath, CORE_SCENIC_PROFILE } from './graphRouter';
 import { buildRoadGraph, GraphEdge } from './roadGraph';
 import { buildScenicWithHighwayBypass, NODE_A_ID, NODE_B_ID } from '../../testUtils/syntheticOsm';
 
@@ -19,7 +19,7 @@ function makeEdge(overrides: Partial<GraphEdge> & Pick<GraphEdge, 'twistiness' |
 }
 
 describe('edgeCost', () => {
-  const twisty = ROUTE_PROFILES.find(p => p.name === 'Twisty Explorer')!;
+  const twisty = CORE_SCENIC_PROFILE;
 
   test('does not apply straight-road penalty to short junction stubs', () => {
     const shortStraight = makeEdge({
@@ -130,9 +130,9 @@ describe('findFastestPath', () => {
     expect(fastest.edges.every(e => e.highway === 'primary')).toBe(true);
   });
 
-  test('scenic profiles refuse the motorway even when it is fastest', () => {
+  test('scenic core refuses the motorway even when it is fastest', () => {
     const graph = buildRoadGraph(buildScenicWithHighwayBypass());
-    const scenic = findBestPath(graph, NODE_A_ID, NODE_B_ID, ROUTE_PROFILES[0])!;
+    const scenic = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
     expect(scenic.edges.every(e => e.tags.name === 'Canyon Road')).toBe(true);
   });
 });

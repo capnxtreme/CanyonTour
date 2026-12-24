@@ -11,7 +11,7 @@ describe('savedRoutes', () => {
 
   test('saves and retrieves a route', () => {
     const saved = saveRoute({
-      name: 'Twisty Explorer: Jamul → Descanso',
+      name: 'via Lyons Valley Rd: Jamul → Descanso',
       start: 'Jamul, CA',
       end: 'Descanso, CA',
       waypointLocations: ['Lyons Valley Road', 'Japatul Valley Road'],
@@ -22,7 +22,7 @@ describe('savedRoutes', () => {
     const routes = getSavedRoutes();
     expect(routes).toHaveLength(1);
     expect(routes[0].id).toBe(saved.id);
-    expect(routes[0].name).toBe('Twisty Explorer: Jamul → Descanso');
+    expect(routes[0].name).toBe('via Lyons Valley Rd: Jamul → Descanso');
     expect(routes[0].waypointLocations).toHaveLength(2);
     expect(routes[0].savedAt).toBeTruthy();
   });

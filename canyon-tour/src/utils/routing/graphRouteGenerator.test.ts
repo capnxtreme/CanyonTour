@@ -4,9 +4,16 @@ import {
   placeSafeWaypointNear,
   collectJunctionCoordinates,
   clearanceToJunctions,
+  deriveRouteOptionTitles,
+  selectCorridorDiversePaths,
 } from './graphRouteGenerator';
 import { buildRoadGraph } from './roadGraph';
-import { findBestPath, findFastestPath, ROUTE_PROFILES } from './graphRouter';
+import {
+  findBestPath,
+  findFastestPath,
+  pathOverlapFraction,
+  CORE_SCENIC_PROFILE,
+} from './graphRouter';
 import {
   findDestinationScenicSpur,
   findScenicPathWithCorridorCompletion,
@@ -19,6 +26,7 @@ import {
   buildSyntheticNetworkWithAlternatives,
   buildSingleCorridorNetwork,
   buildScenicWithHighwayBypass,
+  buildMultiCorridorSwapNetwork,
   NODE_A_ID,
   NODE_B_ID,
 } from '../../testUtils/syntheticOsm';
@@ -42,26 +50,24 @@ const start: Coordinates = { lat: 32.7, lon: -116.9 }; // node A
 const end: Coordinates = { lat: 32.7, lon: -116.8 };   // node B
 
 describe('generateScenicRouteOptions', () => {
-  test('produces distinct scenic and direct options', async () => {
+  test('produces the optimal scenic option on a two-road network', async () => {
     const options = await generateScenicRouteOptions(buildSyntheticNetwork(), start, end);
 
-    expect(options.length).toBeGreaterThanOrEqual(2);
+    expect(options.length).toBeGreaterThanOrEqual(1);
+    expect(options.length).toBeLessThanOrEqual(3);
 
     const names = options.map(o => o.name);
-    expect(new Set(names).size).toBe(names.length); // all distinct
+    expect(new Set(names).size).toBe(names.length);
 
-    // The scenic option must actually route over the twisty road.
-    const scenic = options.find(o => o.name === 'Twisty Explorer')!;
-    expect(scenic).toBeDefined();
+    // Option 1 uses the unified scenic algorithm — twisty road, road-based title.
+    const scenic = options[0];
+    expect(scenic.strategy).toBe('scenic');
     expect(scenic.totalTwistiness).toBeGreaterThan(2);
-    // Divergence pins (if any) land on the scenic road Google would skip.
+    expect(scenic.name.toLowerCase()).toContain('via');
+    expect(scenic.name.toLowerCase()).toContain('twisty');
     scenic.waypoints.forEach(wp => {
       expect(wp.location).toBe('Twisty Road');
     });
-
-    // A less twisty baseline option must exist as well.
-    const baseline = options.find(o => o.name !== 'Twisty Explorer')!;
-    expect(baseline.totalTwistiness!).toBeLessThan(scenic.totalTwistiness!);
   });
 
   test('route options include real distance/duration and directions', async () => {
@@ -96,7 +102,7 @@ describe('generateScenicRouteOptions', () => {
 
     const options = await generateScenicRouteOptions(buildSyntheticNetwork(), start, end);
 
-    expect(options.length).toBeGreaterThanOrEqual(2);
+    expect(options.length).toBeGreaterThanOrEqual(1);
     options.forEach(option => {
       expect(option.directions).toBeUndefined();
       // Estimates come from the graph path itself.
@@ -118,7 +124,7 @@ describe('generateScenicRouteOptions', () => {
     });
   });
 
-  test('produces an alternative when parallel corridors exist', async () => {
+  test('produces up to 3 corridor-diverse options on a multi-corridor graph', async () => {
     const options = await generateScenicRouteOptions(
       buildSyntheticNetworkWithAlternatives(),
       start,
@@ -126,11 +132,41 @@ describe('generateScenicRouteOptions', () => {
     );
 
     expect(options.length).toBeGreaterThanOrEqual(2);
-    const alt = options.find(o => o.name.includes('Alternative'));
-    // With three corridors, edge penalties should surface at least one alternative
-    // once Twisty + Direct claim the two extremes.
-    expect(alt).toBeDefined();
-    expect(alt!.pathGeometry!.length).toBeGreaterThan(1);
+    expect(options.length).toBeLessThanOrEqual(3);
+    options.forEach(option => {
+      expect(option.strategy).toBe('scenic');
+      expect(option.name.toLowerCase()).toMatch(/^via /);
+      expect(option.pathGeometry!.length).toBeGreaterThan(1);
+    });
+    // Titles are derived from road names, not old personality profile labels.
+    expect(options.some(o => /Twisty Explorer|Balanced Scenic|Most Direct/i.test(o.name))).toBe(
+      false
+    );
+  });
+
+  test('discovers partial-corridor and full-corridor swaps without hardcoding names', async () => {
+    const swapStart: Coordinates = { lat: 32.7, lon: -117.05 };
+    const swapEnd: Coordinates = { lat: 32.7, lon: -116.8 };
+    const options = await generateScenicRouteOptions(
+      buildMultiCorridorSwapNetwork(),
+      swapStart,
+      swapEnd
+    );
+
+    expect(options.length).toBeGreaterThanOrEqual(2);
+    expect(options.length).toBeLessThanOrEqual(3);
+
+    const titles = options.map(o => o.name);
+    expect(titles.every(t => t.startsWith('via '))).toBe(true);
+    // No hardcoded Balanced / Twisty / Direct personality names.
+    expect(titles.some(t => /Explorer|Balanced|Most Direct/i.test(t))).toBe(false);
+
+    // Option 1 prefers the Shared + South optimal corridor.
+    expect(options[0].name).toMatch(/Shared Canyon|South Mesa/);
+
+    // Among kept options we should see either a partial swap (Shared + North)
+    // or a full alternate (West Fork), with distinct titles.
+    expect(new Set(titles).size).toBe(titles.length);
   });
 
   test('returns empty list when the area has no suitable roads', async () => {
@@ -146,11 +182,85 @@ describe('generateScenicRouteOptions', () => {
   });
 });
 
+describe('corridor-diverse selection + titles', () => {
+  test('selectCorridorDiversePaths keeps ≤3 options with ≤75% overlap', () => {
+    const graph = buildRoadGraph(buildMultiCorridorSwapNetwork());
+    const primary =
+      findScenicPathWithCorridorCompletion(
+        graph,
+        NODE_A_ID,
+        NODE_B_ID,
+        CORE_SCENIC_PROFILE,
+        null
+      ) ?? findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
+
+    expect(primary.edges.some(e => e.tags.name === 'Shared Canyon Rd')).toBe(true);
+    expect(primary.edges.some(e => e.tags.name === 'South Mesa Rd')).toBe(true);
+
+    const kept = selectCorridorDiversePaths(
+      graph,
+      NODE_A_ID,
+      NODE_B_ID,
+      CORE_SCENIC_PROFILE,
+      null,
+      primary
+    );
+
+    expect(kept.length).toBeGreaterThanOrEqual(2);
+    expect(kept.length).toBeLessThanOrEqual(3);
+
+    for (let i = 0; i < kept.length; i++) {
+      for (let j = i + 1; j < kept.length; j++) {
+        expect(pathOverlapFraction(kept[i], kept[j])).toBeLessThanOrEqual(0.75);
+      }
+    }
+
+    const roadNames = kept.map(p =>
+      [...new Set(p.edges.map(e => e.tags.name).filter(Boolean))]
+    );
+
+    // Partial swap: Shared + North (keeps first leg, swaps second).
+    const hasPartial = kept.some(
+      p =>
+        p.edges.some(e => e.tags.name === 'Shared Canyon Rd') &&
+        p.edges.some(e => e.tags.name === 'North Ridge Rd')
+    );
+    // Full swap: West Fork alone.
+    const hasFull = kept.some(p => p.edges.every(e => e.tags.name === 'West Fork Canyon'));
+    expect(hasPartial).toBe(true);
+    expect(hasFull).toBe(true);
+    expect(roadNames.flat().length).toBeGreaterThan(2);
+  });
+
+  test('deriveRouteOptionTitles builds via-labels from OSM names without hardcoding', () => {
+    const graph = buildRoadGraph(buildMultiCorridorSwapNetwork());
+    const south = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
+    expect(south.edges.some(e => e.tags.name === 'South Mesa Rd')).toBe(true);
+
+    const penalties = new Map<string, number>();
+    south.edges
+      .filter(e => e.tags.name === 'South Mesa Rd')
+      .forEach(e => penalties.set(e.id, 3.5));
+    const north = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE, penalties)!;
+    expect(north.edges.some(e => e.tags.name === 'North Ridge Rd')).toBe(true);
+
+    const titles = deriveRouteOptionTitles([south, north]);
+    expect(titles).toHaveLength(2);
+    expect(titles[0]).toMatch(/^via /);
+    expect(titles[1]).toMatch(/^via /);
+    expect(titles[0]).not.toEqual(titles[1]);
+    // Distinctive second-leg names should appear when they differentiate options.
+    expect(titles.some(t => t.includes('North Ridge'))).toBe(true);
+    expect(titles.some(t => t.includes('South Mesa'))).toBe(true);
+    expect(titles.every(t => !/Twisty Explorer|Balanced|Most Direct/i.test(t))).toBe(true);
+  });
+});
+
 describe('pathToWaypoints (fastest-path divergence anchoring)', () => {
   test('uses zero waypoints when the scenic route is already the fastest path', () => {
     const osm = buildSingleCorridorNetwork();
     const graph = buildRoadGraph(osm);
-    const profile = ROUTE_PROFILES[0];
+    const profile = CORE_SCENIC_PROFILE;
     const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, profile)!;
     expect(path).toBeDefined();
 
@@ -164,7 +274,7 @@ describe('pathToWaypoints (fastest-path divergence anchoring)', () => {
   test('places its waypoint mid-canyon against the non-freeway shortcut', () => {
     const osm = buildScenicWithHighwayBypass();
     const graph = buildRoadGraph(osm);
-    const profile = ROUTE_PROFILES[0];
+    const profile = CORE_SCENIC_PROFILE;
     const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, profile)!;
     expect(path).toBeDefined();
 
@@ -211,7 +321,7 @@ describe('pathToWaypoints (fastest-path divergence anchoring)', () => {
 
   test('pins lie on the selected path', () => {
     const graph = buildRoadGraph(buildSyntheticNetwork());
-    const profile = ROUTE_PROFILES[0];
+    const profile = CORE_SCENIC_PROFILE;
     const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, profile)!;
 
     const waypoints = pathToWaypoints(path, profile, graph);
@@ -228,8 +338,8 @@ describe('pathToWaypoints (fastest-path divergence anchoring)', () => {
   test('does not waste the full 9-pin budget when a single anchor suffices', () => {
     const osm = buildScenicWithHighwayBypass();
     const graph = buildRoadGraph(osm);
-    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, ROUTE_PROFILES[0])!;
-    const waypoints = pathToWaypoints(path, ROUTE_PROFILES[0], graph);
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
+    const waypoints = pathToWaypoints(path, CORE_SCENIC_PROFILE, graph);
 
     // Divergence + coverage may densify, then backward pruning collapses to
     // the minimum pins that still lock the canyon against the primary bypass.
@@ -243,7 +353,7 @@ describe('pathToWaypoints (fastest-path divergence anchoring)', () => {
     // the long edge midpoint with high junction clearance.
     const osm = buildCorridorWithSideStreetJunction();
     const graph = buildRoadGraph(osm);
-    const path = findBestPath(graph, 1, 2, ROUTE_PROFILES[0])!;
+    const path = findBestPath(graph, 1, 2, CORE_SCENIC_PROFILE)!;
     expect(path).toBeDefined();
     expect(path.edges.every(e => e.tags.name === 'Canyon Corridor')).toBe(true);
 
@@ -289,14 +399,14 @@ describe('pathToWaypoints (backward pruning)', () => {
     // pins while keeping outermost locks so avoid=highways cannot peel off.
     const osm = buildLongCanyonWithArterialBypass();
     const graph = buildRoadGraph(osm);
-    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, ROUTE_PROFILES[0])!;
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
     expect(path.edges.some(e => e.tags.name === 'Long Canyon')).toBe(true);
 
     const fastestAvoiding = findFastestPath(graph, NODE_A_ID, NODE_B_ID, { avoidHighways: true })!;
     expect(fastestAvoiding.edges.some(e => e.tags.name === 'Arterial Bypass')).toBe(true);
     expect(fastestAvoiding.edges.some(e => e.tags.name === 'Long Canyon')).toBe(false);
 
-    const waypoints = pathToWaypoints(path, ROUTE_PROFILES[0], graph);
+    const waypoints = pathToWaypoints(path, CORE_SCENIC_PROFILE, graph);
     expect(waypoints.length).toBeGreaterThan(0);
     // Well under the 9-pin budget — dense coverage along one locked corridor
     // must not survive pruning.
@@ -313,8 +423,8 @@ describe('pathToWaypoints (backward pruning)', () => {
   test('retains a pin when removing it would peel onto a primary shortcut', () => {
     const osm = buildScenicWithHighwayBypass();
     const graph = buildRoadGraph(osm);
-    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, ROUTE_PROFILES[0])!;
-    const waypoints = pathToWaypoints(path, ROUTE_PROFILES[0], graph);
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
+    const waypoints = pathToWaypoints(path, CORE_SCENIC_PROFILE, graph);
 
     expect(waypoints.length).toBeGreaterThan(0);
     expect(waypoints.every(wp => wp.location === 'Canyon Road')).toBe(true);
@@ -328,8 +438,8 @@ describe('pathToWaypoints (backward pruning)', () => {
   test('emits zero pins on an unbranched corridor with no alternate', () => {
     const osm = buildSingleCorridorNetwork();
     const graph = buildRoadGraph(osm);
-    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, ROUTE_PROFILES[0])!;
-    expect(pathToWaypoints(path, ROUTE_PROFILES[0], graph)).toEqual([]);
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
+    expect(pathToWaypoints(path, CORE_SCENIC_PROFILE, graph)).toEqual([]);
   });
 });
 
@@ -341,7 +451,7 @@ describe('pathToWaypoints (destination-spur far-entrance lock)', () => {
     // on the through-road approach (or early spur) and survive pruning.
     const osm = buildSpurNetworkForEntranceLock();
     const graph = buildRoadGraph(osm);
-    const profile = ROUTE_PROFILES[0];
+    const profile = CORE_SCENIC_PROFILE;
     const startNode = graph.nodes.get(1)!;
     const endNode = graph.nodes.get(8)!;
 

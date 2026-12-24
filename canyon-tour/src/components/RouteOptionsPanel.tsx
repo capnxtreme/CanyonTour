@@ -27,14 +27,14 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
   return (
     <div className="bg-blue-50 p-4 rounded-lg border border-blue-200">
       <h3 className="text-lg font-medium text-blue-800 mb-3">
-        🎯 Suggested Route Options
+        Scenic Route Options
       </h3>
 
       {isLoading ? (
         <div className="flex items-center space-x-3 py-4">
           <div className="animate-spin rounded-full h-6 w-6 border-b-2 border-blue-600"></div>
           <div className="text-blue-600 font-medium">
-            {loadingStatus || 'Analyzing roads for maximum twistiness...'}
+            {loadingStatus || 'Finding twisty canyon corridors...'}
           </div>
         </div>
       ) : (

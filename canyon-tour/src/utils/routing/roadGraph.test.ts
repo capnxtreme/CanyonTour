@@ -1,5 +1,5 @@
 import { buildRoadGraph, findNearestNode, snapEndpointsToSharedComponent } from './roadGraph';
-import { findBestPath, ROUTE_PROFILES } from './graphRouter';
+import { findBestPath, CORE_SCENIC_PROFILE } from './graphRouter';
 import lyonsValleyFixture from '../../services/osm/__fixtures__/lyons_valley.json';
 import { buildSyntheticNetwork, NODE_A_ID, NODE_B_ID } from '../../testUtils/syntheticOsm';
 
@@ -28,7 +28,7 @@ describe('buildRoadGraph', () => {
       .map(([id]) => id);
     expect(terminals).toHaveLength(2);
 
-    const path = findBestPath(graph, terminals[0], terminals[1], ROUTE_PROFILES[0]);
+    const path = findBestPath(graph, terminals[0], terminals[1], CORE_SCENIC_PROFILE);
     expect(path).not.toBeNull();
     expect(path!.edges.length).toBeGreaterThanOrEqual(9);
     expect(path!.totalLengthMeters).toBeGreaterThan(10000); // long corridor
@@ -99,23 +99,15 @@ describe('buildRoadGraph (synthetic network)', () => {
 
 describe('findBestPath (synthetic network)', () => {
   const graph = buildRoadGraph(buildSyntheticNetwork());
-  const twistyProfile = ROUTE_PROFILES.find(p => p.name === 'Twisty Explorer')!;
-  const directProfile = ROUTE_PROFILES.find(p => p.name === 'Most Direct')!;
 
-  test('Twisty Explorer takes the longer, curvier road', () => {
-    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, twistyProfile);
+  test('unified scenic core takes the longer, curvier road', () => {
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE);
     expect(path).not.toBeNull();
     expect(path!.edges[0].wayId).toBe(2000);
   });
 
-  test('Most Direct takes the shorter, straighter road', () => {
-    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, directProfile);
-    expect(path).not.toBeNull();
-    expect(path!.edges[0].wayId).toBe(1000);
-  });
-
   test('never revisits a node (no retraced steps by construction)', () => {
-    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, twistyProfile)!;
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
     const uniqueNodes = new Set(path.nodeIds);
     expect(uniqueNodes.size).toBe(path.nodeIds.length);
   });
@@ -146,7 +138,7 @@ describe('findBestPath (synthetic network)', () => {
     // ...but component-aware snapping picks nodes that can actually reach each other.
     const snapped = snapEndpointsToSharedComponent(graphWithIsland, start, end);
     expect(snapped).not.toBeNull();
-    const path = findBestPath(graphWithIsland, snapped!.startNode.id, snapped!.endNode.id, ROUTE_PROFILES[0]);
+    const path = findBestPath(graphWithIsland, snapped!.startNode.id, snapped!.endNode.id, CORE_SCENIC_PROFILE);
     expect(path).not.toBeNull();
     expect(path!.totalLengthMeters).toBeGreaterThan(1000);
   });
@@ -164,6 +156,6 @@ describe('findBestPath (synthetic network)', () => {
       }
     );
     const islandGraph = buildRoadGraph(disconnected);
-    expect(findBestPath(islandGraph, NODE_A_ID, 900, twistyProfile)).toBeNull();
+    expect(findBestPath(islandGraph, NODE_A_ID, 900, CORE_SCENIC_PROFILE)).toBeNull();
   });
 });

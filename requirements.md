@@ -85,11 +85,25 @@ Requirements that drive the graph router and share-URL pins:
    fewer than 9 — including zero — when Google would already stay on-route.
 5. **Universal share URLs**: emit official Google Maps Directions Universal
    URLs (`https://www.google.com/maps/dir/?api=1&origin=…&destination=…&waypoints=…&travelmode=driving`).
-   Scenic / twisty profiles always include `avoid=highways` (optionally
-   `tolls`); Most Direct omits highway avoidance unless the user preference
-   requests it. With `avoid=highways` on the share link, the fastest-path
-   divergence check also skips motorway/trunk edges so pins only fight
-   non-freeway shortcuts (e.g. CA-94 / CA-78 skipping Lyons or Wynola).
+   Every option from the unified scenic algorithm includes `avoid=highways`
+   (optionally `tolls` from user preference). With `avoid=highways` on the
+   share link, the fastest-path divergence check also skips motorway/trunk
+   edges so pins only fight non-freeway shortcuts (e.g. CA-94 / CA-78
+   skipping Lyons or Wynola).
+5b. **Unified scenic options (not personality profiles)**: one core scenic
+   cost profile generates Option 1. Up to two more corridor-diverse options
+   are produced by soft-penalizing *interior* edges of earlier winners
+   (never approach edges within ~4 km of start/end, never destination-spur
+   edges), including full-interior, half-corridor, and major-segment
+   penalties so both partial swaps (same first leg, different second) and
+   full canyon swaps can surface. Diversity search also soft-penalizes
+   avoid=highways fastest arterials and unused mild/low-twist connectors
+   (name-free) so alternatives do not collapse to Route-67-style shortcuts
+   or Alpine suburban peels. Candidates are ranked to prefer partial
+   corridor swaps, then kept at ≤3 options with ≤75% edge-length overlap
+   under the same scenic quality bar. Labels are auto-derived from the
+   2–3 most distinctive OSM `name`/`ref` roads (`via A & B`) — never
+   Balanced / Twisty / Direct personality names.
 6. **Corridor completion (name-free)**: when the destination sits on a long
    twisty spur, approach via its far primary junction (so local cross-streets
    cannot cut the corridor short). Likewise complete long high-twist secondary

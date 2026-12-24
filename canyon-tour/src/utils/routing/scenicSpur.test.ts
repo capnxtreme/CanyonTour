@@ -1,5 +1,5 @@
 import { buildRoadGraph, RoadGraph } from './roadGraph';
-import { findBestPath, GraphPath, ROUTE_PROFILES } from './graphRouter';
+import { findBestPath, GraphPath, CORE_SCENIC_PROFILE } from './graphRouter';
 import {
   findDestinationScenicSpur,
   findLongCanyonPrimaryEntrance,
@@ -114,7 +114,7 @@ describe('destination scenic spur', () => {
   test('approaches via the far primary junction instead of a mid-spur cross-cut', () => {
     const osm = buildSpurWithCrossCut();
     const graph = buildRoadGraph(osm);
-    const profile = ROUTE_PROFILES[0];
+    const profile = CORE_SCENIC_PROFILE;
     const startNode = graph.nodes.get(1)!;
     const endNode = graph.nodes.get(8)!;
     expect(startNode).toBeDefined();
@@ -329,7 +329,7 @@ function draftFromMidToward(
   mid: number,
   towardMouth: number
 ): GraphPath {
-  const path = findBestPath(graph, mid, towardMouth, ROUTE_PROFILES[0]);
+  const path = findBestPath(graph, mid, towardMouth, CORE_SCENIC_PROFILE);
   if (!path) throw new Error('expected mid→mouth path');
   // Ensure we only keep canyon-class edges for a clean seed set.
   expect(path.edges.every(e => e.highway === 'secondary')).toBe(true);

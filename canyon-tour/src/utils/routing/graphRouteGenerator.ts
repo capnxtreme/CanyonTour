@@ -7,7 +7,7 @@ import {
   parseMaxSpeedMph,
   DEFAULT_SPEED_KMH,
   GraphPath,
-  ROUTE_PROFILES,
+  CORE_SCENIC_PROFILE,
   RouteProfile,
 } from './graphRouter';
 import { calculateDistance, getStrategicRoutingDescription } from './geoUtils';
@@ -18,18 +18,21 @@ import {
   findScenicPathWithCorridorCompletion,
   ScenicSpur,
 } from './scenicSpur';
+import { hasUndirectedRetrace } from './pathContiguity';
 
 /**
  * Graph-based route generation:
  *
  * 1. Build a topology road graph from raw Overpass data (shared node IDs).
- * 2. For each profile, run a cost-based shortest path where scenic roads
- *    are cheap and boring roads are expensive.
- * 3. Emit Google Maps pin waypoints via iterative fastest-path divergence
+ * 2. Run one unified scenic cost profile (twisty contiguous canyon taste).
+ * 3. Produce up to 3 corridor-diverse options by soft-penalizing interior
+ *    edges of earlier winners (never watering down the taste profile).
+ * 4. Emit Google Maps pin waypoints via iterative fastest-path divergence
  *    anchoring — only pin where a travel-time shortest path would skip our
  *    scenic corridor (up to 9 intermediates), densify long canyon runs, then
  *    backward-prune any pin whose neighbors already lock the corridor.
- * 4. Fetch real directions per option and rank the results.
+ * 5. Label each option from the most distinctive named roads on its path.
+ * 6. Fetch real directions per option.
  */
 
 /** Google Maps share URLs reliably accept at most 9 intermediate waypoints. */
@@ -89,10 +92,47 @@ const SNAP_RISK_HIGHWAYS = new Set([
 ]);
 /** Snap-to-graph sanity limit: beyond this the OSM data doesn't cover the trip. */
 const MAX_SNAP_DISTANCE_METERS = 30000;
-/** Alternatives sharing more than this fraction of an existing route are dropped. */
-const MAX_OVERLAP_FRACTION = 0.7;
-/** Profile results sharing more than this of an existing path are treated as duplicates. */
-const PROFILE_DEDUP_OVERLAP = 0.9;
+/** Max corridor-diverse scenic options returned to the UI. */
+const MAX_ROUTE_OPTIONS = 3;
+/** Kept options must differ by at least ~25% of edge length. */
+const MAX_OVERLAP_FRACTION = 0.75;
+/**
+ * Soft-penalize only edges whose midpoints sit this far from both endpoints
+ * (and never destination-spur edges) so shared approach legs stay available.
+ */
+const ENDPOINT_PROTECT_METERS = 4000;
+/** Soft multiplier applied to interior edges of prior options. */
+const FULL_INTERIOR_PENALTY = 2.8;
+/** Slightly stronger when selectively knocking out half / major segments. */
+const SEGMENT_INTERIOR_PENALTY = 3.5;
+/** Escalate when stacking penalties from multiple kept options. */
+const STACKED_INTERIOR_PENALTY = 4.5;
+/**
+ * Soft-penalize travel-time (avoid=highways) arterials that the scenic path
+ * already avoided — stops diversity search from collapsing onto Route-67-style
+ * shortcuts when a scenic northern corridor (e.g. Sunrise Hwy) is the real
+ * alternative to CA-79.
+ */
+const FASTEST_ARTERIAL_PENALTY = 2.6;
+/**
+ * Soft-penalize mild/low-twist edges that option 1 did not use, so diversity
+ * search cannot fill gaps with Alpine suburban connectors (name-free).
+ */
+const MILD_DETOUR_TWIST_THRESHOLD = 1.6;
+const MILD_DETOUR_MIN_LENGTH_METERS = 300;
+const MILD_DETOUR_PENALTY = 6;
+/** Quality bar: reject alts that add this much new sustained low-twist mileage. */
+const MAX_NEW_LOW_TWIST_METERS = 2500;
+const LOW_TWIST_GARBAGE_THRESHOLD = 1.2;
+/** Ignore short junction stubs when scoring new low-twist garbage. */
+const LOW_TWIST_GARBAGE_MIN_EDGE_METERS = 800;
+/** Reject alternatives whose twistiness falls below this fraction of option 1. */
+const MIN_TWISTINESS_RATIO = 0.45;
+/** Reject alternatives that spend this fraction of length on freeways. */
+const MAX_FREEWAY_LENGTH_FRACTION = 0.25;
+const FREEWAY_HIGHWAYS = new Set(['motorway', 'trunk', 'motorway_link', 'trunk_link']);
+/** Major named corridor segment must be at least this long to penalize alone. */
+const MIN_MAJOR_SEGMENT_METERS = 4000;
 
 export async function generateScenicRouteOptions(
   osmData: { elements: any[] },
@@ -119,101 +159,50 @@ export async function generateScenicRouteOptions(
     return [];
   }
 
-  const paths: { profile: RouteProfile; path: GraphPath; nameSuffix?: string }[] = [];
+  const profile = CORE_SCENIC_PROFILE;
+  const destinationSpur = findDestinationScenicSpur(graph, endNode);
 
-  // Scenic profiles: if the destination sits on a long twisty spur, approach
-  // via the spur's far/primary junction so local cross-streets can't cut the
-  // corridor short.
-  const destinationSpur =
-    findDestinationScenicSpur(graph, endNode);
+  const primary =
+    findScenicPathWithCorridorCompletion(
+      graph,
+      startNode.id,
+      endNode.id,
+      profile,
+      destinationSpur
+    ) ?? findBestPath(graph, startNode.id, endNode.id, profile);
 
-  for (const profile of ROUTE_PROFILES) {
-    const isDirect = profile.name === 'Most Direct';
-    let path = !isDirect
-      ? findScenicPathWithCorridorCompletion(
-          graph,
-          startNode.id,
-          endNode.id,
-          profile,
-          destinationSpur
-        )
-      : null;
-    if (!path) {
-      path = findBestPath(graph, startNode.id, endNode.id, profile);
-    }
-    if (!path) continue;
-    // Always keep Most Direct as a length baseline, even when it shares most
-    // of its edges with a scenic profile (common on single-corridor trips).
-    const isDuplicate =
-      !isDirect &&
-      paths.some(existing => pathOverlapFraction(path!, existing.path) > PROFILE_DEDUP_OVERLAP);
-    if (!isDuplicate) {
-      paths.push({ profile, path });
-    }
-  }
-
-  if (paths.length === 0) {
+  if (!primary) {
     console.warn('No path found between start and end in the road graph.');
     return [];
   }
 
-  // Generate meaningfully different scenic alternatives by escalating edge
-  // penalties on already-chosen corridors and re-routing. Produces up to two
-  // alternatives so the options panel isn't a single card when the corridor
-  // has parallel scenic roads.
-  const scenicBase = paths.find(p => p.profile.name === 'Twisty Explorer') ?? paths[0];
-  const usedEdgeIds = new Set(paths.flatMap(p => p.path.edges.map(edge => edge.id)));
-  const penaltyLevels = [2.5, 4.5];
-  let alternativeCount = 0;
+  const keptPaths = selectCorridorDiversePaths(
+    graph,
+    startNode.id,
+    endNode.id,
+    profile,
+    destinationSpur,
+    primary
+  );
 
-  for (const penalty of penaltyLevels) {
-    const penalties = new Map<string, number>();
-    usedEdgeIds.forEach(id => penalties.set(id, penalty));
-    // Keep destination-spur approach so alternatives don't regress to local
-    // cross-street shortcuts into the end corridor.
-    let alternativePath = findScenicPathWithCorridorCompletion(
-      graph,
-      startNode.id,
-      endNode.id,
-      scenicBase.profile,
-      destinationSpur
-    );
-    // Re-apply edge penalties on a plain re-route when corridor completion
-    // can't diversify away from already-used corridors.
-    if (!alternativePath || pathOverlapFraction(alternativePath, scenicBase.path) > MAX_OVERLAP_FRACTION) {
-      alternativePath = findBestPath(
-        graph,
-        startNode.id,
-        endNode.id,
-        scenicBase.profile,
-        penalties
-      );
-    }
-    if (
-      alternativePath &&
-      paths.every(existing => pathOverlapFraction(alternativePath!, existing.path) < MAX_OVERLAP_FRACTION)
-    ) {
-      alternativeCount += 1;
-      const suffix = alternativeCount === 1 ? ' (Alternative)' : ` (Alternative ${alternativeCount})`;
-      paths.push({ profile: scenicBase.profile, path: alternativePath, nameSuffix: suffix });
-      alternativePath.edges.forEach(edge => usedEdgeIds.add(edge.id));
-    }
-  }
-
+  const titles = deriveRouteOptionTitles(keptPaths);
   const options: RouteOption[] = [];
-  for (const { profile, path, nameSuffix } of paths) {
-    // Most Direct does not use spur completion — no entrance lock needed.
-    const spurForPins = profile.name === 'Most Direct' ? null : destinationSpur;
-    const waypoints = pathToWaypoints(path, profile, graph, spurForPins);
+
+  for (let i = 0; i < keptPaths.length; i++) {
+    const path = keptPaths[i];
+    const waypoints = pathToWaypoints(path, profile, graph, destinationSpur);
     const waypointCoords = waypoints.map(wp => wp.coordinates!);
     const directions = await getDirections(start, end, waypointCoords, directionsOptions);
+    const title = titles[i] ?? `Scenic option ${i + 1}`;
+    const roadSummary = summarizeProminentRoads(path, 3).join(', ');
 
     const option: RouteOption = {
-      name: `${profile.name}${nameSuffix ?? ''}`,
-      strategy: profile.name,
+      name: title,
+      strategy: 'scenic',
       description:
-        `${profile.description} ${(path.totalLengthMeters / 1000).toFixed(0)} km of selected roads, ` +
-        `average twistiness ${path.averageTwistiness.toFixed(1)}.`,
+        `${(path.totalLengthMeters / 1000).toFixed(0)} km of selected roads` +
+        (roadSummary ? ` along ${roadSummary}` : '') +
+        `, average twistiness ${path.averageTwistiness.toFixed(1)}.`,
       waypoints,
       totalTwistiness: path.averageTwistiness,
       pathGeometry: pathToPolyline(path).map(({ point }) => point),
@@ -223,13 +212,15 @@ export async function generateScenicRouteOptions(
       option.directions = directions;
       option.routeAnalysis = analyzeRouteForOutAndBack(directions);
       option.continuityScore = calculateRouteContinuity(directions);
-      option.distance = directions.routes[0].legs.reduce((sum, leg) => sum + (leg.distance?.value || 0), 0) / 1000;
-      option.duration = directions.routes[0].legs.reduce((sum, leg) => sum + (leg.duration?.value || 0), 0) / 60;
+      option.distance =
+        directions.routes[0].legs.reduce((sum, leg) => sum + (leg.distance?.value || 0), 0) / 1000;
+      option.duration =
+        directions.routes[0].legs.reduce((sum, leg) => sum + (leg.duration?.value || 0), 0) / 60;
     } else {
       // Keyless / offline mode: Google Directions is unavailable, but the
       // graph path itself gives solid estimates and the share URL + QR code
       // (the app's real output) don't need the Directions API at all.
-      console.warn(`Could not fetch directions for ${profile.name}; using graph path estimates.`);
+      console.warn(`Could not fetch directions for ${title}; using graph path estimates.`);
       option.distance = path.totalLengthMeters / 1000;
       option.duration = estimatePathDurationMinutes(path);
     }
@@ -237,15 +228,387 @@ export async function generateScenicRouteOptions(
     options.push(option);
   }
 
-  // Rank scenic quality first; keep "Most Direct" available as a baseline.
-  options.sort((a, b) => rankRoute(b) - rankRoute(a));
+  // Preserve discovery order: option 1 = optimal scenic, then diverse alts.
   return options;
 }
 
-function rankRoute(option: RouteOption): number {
-  const twistiness = option.totalTwistiness || 0;
-  const continuity = option.continuityScore || 0.5;
-  return twistiness * 3 + continuity * 10;
+/**
+ * Option 1 is `primary`. Options 2–3 come from soft-penalizing interior
+ * corridor edges (full interior, half-corridor slices, and major named
+ * segments) and re-running the same core scenic algorithm.
+ */
+export function selectCorridorDiversePaths(
+  graph: RoadGraph,
+  startNodeId: number,
+  endNodeId: number,
+  profile: RouteProfile,
+  destinationSpur: ScenicSpur | null,
+  primary: GraphPath
+): GraphPath[] {
+  const fastestAvoidHw = findFastestPath(graph, startNodeId, endNodeId, {
+    avoidHighways: true,
+  });
+  const penaltyMaps = buildDiversityPenaltyMaps(
+    graph,
+    primary,
+    destinationSpur,
+    fastestAvoidHw
+  );
+
+  // Evaluate every diversity strategy, then greedily keep the best distinct
+  // candidates (prefers partial-corridor swaps that retain scenic mileage
+  // from option 1 over boring full replacements).
+  const candidates: GraphPath[] = [];
+  const consider = (candidate: GraphPath | null): void => {
+    if (!candidate) return;
+    if (!passesScenicQualityBar(candidate, primary)) return;
+    if (hasUndirectedRetrace(candidate)) return;
+    if (pathOverlapFraction(candidate, primary) > MAX_OVERLAP_FRACTION) return;
+    // Dedup against already-collected candidates.
+    if (candidates.some(existing => pathOverlapFraction(candidate, existing) > MAX_OVERLAP_FRACTION)) {
+      return;
+    }
+    candidates.push(candidate);
+  };
+
+  for (const penalties of penaltyMaps) {
+    consider(
+      findScenicPathWithCorridorCompletion(
+        graph,
+        startNodeId,
+        endNodeId,
+        profile,
+        destinationSpur,
+        penalties
+      )
+    );
+  }
+
+  // Rank: high twist, meaningful uniqueness vs primary, but reward sharing
+  // some scenic primary mileage (partial corridor swaps score higher than
+  // total replacements that abandon the best canyon).
+  candidates.sort((a, b) => diversityScore(b, primary) - diversityScore(a, primary));
+
+  const kept: GraphPath[] = [primary];
+  for (const candidate of candidates) {
+    if (kept.length >= MAX_ROUTE_OPTIONS) break;
+    if (kept.some(existing => pathOverlapFraction(candidate, existing) > MAX_OVERLAP_FRACTION)) {
+      continue;
+    }
+    kept.push(candidate);
+  }
+
+  // Stack interiors of kept options once more if we still have a free slot.
+  if (kept.length < MAX_ROUTE_OPTIONS && kept.length >= 2) {
+    const stacked = mergePenaltyMaps([
+      (() => {
+        const map = new Map<string, number>();
+        for (const path of kept) {
+          for (const edge of interiorPenalizableEdges(path, destinationSpur)) {
+            map.set(edge.id, STACKED_INTERIOR_PENALTY);
+          }
+        }
+        return map;
+      })(),
+      arterialSoftPenalties(fastestAvoidHw, kept),
+      mildDetourSoftPenalties(graph, kept),
+    ]);
+    const extra = findScenicPathWithCorridorCompletion(
+      graph,
+      startNodeId,
+      endNodeId,
+      profile,
+      destinationSpur,
+      stacked
+    );
+    if (
+      extra &&
+      passesScenicQualityBar(extra, primary) &&
+      !hasUndirectedRetrace(extra) &&
+      kept.every(existing => pathOverlapFraction(extra, existing) <= MAX_OVERLAP_FRACTION)
+    ) {
+      kept.push(extra);
+    }
+  }
+
+  return kept.slice(0, MAX_ROUTE_OPTIONS);
+}
+
+/**
+ * Higher is better. Rewards twistiness and unique scenic length, with a bonus
+ * for retaining a useful share of option 1's corridor (partial swaps).
+ */
+function diversityScore(candidate: GraphPath, primary: GraphPath): number {
+  const overlap = pathOverlapFraction(candidate, primary);
+  const uniqueFraction = 1 - overlap;
+  // Sweet spot ~40–70% overlap = swapped a major leg but kept another.
+  const partialBonus = overlap >= 0.35 && overlap <= 0.7 ? 1.25 : overlap > 0.7 ? 0.4 : 0.85;
+  return candidate.averageTwistiness * 2 + uniqueFraction * partialBonus * 3;
+}
+
+/** Soft-penalty maps that push the router onto partial- and full-corridor variants. */
+export function buildDiversityPenaltyMaps(
+  graph: RoadGraph,
+  primary: GraphPath,
+  destinationSpur: ScenicSpur | null,
+  fastestAvoidHw: GraphPath | null = null
+): Map<string, number>[] {
+  const maps: Map<string, number>[] = [];
+  const interior = interiorPenalizableEdges(primary, destinationSpur);
+  if (interior.length === 0) return maps;
+
+  const sharedSoft = mergePenaltyMaps([
+    arterialSoftPenalties(fastestAvoidHw, [primary]),
+    mildDetourSoftPenalties(graph, [primary]),
+  ]);
+
+  // Prefer partial-corridor strategies first in the list (ranking still
+  // decides keep order, but this keeps generation intentional).
+  const mid = Math.max(1, Math.floor(interior.length / 2));
+  maps.push(
+    mergePenaltyMaps([
+      penaltyMapForEdges(interior.slice(mid), SEGMENT_INTERIOR_PENALTY),
+      sharedSoft,
+    ])
+  );
+  maps.push(
+    mergePenaltyMaps([
+      penaltyMapForEdges(interior.slice(0, mid), SEGMENT_INTERIOR_PENALTY),
+      sharedSoft,
+    ])
+  );
+
+  for (const segment of majorInteriorSegments(interior)) {
+    maps.push(
+      mergePenaltyMaps([penaltyMapForEdges(segment, SEGMENT_INTERIOR_PENALTY), sharedSoft])
+    );
+  }
+
+  // Full interior last → completely different canyon corridor.
+  maps.push(
+    mergePenaltyMaps([penaltyMapForEdges(interior, FULL_INTERIOR_PENALTY), sharedSoft])
+  );
+
+  return maps;
+}
+
+/**
+ * Soft-penalize edges on the avoid=highways fastest path that no scenic option
+ * already uses. Name-free: topology + travel-time only.
+ */
+export function arterialSoftPenalties(
+  fastestAvoidHw: GraphPath | null,
+  scenicPaths: GraphPath[]
+): Map<string, number> {
+  const map = new Map<string, number>();
+  if (!fastestAvoidHw) return map;
+  const scenicIds = new Set(scenicPaths.flatMap(p => p.edges.map(e => e.id)));
+  for (const edge of fastestAvoidHw.edges) {
+    if (scenicIds.has(edge.id)) continue;
+    map.set(edge.id, FASTEST_ARTERIAL_PENALTY);
+  }
+  return map;
+}
+
+/**
+ * Soft-penalize mild/low-twist edges unused by scenic options so diversity
+ * fills cannot slip through suburban connectors. Name-free: twistiness +
+ * length only.
+ */
+export function mildDetourSoftPenalties(
+  graph: RoadGraph,
+  scenicPaths: GraphPath[]
+): Map<string, number> {
+  const map = new Map<string, number>();
+  const scenicIds = new Set(scenicPaths.flatMap(p => p.edges.map(e => e.id)));
+  for (const edge of graph.edges.values()) {
+    if (scenicIds.has(edge.id)) continue;
+    if (
+      edge.twistiness < MILD_DETOUR_TWIST_THRESHOLD &&
+      edge.lengthMeters >= MILD_DETOUR_MIN_LENGTH_METERS
+    ) {
+      map.set(edge.id, MILD_DETOUR_PENALTY);
+    }
+  }
+  return map;
+}
+
+function mergePenaltyMaps(maps: Map<string, number>[]): Map<string, number> {
+  const merged = new Map<string, number>();
+  for (const map of maps) {
+    map.forEach((mult, id) => {
+      merged.set(id, Math.max(merged.get(id) ?? 1, mult));
+    });
+  }
+  return merged;
+}
+
+/**
+ * Edges whose midpoints sit clear of start/end approaches and outside the
+ * destination scenic spur — safe to soft-penalize for diversity.
+ */
+export function interiorPenalizableEdges(
+  path: GraphPath,
+  destinationSpur: ScenicSpur | null,
+  protectMeters: number = ENDPOINT_PROTECT_METERS
+): GraphEdge[] {
+  const total = path.totalLengthMeters;
+  if (total <= protectMeters * 2) return [];
+
+  const result: GraphEdge[] = [];
+  let walked = 0;
+  for (const edge of path.edges) {
+    const mid = walked + edge.lengthMeters / 2;
+    walked += edge.lengthMeters;
+    if (mid < protectMeters) continue;
+    if (total - mid < protectMeters) continue;
+    if (destinationSpur?.edgeIds.has(edge.id)) continue;
+    result.push(edge);
+  }
+  return result;
+}
+
+function penaltyMapForEdges(edges: GraphEdge[], multiplier: number): Map<string, number> {
+  const map = new Map<string, number>();
+  for (const edge of edges) map.set(edge.id, multiplier);
+  return map;
+}
+
+/** Contiguous runs of the same OSM name/ref (or wayId) that are long enough to matter. */
+function majorInteriorSegments(interior: GraphEdge[]): GraphEdge[][] {
+  if (interior.length === 0) return [];
+  const runs: GraphEdge[][] = [];
+  let current: GraphEdge[] = [interior[0]];
+  let currentKey = roadKey(interior[0]);
+
+  for (let i = 1; i < interior.length; i++) {
+    const key = roadKey(interior[i]);
+    if (key === currentKey) {
+      current.push(interior[i]);
+    } else {
+      runs.push(current);
+      current = [interior[i]];
+      currentKey = key;
+    }
+  }
+  runs.push(current);
+
+  return runs
+    .filter(run => run.reduce((sum, e) => sum + e.lengthMeters, 0) >= MIN_MAJOR_SEGMENT_METERS)
+    .sort(
+      (a, b) =>
+        b.reduce((sum, e) => sum + e.lengthMeters, 0) -
+        a.reduce((sum, e) => sum + e.lengthMeters, 0)
+    )
+    .slice(0, 4);
+}
+
+function roadKey(edge: GraphEdge): string {
+  const label = roadLabelFromTags(edge.tags);
+  if (label) return `name:${label.toLowerCase()}`;
+  return `way:${edge.wayId}`;
+}
+
+export function passesScenicQualityBar(candidate: GraphPath, primary: GraphPath): boolean {
+  if (candidate.edges.length === 0) return false;
+  if (hasUndirectedRetrace(candidate)) return false;
+
+  const freewayMeters = candidate.edges
+    .filter(e => FREEWAY_HIGHWAYS.has(e.highway))
+    .reduce((sum, e) => sum + e.lengthMeters, 0);
+  if (freewayMeters / candidate.totalLengthMeters > MAX_FREEWAY_LENGTH_FRACTION) {
+    return false;
+  }
+
+  const minTwist = Math.max(0.4, primary.averageTwistiness * MIN_TWISTINESS_RATIO);
+  if (candidate.averageTwistiness < minTwist) return false;
+
+  // Reject alts that invent sustained stretches of new low-twist connector
+  // roads (suburban peels the scenic core already avoided). Short junction
+  // stubs on an otherwise scenic corridor do not count.
+  const primaryIds = new Set(primary.edges.map(e => e.id));
+  let newLowTwistMeters = 0;
+  for (const edge of candidate.edges) {
+    if (primaryIds.has(edge.id)) continue;
+    if (
+      edge.twistiness < LOW_TWIST_GARBAGE_THRESHOLD &&
+      edge.lengthMeters >= LOW_TWIST_GARBAGE_MIN_EDGE_METERS
+    ) {
+      newLowTwistMeters += edge.lengthMeters;
+    }
+  }
+  if (newLowTwistMeters > MAX_NEW_LOW_TWIST_METERS) return false;
+
+  return true;
+}
+
+/** OSM display label from tags.name / tags.ref (never used for routing decisions). */
+export function roadLabelFromTags(tags: Record<string, unknown> | undefined): string | null {
+  if (!tags) return null;
+  const name = typeof tags.name === 'string' ? tags.name.trim() : '';
+  const ref = typeof tags.ref === 'string' ? tags.ref.trim() : '';
+  // Prefer a concise ref when the official name is a long memorial title.
+  if (name.length > 40 && ref) return ref;
+  if (name) return name;
+  if (ref) return ref;
+  return null;
+}
+
+/** Top N roads on a path by length (named or ref'd only). */
+export function summarizeProminentRoads(path: GraphPath, limit: number = 3): string[] {
+  const mileage = new Map<string, number>();
+  for (const edge of path.edges) {
+    const label = roadLabelFromTags(edge.tags);
+    if (!label) continue;
+    mileage.set(label, (mileage.get(label) ?? 0) + edge.lengthMeters);
+  }
+  return [...mileage.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, limit)
+    .map(([name]) => name);
+}
+
+/**
+ * Derive UI titles like "via Lyons Valley Rd & CA-79", preferring roads that
+ * distinguish each option from the others when possible.
+ */
+export function deriveRouteOptionTitles(paths: GraphPath[]): string[] {
+  const mileages = paths.map(path => {
+    const map = new Map<string, number>();
+    for (const edge of path.edges) {
+      const label = roadLabelFromTags(edge.tags);
+      if (!label) continue;
+      map.set(label, (map.get(label) ?? 0) + edge.lengthMeters);
+    }
+    return map;
+  });
+
+  return paths.map((_, index) => {
+    const own = mileages[index];
+    if (own.size === 0) return `Scenic option ${index + 1}`;
+
+    const scored = [...own.entries()].map(([label, meters]) => {
+      let sharedElse = 0;
+      let uniqueBonus = 0;
+      for (let j = 0; j < mileages.length; j++) {
+        if (j === index) continue;
+        const other = mileages[j].get(label) ?? 0;
+        sharedElse += other;
+        if (other < meters * 0.35) uniqueBonus += meters;
+      }
+      // Prefer long roads that are distinctive vs sibling options.
+      const distinctiveness =
+        mileages.length <= 1 ? meters : meters + uniqueBonus - sharedElse * 0.35;
+      return { label, score: distinctiveness, meters };
+    });
+
+    scored.sort((a, b) => b.score - a.score || b.meters - a.meters);
+    const picked = scored.slice(0, 3).map(s => s.label);
+    if (picked.length === 0) return `Scenic option ${index + 1}`;
+    if (picked.length === 1) return `via ${picked[0]}`;
+    if (picked.length === 2) return `via ${picked[0]} & ${picked[1]}`;
+    return `via ${picked[0]}, ${picked[1]} & ${picked[2]}`;
+  });
 }
 
 /** Estimates driving time along a graph path from edge speed limits / road class. */
@@ -339,8 +702,8 @@ export function pathToWaypoints(
   const totalLength = cumulative[cumulative.length - 1];
   if (totalLength === 0) return [];
 
-  // Scenic share links use avoid=highways; Most Direct does not.
-  const avoidHighways = profile.name !== 'Most Direct';
+  // All options share the unified scenic taste — share links always avoid highways.
+  const avoidHighways = true;
 
   const edgeRanges = buildEdgeDistanceRanges(path, polyline, cumulative);
   const junctions = collectJunctionCoordinates(graph);

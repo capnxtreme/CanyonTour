@@ -59,12 +59,13 @@ The app's main feature is a topology-based routing engine over OSM data:
   split into edges at shared junction nodes (topology, not street names).
   Hard exclusions (unpaved, <2 lanes, tracks, private access) never enter
   the graph. Each edge carries geometry, length, twistiness, and OSM tags.
-- **`graphRouter.ts`** - Dijkstra shortest-cost path with per-profile edge
-  costs: desirable edges (twisty, secondary, 2-lane, 45-65 mph) cost less
+- **`graphRouter.ts`** - Dijkstra shortest-cost path with the unified scenic
+  edge costs: desirable edges (twisty, secondary, 2-lane, 45-65 mph) cost less
   than their physical length; undesirable ones cost more. Because Dijkstra
   never revisits a node, retracing steps is impossible by construction.
 - **`graphRouteGenerator.ts`** - Orchestrator: builds the graph, runs the
-  route profiles (plus an edge-penalized alternative), emits Google Maps pin
+  unified scenic algorithm plus soft-penalized corridor-diverse alternatives
+  (≤3), labels options from distinctive road names, emits Google Maps pin
   waypoints via iterative fastest-path divergence anchoring (only pin where a
   travel-time shortest path would skip the scenic corridor; ≤9 intermediates),
   densifies long canyon runs, locks the far entrance of a destination spur
@@ -84,17 +85,20 @@ Custom OpenStreetMap data fetching:
 - **`roadSuitability.ts`** - Hard exclusions and soft penalties from OSM tags
 - **`index.ts`** - `fetchOsmRoadData` entry point returning raw OSM data
 
-#### 3. Route Profiles (`graphRouter.ts`)
-Route diversity comes from cost profiles, not waypoint heuristics:
+#### 3. Unified Scenic Options (`graphRouter.ts` / `graphRouteGenerator.ts`)
+One core scenic taste profile; corridor diversity from soft edge penalties:
 
-- **Twisty Explorer**: strong cost discounts for curvy 2-lane secondary
-  roads; accepts long detours
-- **Balanced Scenic**: moderate scenic preference with a smaller detour budget
-- **Most Direct**: shortest allowed path (still avoids unpaved/narrow roads)
-- **Twisty Explorer (Alternative / Alternative 2)**: re-route with escalating
-  penalties on already-chosen edges; kept only if meaningfully different
-  (<70% overlap). Up to two alternatives so corridors with parallel scenic
-  roads still offer choice when base profiles collapse.
+- **Core scenic algorithm**: verified twisty-explorer weights — strong cost
+  discounts for curvy 2-lane secondary roads; accepts long detours; corridor
+  completion + far-entrance spur locks + junction-cleared divergence pins
+- **Up to 3 corridor-diverse options**: Option 1 is the optimal scenic path;
+  Options 2–3 soft-penalize interior edges of earlier winners (not approach
+  edges within ~4 km of start/end, not destination-spur edges), including
+  full-interior, half-corridor, and major-segment penalties so both partial
+  swaps and full canyon swaps can surface. Dedup at ≤75% edge-length overlap
+  under the same scenic quality bar
+- **Road-based labels**: UI titles like `via Lyons Valley Rd & CA-79` are
+  derived from OSM `name`/`ref` (display only — never used for routing)
 
 #### 4. Road Filtering Logic (from `.cursor/rules/routing.mdc`)
 **Prioritize:**
@@ -117,8 +121,9 @@ Route diversity comes from cost profiles, not waypoint heuristics:
 2. App geocodes locations using Google Maps
 3. `fetchOsmRoadData` pulls raw road ways + node geometry for the corridor
 4. `buildRoadGraph` turns the OSM data into a topology graph
-5. `generateScenicRouteOptions` runs each cost profile over the graph and
-   emits pin waypoints along the winning paths
+5. `generateScenicRouteOptions` runs the unified scenic algorithm, soft-
+   penalizes interiors for up to two corridor-diverse alternatives, labels
+   each option from distinctive road names, and emits pin waypoints
 6. Google Maps provides actual directions for each route option
 7. User selects preferred route and can toggle waypoints
 8. QR code generated for easy mobile sharing
@@ -184,8 +189,8 @@ interface RouteOption {
 - Endpoints snap per connected component (minimizing combined snap distance)
   so a nearby disconnected road island can never break routing
 - Start/end must snap to the road graph within 30 km or generation aborts
-- Route options that overlap >90% with an existing option are deduplicated
-  (Most Direct is always kept as a baseline)
+- Route options that overlap >75% with an existing option are deduplicated;
+  at most 3 corridor-diverse scenic options are returned
 
 ### Determinism
 - No randomness anywhere in routing: identical inputs give identical routes,
@@ -208,7 +213,7 @@ interface RouteOption {
 ## Development Tips
 
 1. **Debugging Routes**: Enable development mode logging to see detailed route generation process
-2. **Tuning**: Adjust profile multipliers in `ROUTE_PROFILES` (`graphRouter.ts`); scoring is deterministic so before/after comparisons are meaningful
+2. **Tuning**: Adjust multipliers on `CORE_SCENIC_PROFILE` (`graphRouter.ts`); scoring is deterministic so before/after comparisons are meaningful
 3. **OSM Data**: Road characteristics come from OSM tags - check `roadSuitability.ts` for filtering logic
 4. **Google Maps Integration**: Directions API results include full route geometry and metadata
 5. **Offline testing**: Use the Lyons Valley fixture and `syntheticOsm.ts` to test routing without network access

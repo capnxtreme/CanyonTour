@@ -23,7 +23,7 @@ describe('buildGoogleMapsDirUrl', () => {
     expect(params.get('avoid')).toBe('highways');
   });
 
-  test('omits avoid on Most Direct-style links', () => {
+  test('omits avoid when highway avoidance is disabled', () => {
     const url = buildGoogleMapsDirUrl({
       origin: 'A',
       destination: 'B',

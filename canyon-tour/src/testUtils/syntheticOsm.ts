@@ -284,3 +284,126 @@ export function buildScenicWithHighwayBypass(): { elements: any[] } {
 
   return { elements };
 }
+
+/**
+ * Multi-corridor network that supports both partial-corridor swaps and a
+ * full alternate canyon (models Lyons Valley + CA-79 vs Lyons Valley +
+ * Sunrise vs a different west-side canyon):
+ *
+ *   A ── Shared Canyon Rd (twisty) ── J ── South Mesa Rd (optimal 2nd leg) ── B
+ *                                     └── North Ridge Rd (longer 2nd leg) ── B
+ *   A ── West Fork Canyon (long twisty full alternate) ──────────────────── B
+ *
+ * Option 1 prefers Shared + South (shorter high-twist). Soft-penalizing the
+ * South interior surfaces Shared + North (partial swap) and/or West Fork
+ * (full corridor swap).
+ */
+export function buildMultiCorridorSwapNetwork(): { elements: any[] } {
+  const elements: any[] = [];
+  const addNode = (id: number, lat: number, lon: number) => {
+    elements.push({ type: 'node', id, lat, lon });
+  };
+
+  // Stretch ~0.25° lon (~23 km) so interior penalties clear the 4 km
+  // endpoint-protect window and leave room for half-corridor slices.
+  const westLon = -117.05;
+  const midLon = -116.92;
+  const eastLon = -116.8;
+  const baseLat = 32.7;
+  const junctionId = 50;
+
+  addNode(NODE_A_ID, baseLat, westLon);
+  addNode(junctionId, baseLat, midLon);
+  addNode(NODE_B_ID, baseLat, eastLon);
+
+  // Shared first leg: twisty secondary A → J.
+  const sharedIds = [NODE_A_ID];
+  for (let i = 1; i < 10; i++) {
+    const id = 100 + i;
+    const lat = baseLat + (i % 2 === 1 ? 0.012 : 0);
+    addNode(id, lat, westLon + (midLon - westLon) * (i / 10));
+    sharedIds.push(id);
+  }
+  sharedIds.push(junctionId);
+  elements.push({
+    type: 'way',
+    id: 6100,
+    nodes: sharedIds,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '45 mph',
+      name: 'Shared Canyon Rd',
+    },
+  });
+
+  // South second leg (optimal): shorter high-twist J → B — wins under the
+  // scenic cost floor where cost ≈ length for high-twist secondaries.
+  const southIds = [junctionId];
+  for (let i = 1; i < 10; i++) {
+    const id = 300 + i;
+    const lat = baseLat - (i % 2 === 1 ? 0.012 : 0);
+    addNode(id, lat, midLon + (eastLon - midLon) * (i / 10));
+    southIds.push(id);
+  }
+  southIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 6300,
+    nodes: southIds,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '45 mph',
+      name: 'South Mesa Rd',
+    },
+  });
+
+  // North second leg (partial-swap alternative): longer high-twist detour.
+  const northIds = [junctionId];
+  for (let i = 1; i < 14; i++) {
+    const id = 200 + i;
+    const lat = baseLat + (i % 2 === 1 ? 0.018 : 0);
+    addNode(id, lat, midLon + (eastLon - midLon) * (i / 14));
+    northIds.push(id);
+  }
+  northIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 6200,
+    nodes: northIds,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '45 mph',
+      name: 'North Ridge Rd',
+    },
+  });
+
+  // Full alternate corridor A → B (never uses the shared junction).
+  const altIds = [NODE_A_ID];
+  for (let i = 1; i < 18; i++) {
+    const id = 400 + i;
+    const lat = baseLat + 0.05 + (i % 2 === 1 ? 0.015 : 0);
+    addNode(id, lat, westLon + (eastLon - westLon) * (i / 18));
+    altIds.push(id);
+  }
+  altIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 6400,
+    nodes: altIds,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '40 mph',
+      name: 'West Fork Canyon',
+    },
+  });
+
+  return { elements };
+}

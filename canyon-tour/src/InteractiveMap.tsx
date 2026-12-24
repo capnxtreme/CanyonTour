@@ -6,35 +6,61 @@ import { Coordinates, RouteOption } from './types';
 
 interface MapProps {
   onLoad: (map: google.maps.Map) => void;
+  routeOptions?: RouteOption[];
+  selectedRouteIndex?: number | null;
   selectedRoute?: RouteOption | null;
   startCoords?: Coordinates | null;
   endCoords?: Coordinates | null;
+  onSelectRoute?: (index: number) => void;
 }
 
 const containerStyle = {
   width: '100%',
-  height: '100%'
+  height: '100%',
 };
 
 const defaultCenter = {
-  lat: 32.7157,  // San Diego
-  lng: -117.1611
+  lat: 32.7157, // San Diego
+  lng: -117.1611,
 };
 
-const InteractiveMap: React.FC<MapProps> = ({ onLoad, selectedRoute = null, startCoords = null, endCoords = null }) => {
+/**
+ * Map surface: Leaflet (keyless, first-class) or Google Maps when an API key is set.
+ */
+const InteractiveMap: React.FC<MapProps> = ({
+  onLoad,
+  routeOptions = [],
+  selectedRouteIndex = null,
+  selectedRoute = null,
+  startCoords = null,
+  endCoords = null,
+  onSelectRoute,
+}) => {
   const apiKey = getGoogleMapsApiKey();
 
   if (!apiKey) {
-    return <RoutePreview route={selectedRoute} start={startCoords} end={endCoords} />;
+    return (
+      <RoutePreview
+        routeOptions={routeOptions}
+        selectedRouteIndex={selectedRouteIndex}
+        selectedRoute={selectedRoute}
+        start={startCoords}
+        end={endCoords}
+        onSelectRoute={onSelectRoute}
+      />
+    );
   }
 
   return <LoadedMap apiKey={apiKey} onLoad={onLoad} />;
 };
 
-const LoadedMap: React.FC<{ apiKey: string; onLoad: (map: google.maps.Map) => void }> = ({ apiKey, onLoad }) => {
+const LoadedMap: React.FC<{ apiKey: string; onLoad: (map: google.maps.Map) => void }> = ({
+  apiKey,
+  onLoad,
+}) => {
   const { isLoaded } = useJsApiLoader({
     id: 'google-map-script',
-    googleMapsApiKey: apiKey
+    googleMapsApiKey: apiKey,
   });
 
   return isLoaded ? (
@@ -49,7 +75,9 @@ const LoadedMap: React.FC<{ apiKey: string; onLoad: (map: google.maps.Map) => vo
         fullscreenControl: false,
       }}
     />
-  ) : <div />;
+  ) : (
+    <div />
+  );
 };
 
 export default InteractiveMap;

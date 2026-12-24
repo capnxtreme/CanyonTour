@@ -1,150 +1,247 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useRef } from 'react';
+import L from 'leaflet';
+import 'leaflet/dist/leaflet.css';
 import { Coordinates, RouteOption } from '../types';
-import { buildRoutePreviewView } from './routePreviewGeometry';
+import { formatRouteStats } from '../utils/formatRouteCopy';
+
+const CARTO_VOYAGER =
+  'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png';
+const OSM_FALLBACK = 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png';
+
+const SELECTED_COLOR = '#e63946';
+const GHOST_COLOR = '#64748b';
+const DEFAULT_CENTER: L.LatLngExpression = [32.7157, -117.1611];
 
 interface RoutePreviewProps {
-  route: RouteOption | null;
+  routeOptions?: RouteOption[];
+  selectedRouteIndex?: number | null;
+  selectedRoute?: RouteOption | null;
   start?: Coordinates | null;
   end?: Coordinates | null;
+  onSelectRoute?: (index: number) => void;
+}
+
+function toLatLngs(geometry: Coordinates[] | undefined): L.LatLngExpression[] {
+  if (!geometry || geometry.length === 0) return [];
+  return geometry.map((p) => [p.lat, p.lon] as L.LatLngExpression);
+}
+
+function endpointIcon(label: string, color: string): L.DivIcon {
+  return L.divIcon({
+    className: 'canyon-map-marker',
+    html: `<div style="
+      background:${color};
+      color:#fff;
+      font:600 11px/1 Inter,system-ui,sans-serif;
+      padding:4px 8px;
+      border-radius:999px;
+      border:2px solid #fff;
+      box-shadow:0 1px 4px rgba(0,0,0,.35);
+      white-space:nowrap;
+    ">${label}</div>`,
+    iconSize: [52, 24],
+    iconAnchor: [26, 12],
+  });
+}
+
+function waypointIcon(index: number): L.DivIcon {
+  return L.divIcon({
+    className: 'canyon-map-marker',
+    html: `<div style="
+      width:22px;height:22px;border-radius:50%;
+      background:#f97316;color:#fff;
+      font:700 11px/22px Inter,system-ui,sans-serif;
+      text-align:center;
+      border:2px solid #fff;
+      box-shadow:0 1px 3px rgba(0,0,0,.35);
+    ">${index}</div>`,
+    iconSize: [22, 22],
+    iconAnchor: [11, 11],
+  });
 }
 
 /**
- * SVG path preview used when Google Maps is unavailable (no API key).
- * Renders the selected route's graph geometry with start/end markers.
+ * Interactive Leaflet map used in keyless mode.
+ * Shows all corridor options (ghost + selected), waypoints, and start/end.
  */
-const RoutePreview: React.FC<RoutePreviewProps> = ({ route, start, end }) => {
-  const geometry = route?.pathGeometry;
+const RoutePreview: React.FC<RoutePreviewProps> = ({
+  routeOptions = [],
+  selectedRouteIndex = null,
+  selectedRoute = null,
+  start = null,
+  end = null,
+  onSelectRoute,
+}) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const mapRef = useRef<L.Map | null>(null);
+  const layersRef = useRef<L.LayerGroup | null>(null);
+  const onSelectRef = useRef(onSelectRoute);
 
-  const view = useMemo(() => {
-    const points: Coordinates[] = [];
-    if (geometry && geometry.length > 0) points.push(...geometry);
-    if (start) points.push(start);
-    if (end) points.push(end);
-    return buildRoutePreviewView(points);
-  }, [geometry, start, end]);
+  useEffect(() => {
+    onSelectRef.current = onSelectRoute;
+  }, [onSelectRoute]);
 
-  if (!view) {
-    return (
-      <div className="flex items-center justify-center h-full bg-slate-100 p-8">
-        <div className="max-w-md text-center">
-          <div className="text-5xl mb-4">🗺️</div>
-          <h3 className="text-lg font-semibold text-gray-800 mb-2">Route preview</h3>
-          <p className="text-sm text-gray-600">
-            Find scenic routes to see the selected path drawn here. Add a
-            <code className="bg-gray-200 px-1 rounded mx-1">VITE_GOOGLE_MAPS_API_KEY</code>
-            for the interactive Google map.
-          </p>
-        </div>
-      </div>
-    );
-  }
+  const activeRoute =
+    selectedRoute ??
+    (selectedRouteIndex != null ? routeOptions[selectedRouteIndex] ?? null : null);
 
-  const { WIDTH, HEIGHT, project } = view;
-  const pathPoints = (geometry || []).map(project);
-  const pathD = pathPoints
-    .map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`)
-    .join(' ');
-  const startPt = start ? project(start) : pathPoints[0];
-  const endPt = end ? project(end) : pathPoints[pathPoints.length - 1];
-  const waypointPts = (route?.waypoints || [])
-    .filter(wp => wp.checked && wp.coordinates)
-    .map(wp => ({ ...project(wp.coordinates!), label: wp.location }));
+  // Create the map once.
+  useEffect(() => {
+    if (!containerRef.current || mapRef.current) return;
+
+    const map = L.map(containerRef.current, {
+      center: DEFAULT_CENTER,
+      zoom: 9,
+      zoomControl: true,
+      attributionControl: true,
+    });
+
+    const carto = L.tileLayer(CARTO_VOYAGER, {
+      attribution:
+        '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>',
+      subdomains: 'abcd',
+      maxZoom: 20,
+    });
+    carto.addTo(map);
+    carto.on('tileerror', () => {
+      if (!(map as L.Map & { __osmFallback?: boolean }).__osmFallback) {
+        (map as L.Map & { __osmFallback?: boolean }).__osmFallback = true;
+        L.tileLayer(OSM_FALLBACK, {
+          attribution:
+            '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+          maxZoom: 19,
+        }).addTo(map);
+      }
+    });
+
+    layersRef.current = L.layerGroup().addTo(map);
+    mapRef.current = map;
+
+    // Leaflet needs a size pass once the flex layout settles.
+    const resizeTimer = window.setTimeout(() => map.invalidateSize(), 50);
+
+    return () => {
+      window.clearTimeout(resizeTimer);
+      map.remove();
+      mapRef.current = null;
+      layersRef.current = null;
+    };
+  }, []);
+
+  // Draw routes / markers whenever selection or options change.
+  useEffect(() => {
+    const map = mapRef.current;
+    const layers = layersRef.current;
+    if (!map || !layers) return;
+
+    layers.clearLayers();
+    const bounds = L.latLngBounds([]);
+
+    const optionsToDraw =
+      routeOptions.length > 0
+        ? routeOptions
+        : activeRoute
+          ? [activeRoute]
+          : [];
+
+    optionsToDraw.forEach((option, index) => {
+      const isSelected =
+        selectedRouteIndex != null
+          ? index === selectedRouteIndex
+          : option === activeRoute;
+      const latlngs = toLatLngs(option.pathGeometry);
+      if (latlngs.length < 2) return;
+
+      latlngs.forEach((ll) => bounds.extend(ll));
+
+      const polyline = L.polyline(latlngs, {
+        color: isSelected ? SELECTED_COLOR : GHOST_COLOR,
+        weight: isSelected ? 6 : 4,
+        opacity: isSelected ? 0.95 : 0.4,
+        lineCap: 'round',
+        lineJoin: 'round',
+        interactive: !isSelected,
+        className: isSelected ? 'route-line-selected' : 'route-line-ghost',
+      });
+
+      if (!isSelected) {
+        polyline.on('click', () => onSelectRef.current?.(index));
+        polyline.bindTooltip(option.name, { sticky: true, direction: 'top' });
+      }
+
+      polyline.addTo(layers);
+
+      // Selected route on top for visibility.
+      if (isSelected) {
+        polyline.bringToFront();
+      }
+    });
+
+    if (activeRoute) {
+      activeRoute.waypoints
+        .filter((wp) => wp.checked && wp.coordinates)
+        .forEach((wp, i) => {
+          const { lat, lon } = wp.coordinates!;
+          bounds.extend([lat, lon]);
+          L.marker([lat, lon], { icon: waypointIcon(i + 1), title: wp.location }).addTo(layers);
+        });
+    }
+
+    if (start) {
+      bounds.extend([start.lat, start.lon]);
+      L.marker([start.lat, start.lon], {
+        icon: endpointIcon('START', '#2a9d8f'),
+        title: 'Start',
+      }).addTo(layers);
+    }
+    if (end) {
+      bounds.extend([end.lat, end.lon]);
+      L.marker([end.lat, end.lon], {
+        icon: endpointIcon('END', '#264653'),
+        title: 'End',
+      }).addTo(layers);
+    }
+
+    if (bounds.isValid()) {
+      map.fitBounds(bounds, { padding: [48, 48], maxZoom: 13 });
+    } else if (start) {
+      map.setView([start.lat, start.lon], 11);
+    }
+
+    window.setTimeout(() => map.invalidateSize(), 0);
+  }, [routeOptions, selectedRouteIndex, activeRoute, start, end]);
+
+  const empty = routeOptions.length === 0 && !activeRoute && !start && !end;
 
   return (
-    <div className="relative h-full w-full bg-slate-50">
-      <svg
-        viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
-        className="h-full w-full"
-        role="img"
-        aria-label={route ? `Preview of ${route.name}` : 'Route preview'}
-      >
-        <rect width={WIDTH} height={HEIGHT} fill="#f1f5f9" />
-        {Array.from({ length: 8 }).map((_, i) => (
-          <line
-            key={`h-${i}`}
-            x1={0}
-            y1={(HEIGHT / 8) * i}
-            x2={WIDTH}
-            y2={(HEIGHT / 8) * i}
-            stroke="#e2e8f0"
-            strokeWidth={1}
-          />
-        ))}
-        {Array.from({ length: 10 }).map((_, i) => (
-          <line
-            key={`v-${i}`}
-            x1={(WIDTH / 10) * i}
-            y1={0}
-            x2={(WIDTH / 10) * i}
-            y2={HEIGHT}
-            stroke="#e2e8f0"
-            strokeWidth={1}
-          />
-        ))}
+    <div className="relative h-full w-full bg-slate-100">
+      <div ref={containerRef} className="h-full w-full" data-testid="leaflet-map" />
 
-        {pathD && (
-          <path
-            d={pathD}
-            fill="none"
-            stroke="#e63946"
-            strokeWidth={4}
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            opacity={0.9}
-          />
-        )}
+      {empty && (
+        <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-8">
+          <div className="max-w-sm rounded-lg border border-slate-200 bg-white/95 px-5 py-4 text-center shadow-sm">
+            <h3 className="text-base font-semibold text-slate-800">Map preview</h3>
+            <p className="mt-1 text-sm text-slate-600">
+              Enter a start and end, then find scenic routes to compare corridors on the map.
+            </p>
+          </div>
+        </div>
+      )}
 
-        {waypointPts.map((wp, i) => (
-          <g key={i}>
-            <circle cx={wp.x} cy={wp.y} r={6} fill="#f97316" stroke="#fff" strokeWidth={2} />
-            <text
-              x={wp.x + 10}
-              y={wp.y + 4}
-              fontSize={11}
-              fill="#475569"
-              fontFamily="system-ui, sans-serif"
-            >
-              {i + 1}
-            </text>
-          </g>
-        ))}
-
-        {startPt && (
-          <g>
-            <circle cx={startPt.x} cy={startPt.y} r={9} fill="#2a9d8f" stroke="#fff" strokeWidth={2} />
-            <text x={startPt.x + 14} y={startPt.y + 5} fontSize={14} fill="#2a9d8f" fontFamily="system-ui, sans-serif" fontWeight={600}>
-              START
-            </text>
-          </g>
-        )}
-        {endPt && (
-          <g>
-            <circle cx={endPt.x} cy={endPt.y} r={9} fill="#264653" stroke="#fff" strokeWidth={2} />
-            <text x={endPt.x + 14} y={endPt.y + 5} fontSize={14} fill="#264653" fontFamily="system-ui, sans-serif" fontWeight={600}>
-              END
-            </text>
-          </g>
-        )}
-      </svg>
-
-      {route && (
-        <div className="absolute top-3 left-3 bg-white/90 backdrop-blur-sm border border-slate-200 rounded-md px-3 py-2 shadow-sm max-w-sm">
-          <div className="font-semibold text-sm text-slate-800">{route.name}</div>
-          <div className="text-xs text-slate-500 mt-0.5">
-            {route.distance !== undefined && `${route.distance.toFixed(0)} km`}
-            {route.duration !== undefined && ` · ${formatDuration(route.duration)}`}
-            {route.totalTwistiness !== undefined && ` · twistiness ${route.totalTwistiness.toFixed(1)}`}
+      {activeRoute && (
+        <div className="absolute top-3 left-3 z-[500] max-w-sm rounded-md border border-slate-200 bg-white/95 px-3 py-2 shadow-sm backdrop-blur-sm">
+          <div className="text-sm font-semibold text-slate-800">{activeRoute.name}</div>
+          <div className="mt-0.5 text-xs text-slate-500">
+            {formatRouteStats({
+              waypointCount: activeRoute.waypoints.filter((wp) => wp.checked).length,
+              distanceKm: activeRoute.distance,
+              durationMinutes: activeRoute.duration,
+            })}
           </div>
         </div>
       )}
     </div>
   );
 };
-
-function formatDuration(minutes: number): string {
-  const hours = Math.floor(minutes / 60);
-  const mins = Math.round(minutes % 60);
-  return hours > 0 ? `${hours}h ${mins}m` : `${mins}m`;
-}
 
 export default RoutePreview;

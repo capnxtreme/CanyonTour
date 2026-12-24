@@ -20,6 +20,8 @@ import {
   ScenicSpur,
 } from './scenicSpur';
 import { hasUndirectedRetrace } from './pathContiguity';
+import { normalizeRoadLabel, roadLabelDedupeKey } from '../roadNameNormalize';
+import { formatMiles } from '../formatRouteCopy';
 
 /**
  * Graph-based route generation:
@@ -224,12 +226,14 @@ export async function generateScenicRouteOptions(
     });
     const title = titles[i] ?? `Scenic option ${i + 1}`;
     const roadSummary = summarizeProminentRoads(path, 3).join(', ');
+    const distanceKm = path.totalLengthMeters / 1000;
+    const milesLabel = formatMiles(distanceKm) ?? `${distanceKm.toFixed(0)} mi`;
 
     const option: RouteOption = {
       name: title,
       strategy: 'scenic',
       description:
-        `${(path.totalLengthMeters / 1000).toFixed(0)} km of selected roads` +
+        `${milesLabel} of selected roads` +
         (roadSummary ? ` along ${roadSummary}` : '') +
         `, average twistiness ${path.averageTwistiness.toFixed(1)}.`,
       waypoints,
@@ -578,24 +582,30 @@ export function roadLabelFromTags(tags: Record<string, unknown> | undefined): st
   const name = typeof tags.name === 'string' ? tags.name.trim() : '';
   const ref = typeof tags.ref === 'string' ? tags.ref.trim() : '';
   // Prefer a concise ref when the official name is a long memorial title.
-  if (name.length > 40 && ref) return ref;
-  if (name) return name;
-  if (ref) return ref;
+  if (name.length > 40 && ref) return normalizeRoadLabel(ref);
+  if (name) return normalizeRoadLabel(name);
+  if (ref) return normalizeRoadLabel(ref);
   return null;
 }
 
-/** Top N roads on a path by length (named or ref'd only). */
+/** Top N roads on a path by length (named or ref'd only), with equivalent designations merged. */
 export function summarizeProminentRoads(path: GraphPath, limit: number = 3): string[] {
-  const mileage = new Map<string, number>();
+  const mileage = new Map<string, { label: string; meters: number }>();
   for (const edge of path.edges) {
     const label = roadLabelFromTags(edge.tags);
     if (!label) continue;
-    mileage.set(label, (mileage.get(label) ?? 0) + edge.lengthMeters);
+    const key = roadLabelDedupeKey(label);
+    const existing = mileage.get(key);
+    if (existing) {
+      existing.meters += edge.lengthMeters;
+    } else {
+      mileage.set(key, { label, meters: edge.lengthMeters });
+    }
   }
-  return [...mileage.entries()]
-    .sort((a, b) => b[1] - a[1])
+  return [...mileage.values()]
+    .sort((a, b) => b.meters - a.meters)
     .slice(0, limit)
-    .map(([name]) => name);
+    .map((entry) => entry.label);
 }
 
 /**
@@ -604,11 +614,17 @@ export function summarizeProminentRoads(path: GraphPath, limit: number = 3): str
  */
 export function deriveRouteOptionTitles(paths: GraphPath[]): string[] {
   const mileages = paths.map(path => {
-    const map = new Map<string, number>();
+    const map = new Map<string, { label: string; meters: number }>();
     for (const edge of path.edges) {
       const label = roadLabelFromTags(edge.tags);
       if (!label) continue;
-      map.set(label, (map.get(label) ?? 0) + edge.lengthMeters);
+      const key = roadLabelDedupeKey(label);
+      const existing = map.get(key);
+      if (existing) {
+        existing.meters += edge.lengthMeters;
+      } else {
+        map.set(key, { label, meters: edge.lengthMeters });
+      }
     }
     return map;
   });
@@ -617,12 +633,12 @@ export function deriveRouteOptionTitles(paths: GraphPath[]): string[] {
     const own = mileages[index];
     if (own.size === 0) return `Scenic option ${index + 1}`;
 
-    const scored = [...own.entries()].map(([label, meters]) => {
+    const scored = [...own.entries()].map(([key, { label, meters }]) => {
       let sharedElse = 0;
       let uniqueBonus = 0;
       for (let j = 0; j < mileages.length; j++) {
         if (j === index) continue;
-        const other = mileages[j].get(label) ?? 0;
+        const other = mileages[j].get(key)?.meters ?? 0;
         sharedElse += other;
         if (other < meters * 0.35) uniqueBonus += meters;
       }

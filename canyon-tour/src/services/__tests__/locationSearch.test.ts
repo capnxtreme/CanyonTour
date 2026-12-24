@@ -90,7 +90,7 @@ describe('searchLocations', () => {
     expect(photonUrl).toContain('lon=-116.96');
 
     expect(results).toHaveLength(1);
-    expect(results[0].label).toContain("Hooley's Public House");
+    expect(results[0].label).toBe("Hooley's Public House, El Cajon, CA");
     expect(results[0].lat).toBeCloseTo(32.7435);
     expect(results[0].lon).toBeCloseTo(-116.9355);
   });

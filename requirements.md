@@ -113,6 +113,14 @@ Requirements that drive the graph router and share-URL pins:
    (approach / spur mouths) are kept. Retained pins remain a subset of
    junction-cleared placements (≥200 m). Name-free: topology and OSM
    metadata only.
+6d. **Destination-spur far-entrance lock**: when the scenic path approaches
+   a destination spur via its far junction (`entranceNodeId`), place a
+   junction-cleared (≥200 m) pin on the through-road approach just before
+   that entrance (or, failing that, on the first third of the spur past the
+   entrance — never the destination half). Mark it protected so pruning
+   cannot drop it. A pin only on the destination half of the spur is not
+   enough: an external router can approach that pin from the near side and
+   U-turn back, skipping the far-junction approach.
 7. **No retracing / contiguous routes**: Dijkstra never revisits a node within
    a single search. Across concatenated corridor-completion legs, out-and-back
    spurs (reversed undirected edges on the same road) are stripped, and canyon-

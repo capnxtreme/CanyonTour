@@ -1,4 +1,11 @@
-import { edgeCost, findBestPath, findFastestPath, CORE_SCENIC_PROFILE } from './graphRouter';
+import {
+  edgeCost,
+  findBestPath,
+  findFastestPath,
+  CORE_SCENIC_PROFILE,
+  pathUsesMotorwayEdges,
+  scenicPathAvoidsHighways,
+} from './graphRouter';
 import { buildRoadGraph, GraphEdge } from './roadGraph';
 import { buildScenicWithHighwayBypass, NODE_A_ID, NODE_B_ID } from '../../testUtils/syntheticOsm';
 
@@ -134,5 +141,19 @@ describe('findFastestPath', () => {
     const graph = buildRoadGraph(buildScenicWithHighwayBypass());
     const scenic = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
     expect(scenic.edges.every(e => e.tags.name === 'Canyon Road')).toBe(true);
+  });
+});
+
+describe('scenicPathAvoidsHighways / pathUsesMotorwayEdges', () => {
+  test('pure canyon path keeps avoid=highways; motorway path omits it', () => {
+    const graph = buildRoadGraph(buildScenicWithHighwayBypass());
+    const scenic = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
+    const motorway = findFastestPath(graph, NODE_A_ID, NODE_B_ID)!;
+
+    expect(pathUsesMotorwayEdges(scenic)).toBe(false);
+    expect(scenicPathAvoidsHighways(scenic)).toBe(true);
+
+    expect(pathUsesMotorwayEdges(motorway)).toBe(true);
+    expect(scenicPathAvoidsHighways(motorway)).toBe(false);
   });
 });

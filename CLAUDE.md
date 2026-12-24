@@ -57,8 +57,9 @@ The app's main feature is a topology-based routing engine over OSM data:
 
 - **`roadGraph.ts`** - Builds a road graph from raw Overpass data. Ways are
   split into edges at shared junction nodes (topology, not street names).
-  Hard exclusions (unpaved, <2 lanes, tracks, private access) never enter
-  the graph. Each edge carries geometry, length, twistiness, and OSM tags.
+  Hard exclusions (unpaved surfaces, tracktype, <2 lanes, tracks, restricted
+  access / motor_vehicle) never enter the graph. Rough smoothness is a soft
+  cost penalty. Each edge carries geometry, length, twistiness, and OSM tags.
 - **`graphRouter.ts`** - Dijkstra shortest-cost path with the unified scenic
   edge costs: desirable edges (twisty, secondary, 2-lane, 45-65 mph) cost less
   than their physical length; undesirable ones cost more. Because Dijkstra
@@ -71,6 +72,8 @@ The app's main feature is a topology-based routing engine over OSM data:
   densifies long canyon runs, locks the far entrance of a destination spur
   (protected from pruning so Google cannot near-side U-turn), then backward-
   prunes redundant mid-corridor pins, and fetches real directions per option.
+  `avoid=highways` is per-option: on when the scenic path uses no motorway
+  edges; off when the path uses a motorway bridge between canyon corridors.
 - **`geoUtils.ts`** - Geographic calculations and utilities
 - **`routeAnalysis.ts`** - Validates Google-returned geometry for
   out-and-back patterns (Google can still deviate between pins)

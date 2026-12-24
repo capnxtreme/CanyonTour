@@ -9,6 +9,7 @@ import {
   GraphPath,
   CORE_SCENIC_PROFILE,
   RouteProfile,
+  scenicPathAvoidsHighways,
 } from './graphRouter';
 import { calculateDistance, getStrategicRoutingDescription } from './geoUtils';
 import { getDirections, DirectionsOptions } from '../../services/googleMapsService';
@@ -205,6 +206,10 @@ export async function generateScenicRouteOptions(
 
   for (let i = 0; i < keptPaths.length; i++) {
     const path = keptPaths[i];
+    // Paths that use a motorway bridge omit avoid=highways so Google (and our
+    // divergence check) may follow that short freeway link; pure canyon paths
+    // keep avoid=highways so arterials cannot skip Lyons / Sunrise.
+    const avoidHighways = scenicPathAvoidsHighways(path);
     const waypoints = pathToWaypoints(
       path,
       profile,
@@ -213,7 +218,10 @@ export async function generateScenicRouteOptions(
       keptPaths.slice(0, i)
     );
     const waypointCoords = waypoints.map(wp => wp.coordinates!);
-    const directions = await getDirections(start, end, waypointCoords, directionsOptions);
+    const directions = await getDirections(start, end, waypointCoords, {
+      ...directionsOptions,
+      avoidHighways,
+    });
     const title = titles[i] ?? `Scenic option ${i + 1}`;
     const roadSummary = summarizeProminentRoads(path, 3).join(', ');
 
@@ -227,6 +235,7 @@ export async function generateScenicRouteOptions(
       waypoints,
       totalTwistiness: path.averageTwistiness,
       pathGeometry: pathToPolyline(path).map(({ point }) => point),
+      avoidHighways,
     };
 
     if (directions) {
@@ -704,7 +713,8 @@ interface SkippedStretch {
  *    versus earlier options with a protected junction-cleared pin (Google
  *    otherwise snaps back to the previous option's faster corridor).
  * 9. Backward-prune any non-protected mid-corridor pin whose neighbors
- *    already lock the corridor (fastest avoid=highways follows scenic).
+ *    already lock the corridor (fastest path under the same avoidHighways
+ *    mode as the share URL still follows scenic).
  */
 export function pathToWaypoints(
   path: GraphPath,
@@ -727,8 +737,11 @@ export function pathToWaypoints(
   const totalLength = cumulative[cumulative.length - 1];
   if (totalLength === 0) return [];
 
-  // All options share the unified scenic taste — share links always avoid highways.
-  const avoidHighways = true;
+  // Match the share-URL avoid=highways flag: pure canyon paths keep
+  // avoidHighways so pins fight CA-94-style shortcuts; motorway-bridge paths
+  // open freeways in the divergence check so Google is not forced onto a
+  // rough frontage that parallels a short I-8 hop.
+  const avoidHighways = scenicPathAvoidsHighways(path);
 
   const edgeRanges = buildEdgeDistanceRanges(path, polyline, cumulative);
   const junctions = collectJunctionCoordinates(graph);

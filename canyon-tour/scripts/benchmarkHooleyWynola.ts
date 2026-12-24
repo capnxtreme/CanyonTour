@@ -18,6 +18,7 @@ import {
   pathOverlapFraction,
   CORE_SCENIC_PROFILE,
   GraphPath,
+  scenicPathAvoidsHighways,
 } from '../src/utils/routing/graphRouter';
 import {
   deriveRouteOptionTitles,
@@ -334,7 +335,21 @@ async function main() {
       )
     );
 
-    const url = buildGoogleMapsUrl(START, END, pins.map(p => p.coordinates!), true);
+    const avoidHighways = scenicPathAvoidsHighways(path);
+    const motorKm =
+      path.edges
+        .filter(e => e.highway === 'motorway' || e.highway === 'motorway_link')
+        .reduce((s, e) => s + e.lengthMeters, 0) / 1000;
+    console.log(
+      `  Motorway edges: ${motorKm.toFixed(2)} km; avoidHighways=${avoidHighways}`
+    );
+
+    const url = buildGoogleMapsUrl(
+      START,
+      END,
+      pins.map(p => p.coordinates!),
+      avoidHighways
+    );
     console.log(`  Google Maps Universal URL (${pins.length} intermediates):\n  ${url}`);
     const urlParams = new URL(url).searchParams;
     console.log(

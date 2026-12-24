@@ -33,12 +33,18 @@ export interface RouteProfile {
   twoLaneMultiplier: number;
 }
 
-/** Freeway classes — available for travel-time routing, priced out of scenic. */
+/**
+ * Freeway classes — available for travel-time routing and for short scenic
+ * "bridge" hops between distinct canyon corridors. Multipliers stay high
+ * enough that a long I-8 / CA-94 run still loses to twisty secondaries
+ * (Lyons Valley), but low enough that a few kilometres of motorway can beat
+ * a rough / tracktype-excluded frontage connector.
+ */
 const FREEWAY_SCENIC_COST = {
-  motorway: 12,
-  trunk: 9,
-  motorway_link: 10,
-  trunk_link: 8,
+  motorway: 4.5,
+  trunk: 3.8,
+  motorway_link: 4.0,
+  trunk_link: 3.5,
 };
 
 /**
@@ -141,8 +147,11 @@ export function edgeCost(edge: GraphEdge, profile: RouteProfile, edgePenalties?:
     multiplier *= profile.twoLaneMultiplier;
   }
 
-  // Soft suitability penalties (rough surface, tight width restrictions).
-  multiplier += edge.penalty * 0.1;
+  // Soft suitability penalties (rough smoothness, tight width). Multiplicative
+  // so smoothness=bad (~1.8) roughly triples edge cost vs a clean peer.
+  if (edge.penalty > 0) {
+    multiplier *= 1 + edge.penalty;
+  }
 
   // Discourage mild-twist residential parallels that leave a primary and
   // return. High-twist residential is rare; destination spurs are
@@ -324,6 +333,23 @@ export function findBestPath(
 }
 
 const FREEWAY_HIGHWAYS = new Set(['motorway', 'trunk', 'motorway_link', 'trunk_link']);
+
+/** True when the scenic path itself uses motorway / motorway_link edges. */
+export function pathUsesMotorwayEdges(path: GraphPath): boolean {
+  return path.edges.some(
+    edge => edge.highway === 'motorway' || edge.highway === 'motorway_link'
+  );
+}
+
+/**
+ * Google Maps `avoid=highways` (and the matching pin divergence mode) should
+ * stay on when the scenic path never touches a motorway. When the path uses a
+ * short motorway bridge between canyons, omit avoid=highways so Google can
+ * follow that bridge.
+ */
+export function scenicPathAvoidsHighways(path: GraphPath): boolean {
+  return !pathUsesMotorwayEdges(path);
+}
 
 export interface FastestPathOptions {
   /**

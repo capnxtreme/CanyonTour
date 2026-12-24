@@ -13,7 +13,10 @@ import {
   findFastestPath,
   pathOverlapFraction,
   CORE_SCENIC_PROFILE,
+  pathUsesMotorwayEdges,
+  scenicPathAvoidsHighways,
 } from './graphRouter';
+import { buildGoogleMapsDirUrl } from '../googleMapsUrl';
 import {
   findDestinationScenicSpur,
   findScenicPathWithCorridorCompletion,
@@ -83,6 +86,22 @@ describe('generateScenicRouteOptions', () => {
         expect(wp.checked).toBe(true);
       });
     });
+  });
+
+  test('pure canyon options set avoidHighways and emit avoid=highways in the Maps URL', async () => {
+    const options = await generateScenicRouteOptions(buildSyntheticNetwork(), start, end);
+    expect(options.length).toBeGreaterThan(0);
+    for (const option of options) {
+      expect(option.avoidHighways).toBe(true);
+      const url = buildGoogleMapsDirUrl({
+        origin: `${start.lat},${start.lon}`,
+        destination: `${end.lat},${end.lon}`,
+        waypoints: option.waypoints.map(wp => wp.coordinates!),
+        travelmode: 'driving',
+        avoidHighways: option.avoidHighways,
+      });
+      expect(url).toContain('avoid=highways');
+    }
   });
 
   test('is deterministic', async () => {
@@ -297,6 +316,29 @@ describe('pathToWaypoints (fastest-path divergence anchoring)', () => {
 
     const waypoints = pathToWaypoints(path, profile, graph);
     expect(waypoints).toEqual([]);
+  });
+
+  test('motorway-bridge paths omit avoid=highways for divergence and Maps URLs', () => {
+    const osm = buildScenicWithHighwayBypass();
+    const graph = buildRoadGraph(osm);
+    // Simulate a scenic option that hops a motorway bridge (path uses motorway edges).
+    const bridgePath = findFastestPath(graph, NODE_A_ID, NODE_B_ID)!;
+    expect(pathUsesMotorwayEdges(bridgePath)).toBe(true);
+    expect(scenicPathAvoidsHighways(bridgePath)).toBe(false);
+
+    // With avoidHighways=false, fastest already matches the motorway path → no pins.
+    const waypoints = pathToWaypoints(bridgePath, CORE_SCENIC_PROFILE, graph);
+    expect(waypoints).toEqual([]);
+
+    const url = buildGoogleMapsDirUrl({
+      origin: '32.75,-117.0',
+      destination: '32.75,-116.7',
+      waypoints: [],
+      travelmode: 'driving',
+      avoidHighways: scenicPathAvoidsHighways(bridgePath),
+    });
+    expect(url).not.toContain('avoid=highways');
+    expect(url).not.toContain('avoid=');
   });
 
   test('places its waypoint mid-canyon against the non-freeway shortcut', () => {

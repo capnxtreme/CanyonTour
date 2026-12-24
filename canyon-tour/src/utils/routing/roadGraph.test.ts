@@ -44,7 +44,7 @@ describe('buildRoadGraph', () => {
     });
   });
 
-  test('excludes unpaved roads and roads with fewer than 2 lanes from the graph', () => {
+  test('excludes unpaved, tracktype, restricted-access, and <2-lane roads from the graph', () => {
     const someNodes = lyonsData.elements.find(e => e.type === 'way').nodes;
     const augmented = {
       elements: [
@@ -52,12 +52,58 @@ describe('buildRoadGraph', () => {
         { type: 'way', id: 999901, nodes: someNodes, tags: { highway: 'secondary', surface: 'dirt' } },
         { type: 'way', id: 999902, nodes: someNodes, tags: { highway: 'secondary', surface: 'asphalt', lanes: '1' } },
         { type: 'way', id: 999903, nodes: someNodes, tags: { highway: 'track' } },
+        {
+          type: 'way',
+          id: 999904,
+          nodes: someNodes,
+          tags: { highway: 'unclassified', surface: 'gravel', lanes: '2' },
+        },
+        {
+          type: 'way',
+          id: 999905,
+          nodes: someNodes,
+          tags: {
+            highway: 'unclassified',
+            surface: 'asphalt',
+            tracktype: 'grade1',
+            lanes: '2',
+          },
+        },
+        {
+          type: 'way',
+          id: 999906,
+          nodes: someNodes,
+          tags: { highway: 'secondary', surface: 'asphalt', lanes: '2', access: 'private' },
+        },
+        {
+          type: 'way',
+          id: 999907,
+          nodes: someNodes,
+          tags: {
+            highway: 'secondary',
+            surface: 'asphalt',
+            lanes: '2',
+            access: 'forestry',
+          },
+        },
+        {
+          type: 'way',
+          id: 999908,
+          nodes: someNodes,
+          tags: {
+            highway: 'secondary',
+            surface: 'asphalt',
+            lanes: '2',
+            motor_vehicle: 'permit',
+          },
+        },
       ],
     };
 
     const graph = buildRoadGraph(augmented);
+    const excludedIds = [999901, 999902, 999903, 999904, 999905, 999906, 999907, 999908];
     graph.edges.forEach(edge => {
-      expect([999901, 999902, 999903]).not.toContain(edge.wayId);
+      expect(excludedIds).not.toContain(edge.wayId);
     });
   });
 

@@ -72,10 +72,20 @@ Gold-standard San Diego corridor used for tuning: Hooley's Public House
 CA-79 → Julian → CA-78 → Wynola Rd.
 
 Requirements that drive the graph router and share-URL pins:
-1. **Paved-only / no-dirt**: hard-exclude unpaved surfaces and `<2` lanes from
-   the road graph (OSM metadata only — never street names).
+1. **Paved-only / no-dirt / no-restricted**: hard-exclude from the road graph
+   (OSM metadata only — never street names):
+   - unpaved / non-paved `surface` values (dirt, gravel, compacted, cobblestone, …)
+   - any `tracktype` tag (USFS / forest-road style, even when surface=asphalt)
+   - `highway=track` and non-public `access` / `motor_vehicle` (private, forestry,
+     permit, destination, …)
+   - roads with `<2` lanes (freeway classes exempt for ramps)
+   Rough `smoothness` (`intermediate` mild; `bad` and worse strong) is a **cost
+   penalty**, not a hard exclude (`impassable` is excluded).
 2. **Prefer canyon classes**: secondary / tertiary / unclassified with high
    geometry-derived twistiness; 2-lane and 45–65 mph get soft cost discounts.
+   Motorways stay in the graph with a calibrated scenic cost so a **short**
+   freeway bridge between two canyon corridors can beat a rough frontage, while
+   a long I-8 / CA-94 run still loses to Lyons Valley–class secondaries.
 3. **Wide Overpass bbox**: scenic padding must cover bowed mountain corridors
    off the start→end chord (not just a tight chord buffer).
 4. **Google Maps pin budget**: at most **9** intermediate waypoints in the
@@ -85,11 +95,12 @@ Requirements that drive the graph router and share-URL pins:
    fewer than 9 — including zero — when Google would already stay on-route.
 5. **Universal share URLs**: emit official Google Maps Directions Universal
    URLs (`https://www.google.com/maps/dir/?api=1&origin=…&destination=…&waypoints=…&travelmode=driving`).
-   Every option from the unified scenic algorithm includes `avoid=highways`
-   (optionally `tolls` from user preference). With `avoid=highways` on the
-   share link, the fastest-path divergence check also skips motorway/trunk
-   edges so pins only fight non-freeway shortcuts (e.g. CA-94 / CA-78
-   skipping Lyons or Wynola).
+   `avoid=highways` is **conditional per option**: when the scenic `GraphPath`
+   uses zero `motorway` / `motorway_link` edges, keep `avoid=highways` (and the
+   matching pin-divergence mode) so pins fight non-freeway shortcuts (CA-94 /
+   CA-78 skipping Lyons or Wynola). When the path uses a motorway bridge,
+   omit `avoid=highways` and run divergence with freeways open so Google can
+   follow that short hop. Toll avoidance still follows the preferences panel.
 5b. **Unified scenic options (not personality profiles)**: one core scenic
    cost profile generates Option 1. Up to two more corridor-diverse options
    are produced by soft-penalizing *interior* edges of earlier winners

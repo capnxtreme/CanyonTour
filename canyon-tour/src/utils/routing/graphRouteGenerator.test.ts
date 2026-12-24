@@ -56,6 +56,20 @@ const start: Coordinates = { lat: 32.7, lon: -116.9 }; // node A
 const end: Coordinates = { lat: 32.7, lon: -116.8 };   // node B
 
 describe('generateScenicRouteOptions', () => {
+  test('reports staged progress callbacks in order', async () => {
+    const stages: string[] = [];
+    await generateScenicRouteOptions(buildSyntheticNetwork(), start, end, {
+      onProgress: stage => stages.push(stage),
+      skipDirections: true,
+    });
+    expect(stages).toEqual([
+      'Building road graph…',
+      'Finding canyon routes…',
+      'Locking Google Maps pins…',
+    ]);
+    expect(getDirectionsMock).not.toHaveBeenCalled();
+  });
+
   test('produces the optimal scenic option on a two-road network', async () => {
     const options = await generateScenicRouteOptions(buildSyntheticNetwork(), start, end);
 

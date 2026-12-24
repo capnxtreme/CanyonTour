@@ -1,11 +1,19 @@
 import { Coordinates } from '../../types';
-import { getEnhancedRouteBoundingBoxFromCoords } from '../googleMapsService';
+import {
+  buildRotatedCorridorPolygon,
+  corridorCacheKey,
+} from './corridorPolygon';
+import {
+  clearOsmCorridorIdbCache,
+  readOsmCorridorCache,
+  writeOsmCorridorCache,
+} from './osmCache';
 
 interface OsmData {
   elements: any[];
 }
 
-/** Arterials + links queried across the full scenic bounding box (no residential). */
+/** Arterials + links queried across the scenic corridor (no residential). */
 const ARTERIAL_HIGHWAY_REGEX =
   '^(motorway|trunk|primary|secondary|tertiary|unclassified|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link)$';
 
@@ -26,32 +34,36 @@ export const OVERPASS_ENDPOINTS = [
   'https://overpass.kumi.systems/api/interpreter',
 ] as const;
 
-/** Per-attempt AbortController budget (ms). Server `[timeout:]` is slightly lower. */
-export const OVERPASS_ATTEMPT_TIMEOUT_MS = 28_000;
+/**
+ * Per-attempt AbortController budget (ms). Kept above the Overpass server
+ * `[timeout:]` so a slow download of an in-flight response is not aborted
+ * mid-body on hotel/travel wifi.
+ */
+export const OVERPASS_ATTEMPT_TIMEOUT_MS = 60_000;
 
-const SERVER_TIMEOUT_SECONDS = 25;
+/** Server-side Overpass query budget (seconds). */
+const SERVER_TIMEOUT_SECONDS = 45;
 
-const CACHE_COORD_DECIMALS = 3;
-const MAX_CACHE_ENTRIES = 12;
+const MAX_MEMORY_CACHE_ENTRIES = 12;
 
 type CacheEntry = { data: OsmData; fetchedAt: number };
 
 /**
  * Builds a scenic-corridor Overpass query:
- * - arterials across the wide scenic bbox
+ * - arterials inside a rotated corridor polygon along start→end
  * - residential only within RESIDENTIAL_AROUND_METERS of start/end
  * - slim `out body; >; out skel qt;` geometry (keeps way tags + node lat/lon)
  */
 export function buildScenicOverpassQuery(
-  bboxString: string,
   startCoords: Coordinates,
-  endCoords: Coordinates
+  endCoords: Coordinates,
+  corridor = buildRotatedCorridorPolygon(startCoords, endCoords)
 ): string {
-  // Fetch paved arterials in the bounding box by OSM metadata only (no street
-  // names). Unnamed rural roads are often the best scenic roads.
+  // Fetch paved arterials in the rotated corridor by OSM metadata only (no
+  // street names). Unnamed rural roads are often the best scenic roads.
   // Include motorway/trunk so the travel-time ("fastest") graph can see real
   // freeways; scenic profiles price them out of the chosen canyon drive.
-  // Residential is intentionally omitted from the wide bbox — urban San Diego
+  // Residential is intentionally omitted from the corridor — urban San Diego
   // County cul-de-sacs otherwise dominate a 30–50+ MB payload — and re-added
   // only near start/end so suburban addresses still connect to the graph.
   // Surface + tracktype filters are defense-in-depth; roadSuitability also
@@ -63,7 +75,7 @@ export function buildScenicOverpassQuery(
 (
   way["highway"~"${ARTERIAL_HIGHWAY_REGEX}"]
      ${pavedFilters}
-     (${bboxString});
+     (${corridor.overpassPolyFilter});
   way["highway"="residential"]
      ${pavedFilters}
      (around:${RESIDENTIAL_AROUND_METERS},${startCoords.lat},${startCoords.lon});
@@ -76,25 +88,6 @@ out body;
 out skel qt;`;
 }
 
-function roundCoord(value: number): number {
-  const factor = 10 ** CACHE_COORD_DECIMALS;
-  return Math.round(value * factor) / factor;
-}
-
-function cacheKey(
-  bboxString: string,
-  startCoords: Coordinates,
-  endCoords: Coordinates
-): string {
-  const [minLat, minLon, maxLat, maxLon] = bboxString.split(',').map(Number);
-  const bboxRounded = [minLat, minLon, maxLat, maxLon].map(roundCoord).join(',');
-  return [
-    bboxRounded,
-    `${roundCoord(startCoords.lat)},${roundCoord(startCoords.lon)}`,
-    `${roundCoord(endCoords.lat)},${roundCoord(endCoords.lon)}`,
-  ].join('|');
-}
-
 const roadDataCache = new Map<string, CacheEntry>();
 
 /** Clears the in-memory Overpass response cache (tests + live benchmarks). */
@@ -102,8 +95,14 @@ export function clearOsmRoadCache(): void {
   roadDataCache.clear();
 }
 
-function rememberCache(key: string, data: OsmData): void {
-  if (roadDataCache.size >= MAX_CACHE_ENTRIES) {
+/** Clears in-memory + IndexedDB corridor caches. */
+export async function clearAllOsmCaches(): Promise<void> {
+  clearOsmRoadCache();
+  await clearOsmCorridorIdbCache();
+}
+
+function rememberMemoryCache(key: string, data: OsmData): void {
+  if (roadDataCache.size >= MAX_MEMORY_CACHE_ENTRIES) {
     const oldest = roadDataCache.keys().next().value;
     if (oldest !== undefined) roadDataCache.delete(oldest);
   }
@@ -116,28 +115,47 @@ function isRetryableStatus(status: number): boolean {
 
 class OsmClient {
   async fetchRoadData(startCoords: Coordinates, endCoords: Coordinates): Promise<OsmData | null> {
-    const bboxString = await getEnhancedRouteBoundingBoxFromCoords(startCoords, endCoords);
-    if (!bboxString) {
-      console.log('  - ❌ Could not calculate a valid bounding box. Aborting.');
+    let corridor;
+    try {
+      corridor = buildRotatedCorridorPolygon(startCoords, endCoords);
+    } catch (error) {
+      console.log('  - ❌ Could not build corridor polygon. Aborting.', error);
       return null;
     }
 
-    const key = cacheKey(bboxString, startCoords, endCoords);
-    const cached = roadDataCache.get(key);
-    if (cached) {
+    const key = corridorCacheKey(startCoords, endCoords);
+    const memHit = roadDataCache.get(key);
+    if (memHit) {
       console.log(
-        `  - ✅ Overpass cache hit (${cached.data.elements?.length || 0} elements, ` +
-          `age ${Math.round((Date.now() - cached.fetchedAt) / 1000)}s).`
+        `  - ✅ Overpass memory cache hit (${memHit.data.elements?.length || 0} elements, ` +
+          `age ${Math.round((Date.now() - memHit.fetchedAt) / 1000)}s).`
       );
-      return cached.data;
+      return memHit.data;
     }
 
-    const overpassQuery = buildScenicOverpassQuery(bboxString, startCoords, endCoords);
-    console.log('  - Executing Overpass query (scoped residential + slim output)...');
+    const idbHit = await readOsmCorridorCache(startCoords, endCoords);
+    if (idbHit && Array.isArray(idbHit.elements) && idbHit.elements.length > 0) {
+      console.log(
+        `  - ✅ Overpass IndexedDB cache hit (${idbHit.elements.length} elements).`
+      );
+      const data = idbHit as OsmData;
+      rememberMemoryCache(key, data);
+      return data;
+    }
+
+    console.log(
+      `  - Corridor half-width ${(corridor.halfWidthMeters / 1000).toFixed(1)} km ` +
+        `(chord ${(corridor.chordMeters / 1000).toFixed(1)} km); ` +
+        `poly=${corridor.overpassPolyFilter.slice(0, 60)}…`
+    );
+
+    const overpassQuery = buildScenicOverpassQuery(startCoords, endCoords, corridor);
+    console.log('  - Executing Overpass query (rotated corridor + scoped residential)...');
 
     const data = await this.executeQuery(overpassQuery);
     if (data) {
-      rememberCache(key, data);
+      rememberMemoryCache(key, data);
+      void writeOsmCorridorCache(startCoords, endCoords, data);
     }
     return data;
   }

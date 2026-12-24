@@ -8,7 +8,7 @@ import SavedRoutesPanel from './components/SavedRoutesPanel';
 import { Route, RouteOption, Coordinates } from './types';
 import { geocodeLocation } from './services/googleMapsService';
 import { fetchOsmRoadData } from './services/osm';
-import { generateScenicRouteOptions } from './utils/routingUtils';
+import { runScenicRouting } from './utils/routingUtils';
 import { Logger } from './utils/logger';
 import { buildGoogleMapsDirUrl } from './utils/googleMapsUrl';
 import { SavedRoute, getSavedRoutes, saveRoute, deleteSavedRoute, renameSavedRoute } from './utils/savedRoutes';
@@ -107,16 +107,16 @@ function App() {
       setStartCoords(resolvedStart);
       setEndCoords(resolvedEnd);
 
-      setLoadingStatus('Fetching roads…');
+      setLoadingStatus('Fetching road network…');
       const roadData = await fetchOsmRoadData(resolvedStart, resolvedEnd);
 
       if (!roadData) {
         setStatusMessage({ type: 'error', text: 'Could not load road data for this area. The OpenStreetMap service may be busy — try again in a minute.' });
       } else {
-        setLoadingStatus('Building routes…');
-        const options = await generateScenicRouteOptions(roadData, resolvedStart, resolvedEnd, {
+        const options = await runScenicRouting(roadData, resolvedStart, resolvedEnd, {
           avoidHighways: true,
           avoidTolls: true,
+          onProgress: stage => setLoadingStatus(stage),
         });
         Logger.success(`Generated ${options.length} route options`);
         if (options.length === 0) {

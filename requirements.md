@@ -111,18 +111,29 @@ Requirements that drive the graph router and share-URL pins:
    Motorways stay in the graph with a calibrated scenic cost so a **short**
    freeway bridge between two canyon corridors can beat a rough frontage, while
    a long I-8 / CA-94 run still loses to Lyons Valley–class secondaries.
-3. **Wide Overpass bbox**: scenic padding must cover bowed mountain corridors
-   off the start→end chord (not just a tight chord buffer).
-3b. **Scoped Overpass fetch (responsive UI)**: across the scenic bbox, query
-   only arterials + links (`motorway|trunk|primary|secondary|tertiary|
+3. **Rotated Overpass corridor polygon**: arterials are fetched inside a
+   rotated rectangle oriented along the start→end chord (not an axis-aligned
+   county-scale bbox). Half-width is a fraction of chord length (clamped
+   ~15–34 km) so bowed canyon corridors (Lyons Valley, Sunrise Hwy) stay
+   inside while downtown San Diego / Chula Vista / Escondido / coast stay
+   out. End-caps extend past Start (~6 km) and End (~12.5 km) for canyon
+   mouths and destination spurs.
+3b. **Scoped Overpass fetch (responsive UI)**: inside the corridor polygon,
+   query only arterials + links (`motorway|trunk|primary|secondary|tertiary|
    unclassified` and their `_link` classes) with unpaved/tracktype exclusions.
    Fetch `highway=residential` **only** within ~2.5 km of start and end so
    suburban addresses connect without downloading every urban cul-de-sac in
-   the county. Use slim Overpass output (`out body; >; out skel qt;`), an
-   ~28s AbortController per attempt, failover across ≥2 public Overpass
-   mirrors on 429/504/timeout/network errors, and a small in-memory cache
-   keyed by rounded bbox/endpoints. If every mirror fails, the UI must show
-   a clear error (not spin forever).
+   the county. Use slim Overpass output (`out body; >; out skel qt;`), a
+   **60s** AbortController per attempt (server `[timeout:45]`), failover
+   across ≥2 public Overpass mirrors on 429/504/timeout/network/empty errors,
+   an in-memory cache, and a persistent IndexedDB cache (7-day TTL, max ~10
+   corridors, graceful no-op when `indexedDB` is unavailable). If every
+   mirror fails, the UI must show a clear error (not spin forever).
+3c. **Non-blocking route generation**: `buildRoadGraph` + scenic option
+   generation run in a Vite module Web Worker when available (main-thread
+   fallback in tests/Node). The UI reports staged progress:
+   `Fetching road network…` → `Building road graph…` →
+   `Finding canyon routes…` → `Locking Google Maps pins…`.
 4. **Google Maps pin budget**: at most **9** intermediate waypoints in the
    share URL. Place pins via **iterative fastest-path divergence anchoring**:
    only add a mid-segment pin where a travel-time shortest path on the OSM

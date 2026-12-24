@@ -50,7 +50,7 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
         <div className="flex items-center space-x-3 py-4">
           <div className="h-6 w-6 animate-spin rounded-full border-b-2 border-sky-600" />
           <div className="font-medium text-sky-700">
-            {loadingStatus || 'Finding twisty canyon corridors…'}
+            {loadingStatus || 'Finding canyon routes…'}
           </div>
         </div>
       ) : (

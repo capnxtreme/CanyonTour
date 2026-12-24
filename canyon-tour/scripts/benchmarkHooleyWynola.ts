@@ -10,8 +10,8 @@
  */
 
 import { existsSync, readFileSync, writeFileSync } from 'fs';
-import { clearOsmRoadCache, osmClient } from '../src/services/osm/osmClient';
-import { getEnhancedRouteBoundingBoxFromCoords } from '../src/services/googleMapsService';
+import { clearAllOsmCaches, osmClient } from '../src/services/osm/osmClient';
+import { buildRotatedCorridorPolygon } from '../src/services/osm/corridorPolygon';
 import { buildRoadGraph, snapEndpointsToSharedComponent } from '../src/utils/routing/roadGraph';
 import {
   findFastestPath,
@@ -148,11 +148,15 @@ async function verifyWithOsrm(
 }
 
 async function main() {
-  const bbox = await getEnhancedRouteBoundingBoxFromCoords(START, END);
-  console.log('BBox:', bbox);
-  console.log(`Direct distance: ${(calculateDistance(START, END) / 1000).toFixed(1)} km`);
+  const corridor = buildRotatedCorridorPolygon(START, END);
+  console.log('Corridor poly:', corridor.overpassPolyFilter);
+  console.log(
+    `Direct distance: ${(calculateDistance(START, END) / 1000).toFixed(1)} km; ` +
+      `half-width ${(corridor.halfWidthMeters / 1000).toFixed(1)} km`
+  );
 
   let osmData: { elements: any[] };
+  let liveFetchMs: number | null = null;
   if (existsSync(CACHE) && process.env.FORCE_LIVE !== '1') {
     console.log('Loading cached OSM from', CACHE);
     osmData = JSON.parse(readFileSync(CACHE, 'utf8'));
@@ -160,24 +164,32 @@ async function main() {
     if (existsSync(CACHE) && process.env.FORCE_LIVE === '1') {
       console.log('FORCE_LIVE=1 — ignoring file cache at', CACHE);
     }
-    clearOsmRoadCache();
+    await clearAllOsmCaches();
     const fetchStarted = Date.now();
     const fetched = await osmClient.fetchRoadData(START, END);
-    const liveFetchMs = Date.now() - fetchStarted;
+    liveFetchMs = Date.now() - fetchStarted;
     if (!fetched) {
       console.error('Overpass fetch failed');
       process.exit(1);
     }
     osmData = fetched;
-    writeFileSync(CACHE, JSON.stringify(osmData));
+    const json = JSON.stringify(osmData);
+    writeFileSync(CACHE, json);
+    const mb = Buffer.byteLength(json) / (1024 * 1024);
     console.log(
       `Live Overpass fetch: ${(liveFetchMs / 1000).toFixed(1)}s, ` +
-        `${osmData.elements?.length || 0} elements → cached to ${CACHE}`
+        `${osmData.elements?.length || 0} elements (${mb.toFixed(2)} MB) → cached to ${CACHE}`
     );
   }
 
+  const payloadMb = Buffer.byteLength(JSON.stringify(osmData)) / (1024 * 1024);
+  console.log(
+    `Payload: ${osmData.elements?.length || 0} elements, ${payloadMb.toFixed(2)} MB` +
+      (liveFetchMs != null ? `, live fetch ${(liveFetchMs / 1000).toFixed(1)}s` : '')
+  );
+
   const ways = osmData.elements.filter((e: any) => e.type === 'way' && e.tags);
-  console.log(`OSM ways in bbox: ${ways.length}`);
+  console.log(`OSM ways in corridor: ${ways.length}`);
 
   const hwyCounts: Record<string, number> = {};
   for (const w of ways) {

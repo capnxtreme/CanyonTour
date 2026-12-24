@@ -8,10 +8,6 @@ import {
   RESIDENTIAL_AROUND_METERS,
 } from './osmClient';
 
-vi.mock('../googleMapsService', () => ({
-  getEnhancedRouteBoundingBoxFromCoords: vi.fn(async () => '32.5,-117.2,33.2,-116.3'),
-}));
-
 const START = { lat: 32.7435, lon: -116.9355 };
 const END = { lat: 33.0985, lon: -116.6445 };
 
@@ -22,19 +18,20 @@ function decodePostedQuery(init?: RequestInit): string {
 }
 
 describe('buildScenicOverpassQuery', () => {
-  it('queries arterials across the scenic bbox without residential', () => {
-    const query = buildScenicOverpassQuery('32.5,-117.2,33.2,-116.3', START, END);
+  it('queries arterials inside a rotated corridor polygon without residential', () => {
+    const query = buildScenicOverpassQuery(START, END);
 
     expect(query).toContain('way["highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link)$"]');
-    expect(query).toContain('(32.5,-117.2,33.2,-116.3)');
-    // Residential must not be in the wide-bbox arterial regex.
+    expect(query).toMatch(/\(poly:"[\d.\-\s]+"\)/);
+    expect(query).toContain('[timeout:45]');
+    // Residential must not be in the corridor arterial regex.
     expect(query).not.toMatch(
       /highway"~"\^\(motorway\|trunk\|primary\|secondary\|tertiary\|unclassified\|residential/
     );
   });
 
   it('fetches residential only near start and end', () => {
-    const query = buildScenicOverpassQuery('32.5,-117.2,33.2,-116.3', START, END);
+    const query = buildScenicOverpassQuery(START, END);
 
     expect(query).toContain(`way["highway"="residential"]`);
     expect(query).toContain(
@@ -46,7 +43,7 @@ describe('buildScenicOverpassQuery', () => {
   });
 
   it('uses slim Overpass output (out body; >; out skel qt;)', () => {
-    const query = buildScenicOverpassQuery('32.5,-117.2,33.2,-116.3', START, END);
+    const query = buildScenicOverpassQuery(START, END);
 
     expect(query).toContain('out body;');
     expect(query).toContain('>;');
@@ -56,7 +53,7 @@ describe('buildScenicOverpassQuery', () => {
   });
 
   it('keeps surface and tracktype exclusions', () => {
-    const query = buildScenicOverpassQuery('32.5,-117.2,33.2,-116.3', START, END);
+    const query = buildScenicOverpassQuery(START, END);
 
     expect(query).toContain('["tracktype"!~"."]');
     expect(query).toContain('["surface"!~"unpaved|gravel');
@@ -75,7 +72,7 @@ describe('osmClient.fetchRoadData', () => {
     vi.useRealTimers();
   });
 
-  it('posts the scoped query to the first Overpass endpoint on success', async () => {
+  it('posts the corridor query to the first Overpass endpoint on success', async () => {
     const payload = { elements: [{ type: 'way', id: 1, tags: { highway: 'secondary' }, nodes: [1, 2] }] };
     (fetch as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
       ok: true,
@@ -91,6 +88,7 @@ describe('osmClient.fetchRoadData', () => {
     expect(url).toBe(OVERPASS_ENDPOINTS[0]);
     const query = decodePostedQuery(init);
     expect(query).toContain(`(around:${RESIDENTIAL_AROUND_METERS},${START.lat},${START.lon})`);
+    expect(query).toMatch(/\(poly:"/);
     expect(query).toContain('out body;');
   });
 
@@ -210,5 +208,9 @@ describe('osmClient.fetchRoadData', () => {
 
     expect(result).toEqual(payload);
     expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('uses a 60s client abort budget for slow downloads', () => {
+    expect(OVERPASS_ATTEMPT_TIMEOUT_MS).toBe(60_000);
   });
 });

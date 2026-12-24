@@ -80,10 +80,13 @@ The app's main feature is a topology-based routing engine over OSM data:
 #### 2. OSM Integration (`src/services/osm/`)
 Custom OpenStreetMap data fetching:
 
-- **`osmClient.ts`** - Overpass API client: arterials across the scenic bbox,
-  residential only near start/end (~2.5 km), slim `out body; >; out skel qt;`,
-  AbortController + multi-mirror failover, in-memory corridor cache
-  (OSM metadata only — no street-name filters)
+- **`osmClient.ts`** - Overpass API client: arterials inside a rotated
+ corridor polygon along start→end, residential only near start/end (~2.5 km),
+ slim `out body; >; out skel qt;`, 60s AbortController + multi-mirror failover,
+ in-memory + IndexedDB corridor cache (OSM metadata only — no street-name filters)
+- **`corridorPolygon.ts`** - Rotated corridor `poly:"…"` math + point-in-polygon
+- **`routingWorker.ts` / `runScenicRouting.ts`** - Off-main-thread graph build +
+ scenic options with staged progress; main-thread fallback in tests/Node
 - **`twistinessCalculator.ts`** - Calculates road curvature/twistiness from
   node geometry
 - **`roadSuitability.ts`** - Hard exclusions and soft penalties from OSM tags
@@ -188,8 +191,9 @@ interface RouteOption {
   backward-pruned when neighboring pins already lock avoid=highways fastest
 - Pins are never placed within 1.5 km of start/end (Google handles approach)
 - Retained pins keep ≥200 m clearance from snap-risk junctions
-- Overpass bbox uses wide scenic padding (45% of chord, 15–40 km) so bowed
-  corridors like Lyons Valley → Sunrise Hwy stay inside the fetch
+- Overpass uses a rotated corridor polygon (~70% of chord half-width, clamped
+ 15–34 km, with start/end caps) so bowed corridors like Lyons Valley → Sunrise
+ Hwy stay inside while urban San Diego / coast stay out
 - Endpoints snap per connected component (minimizing combined snap distance)
   so a nearby disconnected road island can never break routing
 - Start/end must snap to the road graph within 30 km or generation aborts

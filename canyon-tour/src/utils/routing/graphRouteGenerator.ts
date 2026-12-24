@@ -152,12 +152,31 @@ const FREEWAY_HIGHWAYS = new Set(['motorway', 'trunk', 'motorway_link', 'trunk_l
 /** Major named corridor segment must be at least this long to penalize alone. */
 const MIN_MAJOR_SEGMENT_METERS = 4000;
 
+/** Staged progress labels reported while generating scenic options. */
+export type ScenicRoutingProgressStage =
+  | 'Building road graph…'
+  | 'Finding canyon routes…'
+  | 'Locking Google Maps pins…';
+
+export interface ScenicRoutingOptions extends DirectionsOptions {
+  /** Fired as CPU-heavy stages begin (UI spinner copy). */
+  onProgress?: (stage: ScenicRoutingProgressStage) => void;
+  /**
+   * Skip Google Directions lookups (Web Worker / Node). Options still include
+   * graph distance/duration estimates and pathGeometry for the keyless map.
+   */
+  skipDirections?: boolean;
+}
+
 export async function generateScenicRouteOptions(
   osmData: { elements: any[] },
   start: Coordinates,
   end: Coordinates,
-  directionsOptions: DirectionsOptions = {}
+  directionsOptions: ScenicRoutingOptions = {}
 ): Promise<RouteOption[]> {
+  const { onProgress, skipDirections = false, ...dirOpts } = directionsOptions;
+
+  onProgress?.('Building road graph…');
   const graph = buildRoadGraph(osmData);
   if (graph.edges.size === 0) {
     console.warn('Road graph is empty — no suitable roads in the area.');
@@ -177,6 +196,7 @@ export async function generateScenicRouteOptions(
     return [];
   }
 
+  onProgress?.('Finding canyon routes…');
   const profile = CORE_SCENIC_PROFILE;
   const destinationSpur = findDestinationScenicSpur(graph, endNode);
 
@@ -203,6 +223,7 @@ export async function generateScenicRouteOptions(
     primary
   );
 
+  onProgress?.('Locking Google Maps pins…');
   const titles = deriveRouteOptionTitles(keptPaths);
   const options: RouteOption[] = [];
 
@@ -220,10 +241,12 @@ export async function generateScenicRouteOptions(
       keptPaths.slice(0, i)
     );
     const waypointCoords = waypoints.map(wp => wp.coordinates!);
-    const directions = await getDirections(start, end, waypointCoords, {
-      ...directionsOptions,
-      avoidHighways,
-    });
+    const directions = skipDirections
+      ? null
+      : await getDirections(start, end, waypointCoords, {
+          ...dirOpts,
+          avoidHighways,
+        });
     const title = titles[i] ?? `Scenic option ${i + 1}`;
     const roadSummary = summarizeProminentRoads(path, 3).join(', ');
     const distanceKm = path.totalLengthMeters / 1000;
@@ -251,10 +274,12 @@ export async function generateScenicRouteOptions(
       option.duration =
         directions.routes[0].legs.reduce((sum, leg) => sum + (leg.duration?.value || 0), 0) / 60;
     } else {
-      // Keyless / offline mode: Google Directions is unavailable, but the
-      // graph path itself gives solid estimates and the share URL + QR code
+      // Keyless / offline / worker mode: Google Directions is unavailable, but
+      // the graph path itself gives solid estimates and the share URL + QR
       // (the app's real output) don't need the Directions API at all.
-      console.warn(`Could not fetch directions for ${title}; using graph path estimates.`);
+      if (!skipDirections) {
+        console.warn(`Could not fetch directions for ${title}; using graph path estimates.`);
+      }
       option.distance = path.totalLengthMeters / 1000;
       option.duration = estimatePathDurationMinutes(path);
     }

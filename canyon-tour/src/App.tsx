@@ -81,7 +81,8 @@ function App() {
       }
 
       if (!resolvedEnd) {
-        resolvedEnd = await geocodeLocation(route.end);
+        // Bias end geocoding toward the start so "Julian" / nearby POIs stay local.
+        resolvedEnd = await geocodeLocation(route.end, { bias: resolvedStart });
       }
       if (!resolvedEnd) {
         setStatusMessage({ type: 'error', text: `Couldn't find "${route.end}". Try a more specific address or add a city/state.` });
@@ -351,6 +352,7 @@ function App() {
                 end={route.end}
                 isLoading={isLoadingSuggestions}
                 loadingStatus={loadingStatus}
+                endBiasPoint={startCoords}
                 onStartChange={handleStartChange}
                 onEndChange={handleEndChange}
                 onStartSelect={handleStartSelect}

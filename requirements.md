@@ -38,6 +38,12 @@ A web application that helps users plan and share scenic canyon drives with frie
   - Route visualization
   - Navigation links
   - Geocoding
+- Keyless geocoding / autocomplete (no Google key):
+  - Nominatim search scoped to the US (`countrycodes=us`)
+  - Soft proximity bias via `viewbox` + `bounded=0` from browser geolocation
+    or an already-chosen start coordinate (no hardcoded city)
+  - Photon (`photon.komoot.io`) merge/fallback for partial POI / business
+    names, filtered to `countrycode === US`
 - QR code generation
 
 ## User Flow

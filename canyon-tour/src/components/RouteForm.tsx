@@ -1,11 +1,14 @@
 import React from 'react';
 import LocationAutocomplete, { LocationSuggestion } from './LocationAutocomplete';
+import type { LocationBias } from '../services/locationSearch';
 
 interface RouteFormProps {
   start: string;
   end: string;
   isLoading: boolean;
   loadingStatus?: string | null;
+  /** When start is already resolved, bias end-location search toward it. */
+  endBiasPoint?: LocationBias | null;
   onStartChange: (value: string) => void;
   onEndChange: (value: string) => void;
   onStartSelect?: (suggestion: LocationSuggestion) => void;
@@ -18,6 +21,7 @@ const RouteForm: React.FC<RouteFormProps> = ({
   end,
   isLoading,
   loadingStatus,
+  endBiasPoint = null,
   onStartChange,
   onEndChange,
   onStartSelect,
@@ -40,6 +44,7 @@ const RouteForm: React.FC<RouteFormProps> = ({
       label="End Location"
       value={end}
       disabled={isLoading}
+      biasPoint={endBiasPoint}
       onChange={onEndChange}
       onSelect={onEndSelect}
       placeholder="Enter destination"

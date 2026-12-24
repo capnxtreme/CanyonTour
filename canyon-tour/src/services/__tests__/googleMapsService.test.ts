@@ -85,12 +85,16 @@ describe('googleMapsService', () => {
       expect(result).toBeNull();
     });
 
-    it('should fall back to Nominatim when no API key is set', async () => {
+    it('should fall back to US-scoped Nominatim when no API key is set', async () => {
       vi.stubEnv('VITE_GOOGLE_MAPS_API_KEY', '');
 
       (global.fetch as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
         ok: true,
-        json: async () => [{ lat: '32.7171', lon: '-116.876' }]
+        json: async () => [{
+          display_name: 'Jamul, San Diego County, California, United States',
+          lat: '32.7171',
+          lon: '-116.876',
+        }]
       });
 
       const result = await geocodeLocation('Jamul, CA');
@@ -98,16 +102,78 @@ describe('googleMapsService', () => {
       expect(result).toEqual({ lat: 32.7171, lon: -116.876 });
       const requestedUrl = (global.fetch as ReturnType<typeof vi.fn>).mock.calls[0][0] as string;
       expect(requestedUrl).toContain('nominatim.openstreetmap.org');
+      expect(requestedUrl).toContain('countrycodes=us');
       expect(requestedUrl).not.toContain('key=');
     });
 
-    it('should return null when Nominatim finds nothing (no API key)', async () => {
+    it('should pass proximity viewbox bias to Nominatim in keyless mode', async () => {
       vi.stubEnv('VITE_GOOGLE_MAPS_API_KEY', '');
 
       (global.fetch as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
         ok: true,
-        json: async () => []
+        json: async () => [{
+          display_name: 'Wynola, San Diego County, California, United States',
+          lat: '33.0975',
+          lon: '-116.6456',
+        }]
       });
+
+      const result = await geocodeLocation('Wynola', {
+        bias: { lat: 32.7435, lon: -116.9355 },
+      });
+
+      expect(result).toEqual({ lat: 33.0975, lon: -116.6456 });
+      const requestedUrl = (global.fetch as ReturnType<typeof vi.fn>).mock.calls[0][0] as string;
+      expect(requestedUrl).toContain('countrycodes=us');
+      expect(requestedUrl).toContain('viewbox=');
+      expect(requestedUrl).toContain('bounded=0');
+    });
+
+    it('should fall back to Photon US hits when Nominatim finds nothing (no API key)', async () => {
+      vi.stubEnv('VITE_GOOGLE_MAPS_API_KEY', '');
+
+      (global.fetch as ReturnType<typeof vi.fn>)
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => [],
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({
+            features: [{
+              geometry: { coordinates: [-116.9355, 32.7435], type: 'Point' },
+              properties: {
+                name: "Hooley's Public House",
+                city: 'El Cajon',
+                state: 'California',
+                country: 'United States',
+                countrycode: 'US',
+              },
+            }],
+          }),
+        });
+
+      const result = await geocodeLocation("Hooley's El Cajon", {
+        bias: { lat: 32.79, lon: -116.96 },
+      });
+
+      expect(result).toEqual({ lat: 32.7435, lon: -116.9355 });
+      const photonUrl = (global.fetch as ReturnType<typeof vi.fn>).mock.calls[1][0] as string;
+      expect(photonUrl).toContain('photon.komoot.io');
+    });
+
+    it('should return null when Nominatim and Photon find nothing (no API key)', async () => {
+      vi.stubEnv('VITE_GOOGLE_MAPS_API_KEY', '');
+
+      (global.fetch as ReturnType<typeof vi.fn>)
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => [],
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ features: [] }),
+        });
 
       const result = await geocodeLocation('nowhere at all xyz');
 

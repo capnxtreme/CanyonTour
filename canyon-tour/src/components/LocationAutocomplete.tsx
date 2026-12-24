@@ -43,6 +43,8 @@ const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
   const abortRef = useRef<AbortController | null>(null);
   const blurTimeoutRef = useRef<number | null>(null);
   const skipSearchRef = useRef(false);
+  const focusedRef = useRef(false);
+  const disabledRef = useRef(disabled);
 
   // Non-blocking geolocation for proximity bias; ignore denial / unavailability.
   useEffect(() => {
@@ -67,6 +69,13 @@ const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
   const effectiveBias = biasPoint ?? geoBias;
 
   useEffect(() => {
+    disabledRef.current = disabled;
+    if (disabled) {
+      abortRef.current?.abort();
+    }
+  }, [disabled]);
+
+  useEffect(() => {
     if (skipSearchRef.current) {
       skipSearchRef.current = false;
       return;
@@ -74,9 +83,10 @@ const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
 
     const query = value.trim();
     const timer = window.setTimeout(async () => {
-      if (query.length < 3 || disabled) {
+      if (query.length < 3 || disabledRef.current) {
         setSuggestions([]);
         setOpen(false);
+        setIsSearching(false);
         return;
       }
 
@@ -92,7 +102,9 @@ const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
           signal: controller.signal,
         });
         setSuggestions(unique);
-        setOpen(unique.length > 0);
+        // Only show the list while this field is focused — late geocoder
+        // responses must not reopen a dropdown over the rest of the form.
+        setOpen(unique.length > 0 && focusedRef.current);
         setActiveIndex(-1);
       } catch (error: unknown) {
         if (!(error instanceof DOMException && error.name === 'AbortError')) {
@@ -107,7 +119,9 @@ const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
       window.clearTimeout(timer);
       abortRef.current?.abort();
     };
-  }, [value, disabled, effectiveBias]);
+  }, [value, effectiveBias]);
+  // `disabled` is intentionally omitted: finishing a route search must not
+  // re-query Nominatim/Photon for labels that are already selected.
 
   const choose = (suggestion: LocationSuggestion) => {
     skipSearchRef.current = true;
@@ -152,21 +166,25 @@ const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
           autoComplete="off"
           onChange={(e) => onChange(e.target.value)}
           onFocus={() => {
+            focusedRef.current = true;
             if (suggestions.length > 0) setOpen(true);
           }}
           onBlur={() => {
             // Delay so a mousedown on a suggestion still registers.
-            blurTimeoutRef.current = window.setTimeout(() => setOpen(false), 150);
+            blurTimeoutRef.current = window.setTimeout(() => {
+              focusedRef.current = false;
+              setOpen(false);
+            }, 150);
           }}
           onKeyDown={onKeyDown}
           placeholder={placeholder}
         />
-        {isSearching && (
+        {isSearching && !disabled && (
           <div className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-gray-400">
             Searching…
           </div>
         )}
-        {open && suggestions.length > 0 && (
+        {open && !disabled && suggestions.length > 0 && (
           <ul
             id={listId}
             role="listbox"

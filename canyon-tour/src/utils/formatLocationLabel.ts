@@ -109,8 +109,10 @@ export function formatCompactLocationLabel(parts: StructuredPlaceParts): string 
   const road = [parts.houseNumber, parts.road].filter(Boolean).join(' ').trim() || null;
 
   const primary = name || road;
-  if (primary && city && state) return `${primary}, ${city}, ${state}`;
-  if (primary && city) return `${primary}, ${city}`;
+  const cityDistinct =
+    city && (!primary || city.toLowerCase() !== primary.toLowerCase()) ? city : null;
+  if (primary && cityDistinct && state) return `${primary}, ${cityDistinct}, ${state}`;
+  if (primary && cityDistinct) return `${primary}, ${cityDistinct}`;
   if (primary && state) return `${primary}, ${state}`;
   if (city && state) return `${city}, ${state}`;
   if (primary) return primary;
@@ -163,7 +165,7 @@ export function shortenDisplayName(displayName: string): string {
 
   const parts: string[] = [];
   if (primary) parts.push(primary);
-  if (city && city !== primary) parts.push(city);
+  if (city && city.toLowerCase() !== primary?.toLowerCase()) parts.push(city);
   if (state) parts.push(state);
 
   return parts.length > 0 ? parts.join(', ') : displayName;

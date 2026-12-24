@@ -3,10 +3,12 @@ import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { Coordinates, RouteOption } from '../types';
 import { formatRouteStats } from '../utils/formatRouteCopy';
-
-const CARTO_VOYAGER =
-  'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png';
-const OSM_FALLBACK = 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png';
+import {
+  ESRI_ATTRIBUTION,
+  ESRI_STREET_TILE_URL,
+  OSM_ATTRIBUTION,
+  OSM_TILE_URL,
+} from './mapTiles';
 
 const SELECTED_COLOR = '#e63946';
 const GHOST_COLOR = '#64748b';
@@ -96,19 +98,16 @@ const RoutePreview: React.FC<RoutePreviewProps> = ({
       attributionControl: true,
     });
 
-    const carto = L.tileLayer(CARTO_VOYAGER, {
-      attribution:
-        '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>',
-      subdomains: 'abcd',
-      maxZoom: 20,
+    const osm = L.tileLayer(OSM_TILE_URL, {
+      attribution: OSM_ATTRIBUTION,
+      maxZoom: 19,
     });
-    carto.addTo(map);
-    carto.on('tileerror', () => {
-      if (!(map as L.Map & { __osmFallback?: boolean }).__osmFallback) {
-        (map as L.Map & { __osmFallback?: boolean }).__osmFallback = true;
-        L.tileLayer(OSM_FALLBACK, {
-          attribution:
-            '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+    osm.addTo(map);
+    osm.on('tileerror', () => {
+      if (!(map as L.Map & { __esriFallback?: boolean }).__esriFallback) {
+        (map as L.Map & { __esriFallback?: boolean }).__esriFallback = true;
+        L.tileLayer(ESRI_STREET_TILE_URL, {
+          attribution: ESRI_ATTRIBUTION,
           maxZoom: 19,
         }).addTo(map);
       }

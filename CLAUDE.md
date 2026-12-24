@@ -81,8 +81,10 @@ The app's main feature is a topology-based routing engine over OSM data:
 #### 2. OSM Integration (`src/services/osm/`)
 Custom OpenStreetMap data fetching:
 
-- **`osmClient.ts`** - Overpass API client (paved drivable road classes,
-  selected by OSM metadata only — no street-name filters)
+- **`osmClient.ts`** - Overpass API client: arterials across the scenic bbox,
+  residential only near start/end (~2.5 km), slim `out body; >; out skel qt;`,
+  AbortController + multi-mirror failover, in-memory corridor cache
+  (OSM metadata only — no street-name filters)
 - **`twistinessCalculator.ts`** - Calculates road curvature/twistiness from
   node geometry
 - **`roadSuitability.ts`** - Hard exclusions and soft penalties from OSM tags

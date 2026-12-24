@@ -88,6 +88,16 @@ Requirements that drive the graph router and share-URL pins:
    a long I-8 / CA-94 run still loses to Lyons Valley–class secondaries.
 3. **Wide Overpass bbox**: scenic padding must cover bowed mountain corridors
    off the start→end chord (not just a tight chord buffer).
+3b. **Scoped Overpass fetch (responsive UI)**: across the scenic bbox, query
+   only arterials + links (`motorway|trunk|primary|secondary|tertiary|
+   unclassified` and their `_link` classes) with unpaved/tracktype exclusions.
+   Fetch `highway=residential` **only** within ~2.5 km of start and end so
+   suburban addresses connect without downloading every urban cul-de-sac in
+   the county. Use slim Overpass output (`out body; >; out skel qt;`), an
+   ~28s AbortController per attempt, failover across ≥2 public Overpass
+   mirrors on 429/504/timeout/network errors, and a small in-memory cache
+   keyed by rounded bbox/endpoints. If every mirror fails, the UI must show
+   a clear error (not spin forever).
 4. **Google Maps pin budget**: at most **9** intermediate waypoints in the
    share URL. Place pins via **iterative fastest-path divergence anchoring**:
    only add a mid-segment pin where a travel-time shortest path on the OSM

@@ -10,7 +10,7 @@
  */
 
 import { existsSync, readFileSync, writeFileSync } from 'fs';
-import { osmClient } from '../src/services/osm/osmClient';
+import { clearOsmRoadCache, osmClient } from '../src/services/osm/osmClient';
 import { getEnhancedRouteBoundingBoxFromCoords } from '../src/services/googleMapsService';
 import { buildRoadGraph, snapEndpointsToSharedComponent } from '../src/utils/routing/roadGraph';
 import {
@@ -153,18 +153,27 @@ async function main() {
   console.log(`Direct distance: ${(calculateDistance(START, END) / 1000).toFixed(1)} km`);
 
   let osmData: { elements: any[] };
-  if (existsSync(CACHE)) {
+  if (existsSync(CACHE) && process.env.FORCE_LIVE !== '1') {
     console.log('Loading cached OSM from', CACHE);
     osmData = JSON.parse(readFileSync(CACHE, 'utf8'));
   } else {
+    if (existsSync(CACHE) && process.env.FORCE_LIVE === '1') {
+      console.log('FORCE_LIVE=1 — ignoring file cache at', CACHE);
+    }
+    clearOsmRoadCache();
+    const fetchStarted = Date.now();
     const fetched = await osmClient.fetchRoadData(START, END);
+    const liveFetchMs = Date.now() - fetchStarted;
     if (!fetched) {
       console.error('Overpass fetch failed');
       process.exit(1);
     }
     osmData = fetched;
     writeFileSync(CACHE, JSON.stringify(osmData));
-    console.log('Cached OSM to', CACHE);
+    console.log(
+      `Live Overpass fetch: ${(liveFetchMs / 1000).toFixed(1)}s, ` +
+        `${osmData.elements?.length || 0} elements → cached to ${CACHE}`
+    );
   }
 
   const ways = osmData.elements.filter((e: any) => e.type === 'way' && e.tags);

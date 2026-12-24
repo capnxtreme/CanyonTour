@@ -64,12 +64,31 @@ A web application that helps users plan and share scenic canyon drives with frie
 
 ## Technical Stack
 - Frontend: React 19 + TypeScript + Vite (app in `canyon-tour/`)
-- Maps: Google Maps API (optional; keyless mode supported)
+- Maps: **Leaflet + Carto Voyager tiles** as the first-class keyless map;
+  Google Maps JS API remains optional when `VITE_GOOGLE_MAPS_API_KEY` is set
 - QR Code: qrcode.react
 - Styling: Tailwind CSS
 - Testing: Vitest + Testing Library
 - Lint: ESLint (flat config)
 - CI: GitHub Actions (`.github/workflows/ci.yml`) runs `npm ci`, `lint`, `test`, and `build` on pushes/PRs to `main` (Node 22)
+
+## UX / Keyless Mode (Phase 1 polish)
+
+1. **Interactive keyless map**: Leaflet with free Carto Voyager tiles (OSM
+   fallback). Selected corridor is a bold polyline with numbered waypoint
+   markers + Start/End; other options render as clickable ghost polylines.
+2. **Autocomplete**: suggestions dropdown anchors under the input (not the
+   label). Labels are compact (`Hooleys, El Cajon, CA`), not full postal dumps.
+3. **Sidebar**: stacked Start/End with swap; full-width Find Scenic Routes.
+   No duplicate Generate button, no dead Avoid highways/tolls checkboxes, no
+   non-functional Add Custom Waypoint UI.
+4. **1-click share on every route card**: Open in Google Maps, Copy Link
+   (with Copied! feedback), and QR toggle — no extra Generate step.
+5. **US miles by default** on cards/map overlays (`57.1 mi · 1h 36m`), with
+   singular/plural waypoint copy.
+6. **Road-name dedupe for titles/descriptions**: normalize equivalent OSM
+   designations (`Route 79` / `CA 79` / `CA-79` / `State Route 79`) so cards
+   never show redundant pairs.
 
 ## Scenic Routing & Google Maps Share Links (current)
 

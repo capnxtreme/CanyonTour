@@ -6,7 +6,10 @@
  *   (browser geolocation or an already-chosen start coordinate).
  * - Falls back / merges Photon results (filtered to US) when Nominatim is weak
  *   on partial business names.
+ * - Compact labels (e.g. "Hooleys, El Cajon, CA") for autocomplete display.
  */
+
+import { formatCompactLocationLabel } from '../utils/formatLocationLabel';
 
 export interface LocationSuggestion {
   label: string;
@@ -93,7 +96,11 @@ function mapNominatimResults(results: unknown): LocationSuggestion[] {
       const lat = parseFloat(r.lat);
       const lon = parseFloat(r.lon);
       if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
-      return { label: r.display_name, lat, lon };
+      return {
+        label: formatCompactLocationLabel({ displayName: r.display_name }),
+        lat,
+        lon,
+      };
     })
     .filter((s): s is LocationSuggestion => s !== null);
 }
@@ -112,18 +119,6 @@ interface PhotonFeature {
   };
 }
 
-function formatPhotonLabel(props: NonNullable<PhotonFeature['properties']>): string {
-  const parts: string[] = [];
-  if (props.name) parts.push(props.name);
-  const street = [props.housenumber, props.street].filter(Boolean).join(' ');
-  if (street) parts.push(street);
-  if (props.city) parts.push(props.city);
-  if (props.state) parts.push(props.state);
-  if (props.postcode) parts.push(props.postcode);
-  if (props.country) parts.push(props.country);
-  return parts.join(', ') || 'Unknown place';
-}
-
 function mapPhotonResults(payload: unknown): LocationSuggestion[] {
   const features = (payload as { features?: PhotonFeature[] })?.features;
   if (!Array.isArray(features)) return [];
@@ -135,8 +130,17 @@ function mapPhotonResults(payload: unknown): LocationSuggestion[] {
       if (!coords || coords.length < 2) return null;
       const [lon, lat] = coords;
       if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+      const props = f.properties || {};
       return {
-        label: formatPhotonLabel(f.properties || {}),
+        label: formatCompactLocationLabel({
+          name: props.name,
+          houseNumber: props.housenumber,
+          road: props.street,
+          city: props.city,
+          state: props.state,
+          postcode: props.postcode,
+          country: props.country,
+        }),
         lat,
         lon,
       };

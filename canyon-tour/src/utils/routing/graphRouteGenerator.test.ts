@@ -5,7 +5,9 @@ import {
   collectJunctionCoordinates,
   clearanceToJunctions,
   deriveRouteOptionTitles,
+  roadLabelFromTags,
   selectCorridorDiversePaths,
+  summarizeProminentRoads,
 } from './graphRouteGenerator';
 import { buildRoadGraph } from './roadGraph';
 import {
@@ -277,6 +279,29 @@ describe('corridor-diverse selection + titles', () => {
     expect(hasPartial).toBe(true);
     expect(hasFull).toBe(true);
     expect(roadNames.flat().length).toBeGreaterThan(2);
+  });
+
+  test('roadLabelFromTags and summarizeProminentRoads dedupe equivalent highway designations', () => {
+    expect(roadLabelFromTags({ name: 'Route 79' })).toBe('CA-79');
+    expect(roadLabelFromTags({ ref: 'CA 79' })).toBe('CA-79');
+    expect(roadLabelFromTags({ name: 'State Route 79' })).toBe('CA-79');
+
+    const graph = buildRoadGraph(buildMultiCorridorSwapNetwork());
+    // Inject equivalent CA-79 aliases onto one corridor edge set via a synthetic path.
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
+    const aliased = {
+      ...path,
+      edges: path.edges.map((edge, i) =>
+        i === 0
+          ? { ...edge, tags: { ...edge.tags, name: 'Route 79' } }
+          : i === 1
+            ? { ...edge, tags: { ...edge.tags, name: 'CA 79' } }
+            : edge
+      ),
+    };
+    const summary = summarizeProminentRoads(aliased, 5);
+    const ca79Hits = summary.filter((label) => /CA-79|Route 79|CA 79/i.test(label));
+    expect(ca79Hits.length).toBeLessThanOrEqual(1);
   });
 
   test('deriveRouteOptionTitles builds via-labels from OSM names without hardcoding', () => {

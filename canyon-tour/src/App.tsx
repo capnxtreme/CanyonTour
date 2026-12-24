@@ -3,11 +3,9 @@ import './App.css';
 import InteractiveMap from './InteractiveMap';
 import RouteForm from './components/RouteForm';
 import RouteOptionsPanel from './components/RouteOptionsPanel';
-import CustomWaypoints from './components/CustomWaypoints';
-import PreferencesPanel from './components/PreferencesPanel';
 import SharePanel, { WazeSegment } from './components/SharePanel';
 import SavedRoutesPanel from './components/SavedRoutesPanel';
-import { Route, RoutePreferences, RouteOption, Coordinates } from './types';
+import { Route, RouteOption, Coordinates } from './types';
 import { geocodeLocation } from './services/googleMapsService';
 import { fetchOsmRoadData } from './services/osm';
 import { generateScenicRouteOptions } from './utils/routingUtils';
@@ -28,12 +26,8 @@ function App() {
     waypoints: []
   });
 
-  const [routeUrl, setRouteUrl] = useState<string>('');
-  const [wazeUrl, setWazeUrl] = useState<string>('');
-  const [preferences, setPreferences] = useState<RoutePreferences>({
-    avoidHighways: true,
-    avoidTolls: true
-  });
+  /** Share URLs from a loaded saved route (when no live options are selected). */
+  const [savedShare, setSavedShare] = useState<{ routeUrl: string; wazeUrl: string } | null>(null);
   const [routeOptions, setRouteOptions] = useState<RouteOption[]>([]);
   const [selectedRouteIndex, setSelectedRouteIndex] = useState<number | null>(null);
   const [isLoadingSuggestions, setIsLoadingSuggestions] = useState(false);
@@ -54,6 +48,27 @@ function App() {
     });
   }, []);
 
+  const buildOptionUrl = useCallback((option: RouteOption | null | undefined) => {
+    if (!route.start || !route.end || !option) return '';
+    const waypoints = option.waypoints
+      .filter(wp => wp.checked && wp.coordinates)
+      .map(wp => ({ lat: wp.coordinates!.lat, lon: wp.coordinates!.lon }));
+    return buildGoogleMapsDirUrl({
+      origin: route.start,
+      destination: route.end,
+      waypoints,
+      travelmode: 'driving',
+      // Per-option: pure canyon paths keep avoid=highways; motorway bridges omit it.
+      avoidHighways: option.avoidHighways !== false,
+      avoidTolls: true,
+    });
+  }, [route.start, route.end]);
+
+  const routeUrls = useMemo(
+    () => routeOptions.map(option => buildOptionUrl(option)),
+    [routeOptions, buildOptionUrl]
+  );
+
   const handleSearch = async () => {
     if (!route.start || !route.end || isLoadingSuggestions) {
       return;
@@ -63,6 +78,7 @@ function App() {
     setLoadingStatus('Geocoding…');
     setRouteOptions([]);
     setSelectedRouteIndex(null);
+    setSavedShare(null);
     setStatusMessage(null);
     Logger.info(`Finding scenic routes: "${route.start}" → "${route.end}"`);
     Logger.time('Route Discovery');
@@ -81,8 +97,7 @@ function App() {
       }
 
       if (!resolvedEnd) {
-        // Bias end geocoding toward the start so "Julian" / nearby POIs stay local.
-        resolvedEnd = await geocodeLocation(route.end, { bias: resolvedStart });
+        resolvedEnd = await geocodeLocation(route.end);
       }
       if (!resolvedEnd) {
         setStatusMessage({ type: 'error', text: `Couldn't find "${route.end}". Try a more specific address or add a city/state.` });
@@ -96,16 +111,12 @@ function App() {
       const roadData = await fetchOsmRoadData(resolvedStart, resolvedEnd);
 
       if (!roadData) {
-        setStatusMessage({
-          type: 'error',
-          text:
-            'Could not load OpenStreetMap road data (all Overpass mirrors failed or timed out). Wait a moment and try again — the map service is often briefly overloaded.',
-        });
+        setStatusMessage({ type: 'error', text: 'Could not load road data for this area. The OpenStreetMap service may be busy — try again in a minute.' });
       } else {
         setLoadingStatus('Building routes…');
         const options = await generateScenicRouteOptions(roadData, resolvedStart, resolvedEnd, {
-          avoidHighways: preferences.avoidHighways,
-          avoidTolls: preferences.avoidTolls
+          avoidHighways: true,
+          avoidTolls: true,
         });
         Logger.success(`Generated ${options.length} route options`);
         if (options.length === 0) {
@@ -129,20 +140,29 @@ function App() {
     return selectedRouteIndex !== null ? routeOptions[selectedRouteIndex] : null;
   }, [selectedRouteIndex, routeOptions]);
 
+  const liveRouteUrl = useMemo(
+    () => buildOptionUrl(selectedRoute),
+    [selectedRoute, buildOptionUrl]
+  );
+  const liveWazeUrl = useMemo(() => {
+    if (!selectedRoute || !route.end) return '';
+    return `https://waze.com/ul?q=${encodeURIComponent(route.end)}&navigate=yes`;
+  }, [selectedRoute, route.end]);
+
+  const routeUrl = liveRouteUrl || savedShare?.routeUrl || '';
+  const wazeUrl = liveWazeUrl || savedShare?.wazeUrl || '';
+
   useEffect(() => {
     if (!directionsRendererRef.current) {
       return;
     }
 
-    // Clear any existing markers
     markersRef.current.forEach(marker => marker.setMap(null));
     markersRef.current = [];
 
-    // If there's a selected route with directions, render it
     if (selectedRoute && selectedRoute.directions) {
       directionsRendererRef.current.setDirections(selectedRoute.directions);
 
-      // Add markers for the waypoints of the selected route
       selectedRoute.waypoints.forEach((wp, index) => {
         if (!wp.coordinates) return;
         const waypointMarker = new google.maps.Marker({
@@ -165,31 +185,9 @@ function App() {
         markersRef.current.push(waypointMarker);
       });
     } else {
-      // Otherwise, clear the directions from the map
       directionsRendererRef.current.setDirections(null);
     }
   }, [selectedRoute]);
-
-  const addWaypoint = () => {
-    setRoute(prev => ({
-      ...prev,
-      waypoints: [...prev.waypoints, { id: Date.now().toString(), location: '' }]
-    }));
-  };
-
-  const updateWaypoint = (id: string, location: string) => {
-    setRoute(prev => ({
-      ...prev,
-      waypoints: prev.waypoints.map(wp => wp.id === id ? { ...wp, location } : wp)
-    }));
-  };
-
-  const removeWaypoint = (id: string) => {
-    setRoute(prev => ({
-      ...prev,
-      waypoints: prev.waypoints.filter(wp => wp.id !== id)
-    }));
-  };
 
   const toggleSuggestedWaypoint = (id: string) => {
     if (selectedRouteIndex === null) return;
@@ -207,39 +205,6 @@ function App() {
         };
       })
     );
-  };
-
-  const handleGenerateRoute = () => {
-    if (!route.start || !route.end) {
-      return;
-    }
-
-    const waypointsForUrl = [
-      ...(selectedRoute?.waypoints.filter(wp => wp.checked && wp.coordinates)
-        .map(wp => ({ lat: wp.coordinates!.lat, lon: wp.coordinates!.lon })) || []),
-      ...route.waypoints.filter(wp => wp.location).map(wp => wp.location)
-    ];
-
-    const googleUrl = generateRouteURL(waypointsForUrl);
-    setRouteUrl(googleUrl);
-
-    // Waze deep links only support a single destination; the multi-segment
-    // list covers the intermediate waypoints.
-    setWazeUrl(`https://waze.com/ul?q=${encodeURIComponent(route.end)}&navigate=yes`);
-  };
-
-  const generateRouteURL = (waypoints: (string | { lat: number, lon: number })[]) => {
-    // Per-option: pure canyon paths keep avoid=highways; paths that use a
-    // motorway bridge omit it so Google can follow that short freeway link.
-    // Toll avoidance still follows the preferences panel.
-    return buildGoogleMapsDirUrl({
-      origin: route.start,
-      destination: route.end,
-      waypoints,
-      travelmode: 'driving',
-      avoidHighways: selectedRoute?.avoidHighways !== false,
-      avoidTolls: preferences.avoidTolls,
-    });
   };
 
   const wazeSegments = useMemo<WazeSegment[]>(() => {
@@ -268,10 +233,7 @@ function App() {
 
   const handleSaveRoute = () => {
     if (!routeUrl) return;
-    const waypointLocations = [
-      ...(selectedRoute?.waypoints.filter(wp => wp.checked).map(wp => wp.location) || []),
-      ...route.waypoints.filter(wp => wp.location).map(wp => wp.location),
-    ];
+    const waypointLocations = selectedRoute?.waypoints.filter(wp => wp.checked).map(wp => wp.location) || [];
     const name = selectedRoute
       ? `${selectedRoute.name}: ${route.start.split(',')[0]} → ${route.end.split(',')[0]}`
       : `${route.start.split(',')[0]} → ${route.end.split(',')[0]}`;
@@ -286,8 +248,7 @@ function App() {
     setEndCoords(null);
     setRouteOptions([]);
     setSelectedRouteIndex(null);
-    setRouteUrl(saved.routeUrl);
-    setWazeUrl(saved.wazeUrl);
+    setSavedShare({ routeUrl: saved.routeUrl, wazeUrl: saved.wazeUrl });
     setStatusMessage({ type: 'info', text: `Loaded "${saved.name}". Scan the QR code or press "Find Scenic Routes" to regenerate options.` });
   };
 
@@ -311,6 +272,15 @@ function App() {
     setEndCoords({ lat: suggestion.lat, lon: suggestion.lon });
   };
 
+  const handleSwap = () => {
+    setRoute(prev => ({ ...prev, start: prev.end, end: prev.start }));
+    setStartCoords(endCoords);
+    setEndCoords(startCoords);
+    setRouteOptions([]);
+    setSelectedRouteIndex(null);
+    setSavedShare(null);
+  };
+
   const handleDeleteSavedRoute = (id: string) => {
     setSavedRoutes(deleteSavedRoute(id));
   };
@@ -319,78 +289,51 @@ function App() {
     setSavedRoutes(renameSavedRoute(id, name));
   };
 
-  const checkedSuggestionsCount = selectedRoute?.waypoints.filter(wp => wp.checked).length || 0;
-
   return (
     <div className="app-container">
       <div className="controls-container">
-        <div className="max-w-4xl mx-auto">
-          <h1 className="text-4xl font-bold text-center text-gray-800 mb-8">
-            🏔️ Canyon Tour
-          </h1>
-          <p className="text-center text-gray-600 mb-8">
-            Plan twisty, scenic canyon drives with optimal waypoint routing
-          </p>
+        <div className="sidebar-inner">
+          <header className="sidebar-header">
+            <h1 className="sidebar-brand">Canyon Tour</h1>
+            <p className="sidebar-tagline">
+              Twisty canyon drives, ready for Google Maps
+            </p>
+          </header>
 
-          <div className="bg-white rounded-lg shadow-lg p-6 mb-6">
-            <h2 className="text-2xl font-semibold mb-4">Plan Your Scenic Route</h2>
-
-            <div className="space-y-4">
-              {statusMessage && (
-                <div
-                  role="alert"
-                  className={`p-3 rounded-md border text-sm ${
-                    statusMessage.type === 'error'
-                      ? 'bg-red-50 border-red-300 text-red-800'
-                      : statusMessage.type === 'success'
-                        ? 'bg-green-50 border-green-300 text-green-800'
-                        : 'bg-blue-50 border-blue-300 text-blue-800'
-                  }`}
-                >
-                  {statusMessage.text}
-                </div>
-              )}
-
-              <RouteForm
-                start={route.start}
-                end={route.end}
-                isLoading={isLoadingSuggestions}
-                loadingStatus={loadingStatus}
-                endBiasPoint={startCoords}
-                onStartChange={handleStartChange}
-                onEndChange={handleEndChange}
-                onStartSelect={handleStartSelect}
-                onEndSelect={handleEndSelect}
-                onSearch={handleSearch}
-              />
-
-              <RouteOptionsPanel
-                routeOptions={routeOptions}
-                selectedRouteIndex={selectedRouteIndex}
-                isLoading={isLoadingSuggestions}
-                loadingStatus={loadingStatus}
-                onSelectRoute={setSelectedRouteIndex}
-                onToggleWaypoint={toggleSuggestedWaypoint}
-              />
-
-              <CustomWaypoints
-                waypoints={route.waypoints}
-                onAdd={addWaypoint}
-                onUpdate={updateWaypoint}
-                onRemove={removeWaypoint}
-              />
-
-              <PreferencesPanel preferences={preferences} onChange={setPreferences} />
-
-              <button
-                onClick={handleGenerateRoute}
-                className="w-full px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700 transition-colors font-medium mt-4"
-                disabled={!route.start || !route.end}
+          <section className="panel">
+            {statusMessage && (
+              <div
+                role="alert"
+                className={`status-banner status-${statusMessage.type}`}
               >
-                Generate Scenic Route ({checkedSuggestionsCount + route.waypoints.filter(wp => wp.location).length} waypoints)
-              </button>
-            </div>
-          </div>
+                {statusMessage.text}
+              </div>
+            )}
+
+            <RouteForm
+              start={route.start}
+              end={route.end}
+              isLoading={isLoadingSuggestions}
+              loadingStatus={loadingStatus}
+              endBiasPoint={startCoords}
+              onStartChange={handleStartChange}
+              onEndChange={handleEndChange}
+              onStartSelect={handleStartSelect}
+              onEndSelect={handleEndSelect}
+              onSwap={handleSwap}
+              onSearch={handleSearch}
+            />
+
+            <RouteOptionsPanel
+              routeOptions={routeOptions}
+              selectedRouteIndex={selectedRouteIndex}
+              isLoading={isLoadingSuggestions}
+              loadingStatus={loadingStatus}
+              routeUrls={routeUrls}
+              onSelectRoute={setSelectedRouteIndex}
+              onToggleWaypoint={toggleSuggestedWaypoint}
+            />
+          </section>
 
           <SharePanel
             routeUrl={routeUrl}
@@ -411,9 +354,12 @@ function App() {
       <div className="map-container">
         <InteractiveMap
           onLoad={onMapLoad}
+          routeOptions={routeOptions}
+          selectedRouteIndex={selectedRouteIndex}
           selectedRoute={selectedRoute}
           startCoords={startCoords}
           endCoords={endCoords}
+          onSelectRoute={setSelectedRouteIndex}
         />
       </div>
     </div>

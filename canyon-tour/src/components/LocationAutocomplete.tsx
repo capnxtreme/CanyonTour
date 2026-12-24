@@ -135,60 +135,66 @@ const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
   };
 
   return (
-    <div className="location-input-group relative">
+    <div className="location-input-group">
       <label htmlFor={id}>{label}</label>
-      <input
-        id={id}
-        type="text"
-        role="combobox"
-        aria-expanded={open}
-        aria-controls={listId}
-        aria-autocomplete="list"
-        aria-activedescendant={activeIndex >= 0 ? `${listId}-opt-${activeIndex}` : undefined}
-        value={value}
-        disabled={disabled}
-        autoComplete="off"
-        onChange={(e) => onChange(e.target.value)}
-        onFocus={() => {
-          if (suggestions.length > 0) setOpen(true);
-        }}
-        onBlur={() => {
-          // Delay so a mousedown on a suggestion still registers.
-          blurTimeoutRef.current = window.setTimeout(() => setOpen(false), 150);
-        }}
-        onKeyDown={onKeyDown}
-        placeholder={placeholder}
-      />
-      {isSearching && (
-        <div className="absolute right-3 top-9 text-xs text-gray-400">Searching…</div>
-      )}
-      {open && suggestions.length > 0 && (
-        <ul
-          id={listId}
-          role="listbox"
-          className="absolute z-20 left-0 right-0 mt-1 max-h-56 overflow-y-auto bg-white border border-gray-200 rounded-md shadow-lg"
-        >
-          {suggestions.map((suggestion, index) => (
-            <li
-              key={`${suggestion.lat},${suggestion.lon},${index}`}
-              id={`${listId}-opt-${index}`}
-              role="option"
-              aria-selected={index === activeIndex}
-              className={`px-3 py-2 text-sm cursor-pointer ${
-                index === activeIndex ? 'bg-blue-50 text-blue-900' : 'text-gray-800 hover:bg-gray-50'
-              }`}
-              onMouseDown={(e) => {
-                e.preventDefault();
-                if (blurTimeoutRef.current) window.clearTimeout(blurTimeoutRef.current);
-                choose(suggestion);
-              }}
-              onMouseEnter={() => setActiveIndex(index)}
-            >
-              {suggestion.label}
-            </li>
-          ))}
-        </ul>
-      )}
+      {/* relative wrapper owns only the input + dropdown so the list anchors under the field */}
+      <div className="relative">
+        <input
+          id={id}
+          type="text"
+          role="combobox"
+          aria-expanded={open}
+          aria-controls={listId}
+          aria-autocomplete="list"
+          aria-activedescendant={activeIndex >= 0 ? `${listId}-opt-${activeIndex}` : undefined}
+          value={value}
+          disabled={disabled}
+          autoComplete="off"
+          onChange={(e) => onChange(e.target.value)}
+          onFocus={() => {
+            if (suggestions.length > 0) setOpen(true);
+          }}
+          onBlur={() => {
+            // Delay so a mousedown on a suggestion still registers.
+            blurTimeoutRef.current = window.setTimeout(() => setOpen(false), 150);
+          }}
+          onKeyDown={onKeyDown}
+          placeholder={placeholder}
+        />
+        {isSearching && (
+          <div className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-gray-400">
+            Searching…
+          </div>
+        )}
+        {open && suggestions.length > 0 && (
+          <ul
+            id={listId}
+            role="listbox"
+            data-testid={`${id}-suggestions`}
+            className="absolute z-20 left-0 right-0 top-full mt-1 max-h-56 overflow-y-auto bg-white border border-gray-200 rounded-md shadow-lg"
+          >
+            {suggestions.map((suggestion, index) => (
+              <li
+                key={`${suggestion.lat},${suggestion.lon},${index}`}
+                id={`${listId}-opt-${index}`}
+                role="option"
+                aria-selected={index === activeIndex}
+                className={`px-3 py-2 text-sm cursor-pointer ${
+                  index === activeIndex ? 'bg-blue-50 text-blue-900' : 'text-gray-800 hover:bg-gray-50'
+                }`}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  if (blurTimeoutRef.current) window.clearTimeout(blurTimeoutRef.current);
+                  choose(suggestion);
+                }}
+                onMouseEnter={() => setActiveIndex(index)}
+              >
+                {suggestion.label}
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
     </div>
   );
 };

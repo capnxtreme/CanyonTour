@@ -25,7 +25,7 @@ cd canyon-tour
 
 ### Environment Setup
 - Google Maps API key in `.env` as `VITE_GOOGLE_MAPS_API_KEY` (see `.env.example`) enables the map preview and Google Directions
-- **Keyless mode**: without a key the app still works end-to-end — geocoding falls back to OSM Nominatim (with search-as-you-type autocomplete), distance/duration are estimated from the road graph, an SVG path preview replaces the Google map, and the Google Maps share URL + QR code are fully functional
+- **Keyless mode**: without a key the app still works end-to-end — geocoding falls back to US-biased Nominatim + Photon, distance/duration are estimated from the road graph, an interactive **Leaflet** map (Carto Voyager tiles) replaces Google Maps, and each route card exposes Open in Google Maps / Copy Link / QR immediately
 - No backend required - runs entirely in browser
 - **Optional**: Set `VITE_VERBOSE_LOGGING=true` in `.env.local` to enable detailed debug logging
 - Env access is centralized in `src/utils/env.ts` (Vite `import.meta.env`)
@@ -41,12 +41,10 @@ cd canyon-tour
 
 ### UI Components (`src/components/`)
 - `RouteForm.tsx` - start/end inputs + search button (with staged loading status)
-- `LocationAutocomplete.tsx` - debounced US-biased Nominatim + Photon search-as-you-type (keyless)
+- `LocationAutocomplete.tsx` - debounced US-biased Nominatim + Photon search-as-you-type (keyless); dropdown anchors under the input; compact labels
 - `locationSearch.ts` - shared keyless place search (`countrycodes=us`, soft viewbox / Photon lat-lon bias, Photon US fallback for POIs)
-- `RoutePreview.tsx` - SVG path preview when no Google Maps key
-- `RouteOptionsPanel.tsx` - route option cards (name, distance, duration) + waypoint checkboxes
-- `CustomWaypoints.tsx` - user-added waypoint management
-- `PreferencesPanel.tsx` - avoid highways/tolls toggles
+- `RoutePreview.tsx` - interactive Leaflet map (Carto Voyager) when no Google Maps key; selected + ghost corridor polylines
+- `RouteOptionsPanel.tsx` - route option cards with miles/duration, 1-click Google Maps / Copy / QR, waypoint checkboxes
 - `SharePanel.tsx` - Google Maps/Waze links + QR code + copy link + GPX download + save button
 - `SavedRoutesPanel.tsx` - localStorage-persisted routes (load/rename/delete)
 - `App.tsx` - state owner, status banner, and map rendering orchestration

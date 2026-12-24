@@ -56,8 +56,28 @@ describe('LocationAutocomplete', () => {
     expect(requestedUrl).toContain('nominatim.openstreetmap.org');
     expect(requestedUrl).toContain('countrycodes=us');
 
-    expect(screen.getByText(/Jamul, San Diego County/)).toBeInTheDocument();
+    expect(screen.getByText('Jamul, CA')).toBeInTheDocument();
     expect(screen.getByText(/Jamul Indian Village/)).toBeInTheDocument();
+  });
+
+  test('anchors the suggestions list under the input, not the label', async () => {
+    const { rerender, container } = render(
+      <LocationAutocomplete id="start" label="Start" value="" onChange={vi.fn()} />
+    );
+    rerender(
+      <LocationAutocomplete id="start" label="Start" value="Jamul" onChange={vi.fn()} />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('listbox')).toBeInTheDocument();
+    }, { timeout: 2000 });
+
+    const listbox = screen.getByRole('listbox');
+    const input = screen.getByRole('combobox');
+    // Dropdown and input share a relative wrapper; label is outside that wrapper.
+    expect(listbox.parentElement).toBe(input.parentElement);
+    expect(listbox.parentElement?.className).toMatch(/\brelative\b/);
+    expect(container.querySelector('.location-input-group')?.className).not.toMatch(/\brelative\b/);
   });
 
   test('passes soft viewbox bias when biasPoint is provided', async () => {
@@ -214,13 +234,13 @@ describe('LocationAutocomplete', () => {
       { timeout: 2000 }
     );
 
-    fireEvent.mouseDown(screen.getByText(/Jamul, San Diego County/));
+    fireEvent.mouseDown(screen.getByText('Jamul, CA'));
 
     expect(onSelect).toHaveBeenCalledWith({
-      label: 'Jamul, San Diego County, California, USA',
+      label: 'Jamul, CA',
       lat: 32.717,
       lon: -116.876,
     });
-    expect(onChange).toHaveBeenCalledWith('Jamul, San Diego County, California, USA');
+    expect(onChange).toHaveBeenCalledWith('Jamul, CA');
   });
 });

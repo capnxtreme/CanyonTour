@@ -41,7 +41,8 @@ cd canyon-tour
 
 ### UI Components (`src/components/`)
 - `RouteForm.tsx` - start/end inputs + search button (with staged loading status)
-- `LocationAutocomplete.tsx` - debounced Nominatim search-as-you-type (keyless)
+- `LocationAutocomplete.tsx` - debounced US-biased Nominatim + Photon search-as-you-type (keyless)
+- `locationSearch.ts` - shared keyless place search (`countrycodes=us`, soft viewbox / Photon lat-lon bias, Photon US fallback for POIs)
 - `RoutePreview.tsx` - SVG path preview when no Google Maps key
 - `RouteOptionsPanel.tsx` - route option cards (name, distance, duration) + waypoint checkboxes
 - `CustomWaypoints.tsx` - user-added waypoint management

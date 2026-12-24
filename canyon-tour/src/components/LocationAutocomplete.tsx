@@ -1,10 +1,11 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
+import {
+  LocationBias,
+  LocationSuggestion,
+  searchLocations,
+} from '../services/locationSearch';
 
-export interface LocationSuggestion {
-  label: string;
-  lat: number;
-  lon: number;
-}
+export type { LocationSuggestion };
 
 interface LocationAutocompleteProps {
   id: string;
@@ -12,13 +13,16 @@ interface LocationAutocompleteProps {
   value: string;
   placeholder?: string;
   disabled?: boolean;
+  /** Prefer results near this point (e.g. already-chosen start for the end field). */
+  biasPoint?: LocationBias | null;
   onChange: (value: string) => void;
   onSelect?: (suggestion: LocationSuggestion) => void;
 }
 
 /**
- * Debounced Nominatim search-as-you-type for start/end locations.
- * Works without a Google API key.
+ * Debounced US-biased place search (Nominatim + Photon) for start/end.
+ * Works without a Google API key. Soft-biases toward browser geolocation
+ * or an explicit biasPoint when available.
  */
 const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
   id,
@@ -26,6 +30,7 @@ const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
   value,
   placeholder,
   disabled,
+  biasPoint = null,
   onChange,
   onSelect,
 }) => {
@@ -34,9 +39,32 @@ const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
   const [isSearching, setIsSearching] = useState(false);
+  const [geoBias, setGeoBias] = useState<LocationBias | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const blurTimeoutRef = useRef<number | null>(null);
   const skipSearchRef = useRef(false);
+
+  // Non-blocking geolocation for proximity bias; ignore denial / unavailability.
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !navigator.geolocation) return;
+    let cancelled = false;
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        if (!cancelled) {
+          setGeoBias({ lat: pos.coords.latitude, lon: pos.coords.longitude });
+        }
+      },
+      () => {
+        /* permission denied or unavailable — search still works US-wide */
+      },
+      { enableHighAccuracy: false, maximumAge: 600_000, timeout: 8_000 }
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const effectiveBias = biasPoint ?? geoBias;
 
   useEffect(() => {
     if (skipSearchRef.current) {
@@ -58,34 +86,10 @@ const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
       setIsSearching(true);
 
       try {
-        const url =
-          `https://nominatim.openstreetmap.org/search?format=json&addressdetails=0&limit=5` +
-          `&q=${encodeURIComponent(query)}`;
-        const response = await fetch(url, {
+        const unique = await searchLocations(query, {
+          bias: effectiveBias,
+          limit: 5,
           signal: controller.signal,
-          headers: { Accept: 'application/json' },
-        });
-        if (!response.ok) {
-          setSuggestions([]);
-          return;
-        }
-        const results = await response.json();
-        if (!Array.isArray(results)) {
-          setSuggestions([]);
-          return;
-        }
-        const mapped: LocationSuggestion[] = results.map((r: { display_name: string; lat: string; lon: string }) => ({
-          label: r.display_name,
-          lat: parseFloat(r.lat),
-          lon: parseFloat(r.lon),
-        }));
-        // Nominatim sometimes returns near-identical hits; keep the first of each cluster.
-        const seen = new Set<string>();
-        const unique = mapped.filter(s => {
-          const key = `${s.lat.toFixed(4)},${s.lon.toFixed(4)}`;
-          if (seen.has(key)) return false;
-          seen.add(key);
-          return true;
         });
         setSuggestions(unique);
         setOpen(unique.length > 0);
@@ -103,7 +107,7 @@ const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
       window.clearTimeout(timer);
       abortRef.current?.abort();
     };
-  }, [value, disabled]);
+  }, [value, disabled, effectiveBias]);
 
   const choose = (suggestion: LocationSuggestion) => {
     skipSearchRef.current = true;

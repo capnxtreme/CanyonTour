@@ -21,6 +21,10 @@ beforeEach(() => {
       ],
     })
   );
+  vi.stubGlobal('navigator', {
+    ...navigator,
+    geolocation: undefined,
+  });
 });
 
 afterEach(() => {
@@ -28,7 +32,7 @@ afterEach(() => {
 });
 
 describe('LocationAutocomplete', () => {
-  test('fetches and shows Nominatim suggestions after debounce', async () => {
+  test('fetches US-scoped Nominatim suggestions after debounce', async () => {
     const onChange = vi.fn();
 
     const { rerender } = render(
@@ -48,8 +52,134 @@ describe('LocationAutocomplete', () => {
       { timeout: 2000 }
     );
 
+    const requestedUrl = (fetch as ReturnType<typeof vi.fn>).mock.calls[0][0] as string;
+    expect(requestedUrl).toContain('nominatim.openstreetmap.org');
+    expect(requestedUrl).toContain('countrycodes=us');
+
     expect(screen.getByText(/Jamul, San Diego County/)).toBeInTheDocument();
     expect(screen.getByText(/Jamul Indian Village/)).toBeInTheDocument();
+  });
+
+  test('passes soft viewbox bias when biasPoint is provided', async () => {
+    const onChange = vi.fn();
+    const bias = { lat: 32.79, lon: -116.96 };
+
+    render(
+      <LocationAutocomplete
+        id="end"
+        label="End"
+        value="Wynola"
+        biasPoint={bias}
+        onChange={onChange}
+      />
+    );
+
+    await waitFor(
+      () => {
+        expect(fetch).toHaveBeenCalled();
+      },
+      { timeout: 2000 }
+    );
+
+    const requestedUrl = (fetch as ReturnType<typeof vi.fn>).mock.calls[0][0] as string;
+    expect(requestedUrl).toContain('countrycodes=us');
+    expect(requestedUrl).toContain('viewbox=');
+    expect(requestedUrl).toContain('bounded=0');
+  });
+
+  test('falls back to Photon US results when Nominatim returns nothing', async () => {
+    (fetch as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => [],
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          features: [
+            {
+              geometry: { coordinates: [-116.9355, 32.7435], type: 'Point' },
+              properties: {
+                name: "Hooley's Public House",
+                city: 'El Cajon',
+                state: 'California',
+                country: 'United States',
+                countrycode: 'US',
+              },
+            },
+          ],
+        }),
+      });
+
+    render(
+      <LocationAutocomplete
+        id="start"
+        label="Start"
+        value="Hooley's"
+        biasPoint={{ lat: 32.79, lon: -116.96 }}
+        onChange={vi.fn()}
+      />
+    );
+
+    await waitFor(
+      () => {
+        expect(screen.getByRole('listbox')).toBeInTheDocument();
+      },
+      { timeout: 2000 }
+    );
+
+    expect(screen.getByText(/Hooley's Public House/)).toBeInTheDocument();
+    const photonUrl = (fetch as ReturnType<typeof vi.fn>).mock.calls[1][0] as string;
+    expect(photonUrl).toContain('photon.komoot.io');
+    expect(photonUrl).toContain('lat=32.79');
+    expect(photonUrl).toContain('lon=-116.96');
+  });
+
+  test('uses browser geolocation as bias when biasPoint is absent', async () => {
+    const getCurrentPosition = vi.fn((success: PositionCallback) => {
+      success({
+        coords: {
+          latitude: 32.7157,
+          longitude: -117.1611,
+          accuracy: 100,
+          altitude: null,
+          altitudeAccuracy: null,
+          heading: null,
+          speed: null,
+          toJSON() {
+            return this;
+          },
+        },
+        timestamp: Date.now(),
+        toJSON() {
+          return this;
+        },
+      } as GeolocationPosition);
+    });
+
+    vi.stubGlobal('navigator', {
+      ...navigator,
+      geolocation: { getCurrentPosition, watchPosition: vi.fn(), clearWatch: vi.fn() },
+    });
+
+    render(
+      <LocationAutocomplete id="start" label="Start" value="Julian" onChange={vi.fn()} />
+    );
+
+    await waitFor(
+      () => {
+        expect(getCurrentPosition).toHaveBeenCalled();
+        const urls = (fetch as ReturnType<typeof vi.fn>).mock.calls.map(
+          (call) => call[0] as string
+        );
+        // Geolocation may resolve after the first keystroke search; a later
+        // request should include the soft proximity viewbox.
+        expect(urls.some((url) => url.includes('viewbox=') && url.includes('bounded=0'))).toBe(
+          true
+        );
+      },
+      { timeout: 2000 }
+    );
   });
 
   test('selecting a suggestion calls onSelect with coords', async () => {

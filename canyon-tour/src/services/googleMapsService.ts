@@ -1,12 +1,21 @@
 import { calculateDistance } from '../utils/routingUtils';
 import { getGoogleMapsApiKey } from '../utils/env';
+import { geocodeUsLocation, LocationBias } from './locationSearch';
 
-export const geocodeLocation = async (location: string): Promise<{ lat: number; lon: number } | null> => {
+export interface GeocodeOptions {
+  /** Soft proximity bias (e.g. start coords when resolving the end). */
+  bias?: LocationBias | null;
+}
+
+export const geocodeLocation = async (
+  location: string,
+  options: GeocodeOptions = {}
+): Promise<{ lat: number; lon: number } | null> => {
     const apiKey = getGoogleMapsApiKey();
     if (!apiKey) {
-      // Keyless mode: fall back to OSM Nominatim so route discovery still works.
-      console.log('1. Geocoding location with Nominatim (no Google API key set):', location);
-      return geocodeWithNominatim(location);
+      // Keyless mode: US-scoped Nominatim + Photon so POIs resolve in the US.
+      console.log('1. Geocoding location with Nominatim/Photon (no Google API key set):', location);
+      return geocodeUsLocation(location, { bias: options.bias ?? null });
     }
 
     console.log('1. Geocoding location with Google API:', location);
@@ -39,30 +48,6 @@ export const geocodeLocation = async (location: string): Promise<{ lat: number; 
       return null;
     }
   };
-
-const geocodeWithNominatim = async (location: string): Promise<{ lat: number; lon: number } | null> => {
-  try {
-    const url = `https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(location)}`;
-    const response = await fetch(url, {
-      headers: { 'Accept': 'application/json' }
-    });
-    if (!response.ok) {
-      console.error('  - ❌ Nominatim request failed:', response.status, response.statusText);
-      return null;
-    }
-    const results = await response.json();
-    if (Array.isArray(results) && results.length > 0) {
-      const coords = { lat: parseFloat(results[0].lat), lon: parseFloat(results[0].lon) };
-      console.log('  - ✅ Successfully geocoded via Nominatim:', location, '→', coords);
-      return coords;
-    }
-    console.log('  - ❌ Nominatim found no results for:', location);
-    return null;
-  } catch (error) {
-    console.error('  - ❌ Nominatim geocoding error:', error);
-    return null;
-  }
-};
 
 export const getEnhancedRouteBoundingBoxFromCoords = async (startCoords: { lat: number, lon: number }, endCoords: { lat: number, lon: number }): Promise<string | null> => {
   console.log('2. Calculating enhanced route bounding box from coordinates...');

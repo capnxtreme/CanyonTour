@@ -343,12 +343,15 @@ describe('corridor-diverse selection + titles', () => {
 });
 
 describe('pathToWaypoints (fastest-path divergence anchoring)', () => {
-  test('uses zero waypoints when the scenic route is already the fastest path', () => {
+  test('uses zero waypoints on a short mild corridor that is already the fastest path', () => {
+    // Short / mild-twist single corridor stays under the protected-canyon
+    // lock thresholds — no divergence alternate and no canyon lock → 0 pins.
     const osm = buildSingleCorridorNetwork();
     const graph = buildRoadGraph(osm);
     const profile = CORE_SCENIC_PROFILE;
     const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, profile)!;
     expect(path).toBeDefined();
+    expect(path.totalLengthMeters).toBeLessThan(4500);
 
     const fastest = findFastestPath(graph, NODE_A_ID, NODE_B_ID)!;
     expect(fastest.edges.map(e => e.id)).toEqual(path.edges.map(e => e.id));
@@ -444,16 +447,15 @@ describe('pathToWaypoints (fastest-path divergence anchoring)', () => {
     });
   });
 
-  test('does not waste the full 9-pin budget when a single anchor suffices', () => {
+  test('does not waste the full 9-pin budget when a few canyon locks suffice', () => {
     const osm = buildScenicWithHighwayBypass();
     const graph = buildRoadGraph(osm);
     const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
     const waypoints = pathToWaypoints(path, CORE_SCENIC_PROFILE, graph);
 
-    // Divergence + coverage may densify, then backward pruning collapses to
-    // the minimum pins that still lock the canyon against the primary bypass.
+    // Protected canyon locks (~1 / 10 km) + pruned densify stay well under 9.
     expect(waypoints.length).toBeGreaterThan(0);
-    expect(waypoints.length).toBeLessThanOrEqual(3);
+    expect(waypoints.length).toBeLessThanOrEqual(5);
   });
 
   test('prefers a long uninterrupted edge over a short edge next to a side-street junction', () => {
@@ -502,10 +504,10 @@ describe('pathToWaypoints (fastest-path divergence anchoring)', () => {
 });
 
 describe('pathToWaypoints (backward pruning)', () => {
-  test('prunes redundant mid-corridor pins once the canyon is already locked', () => {
+  test('prunes redundant densify pins but keeps protected canyon locks', () => {
     // Long scenic secondary (~55 km) with a parallel primary bypass. Coverage
-    // densifies many mid-canyon pins; pruning must collapse redundant interior
-    // pins while keeping outermost locks so avoid=highways cannot peel off.
+    // densifies many mid-canyon pins; pruning must collapse unprotected densify
+    // while retaining protected canyon locks (~1 / 10 km).
     const osm = buildLongCanyonWithArterialBypass();
     const graph = buildRoadGraph(osm);
     const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
@@ -516,10 +518,10 @@ describe('pathToWaypoints (backward pruning)', () => {
     expect(fastestAvoiding.edges.some(e => e.tags.name === 'Long Canyon')).toBe(false);
 
     const waypoints = pathToWaypoints(path, CORE_SCENIC_PROFILE, graph);
-    expect(waypoints.length).toBeGreaterThan(0);
-    // Well under the 9-pin budget — dense coverage along one locked corridor
-    // must not survive pruning.
-    expect(waypoints.length).toBeLessThanOrEqual(3);
+    // ~55 km canyon → several protected locks; still under the 9-pin cap and
+    // well above the old "collapse to 0 / 1" regression.
+    expect(waypoints.length).toBeGreaterThanOrEqual(3);
+    expect(waypoints.length).toBeLessThanOrEqual(9);
     expect(waypoints.every(wp => wp.location === 'Long Canyon')).toBe(true);
 
     // Every retained pin still clears snap-risk junctions (≥200 m).
@@ -544,11 +546,29 @@ describe('pathToWaypoints (backward pruning)', () => {
     expect(fastestOpen.edges.some(e => e.tags.name === 'State Route Bypass')).toBe(true);
   });
 
-  test('emits zero pins on an unbranched corridor with no alternate', () => {
-    const osm = buildSingleCorridorNetwork();
+  test('long twisty canyon keeps protected anchors even when local fastest agrees', () => {
+    // Unbranched long high-twist secondary: findFastestPath matches scenic, so
+    // divergence alone would place 0 pins — protected canyon locks must still
+    // retain anchors (never prune back to 0).
+    const osm = buildLongTwistySingleCanyon();
     const graph = buildRoadGraph(osm);
     const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
-    expect(pathToWaypoints(path, CORE_SCENIC_PROFILE, graph)).toEqual([]);
+    expect(path.totalLengthMeters).toBeGreaterThan(20000);
+    expect(path.averageTwistiness).toBeGreaterThanOrEqual(1.2);
+
+    const fastest = findFastestPath(graph, NODE_A_ID, NODE_B_ID, { avoidHighways: true })!;
+    expect(fastest.edges.map(e => e.id)).toEqual(path.edges.map(e => e.id));
+
+    const waypoints = pathToWaypoints(path, CORE_SCENIC_PROFILE, graph);
+    // ~25 km canyon → at least 2 protected locks (~1 / 10 km).
+    expect(waypoints.length).toBeGreaterThanOrEqual(2);
+    expect(waypoints.length).toBeLessThanOrEqual(5);
+    expect(waypoints.every(wp => wp.location === 'Lone Canyon')).toBe(true);
+
+    const junctions = collectJunctionCoordinates(graph);
+    waypoints.forEach(wp => {
+      expect(clearanceToJunctions(wp.coordinates!, junctions)).toBeGreaterThanOrEqual(200);
+    });
   });
 });
 
@@ -726,6 +746,49 @@ function buildSpurNetworkForEntranceLock(): { elements: any[] } {
  * Lyons-style canyon where coverage densifies mid-corridor pins that pruning
  * should later collapse.
  */
+/**
+ * ~25 km unbranched high-twist secondary — no arterial alternate, so local
+ * findFastestPath matches the scenic path. Protected canyon locks must still
+ * place anchors Google Maps can follow.
+ */
+function buildLongTwistySingleCanyon(): { elements: any[] } {
+  const elements: any[] = [];
+  const addNode = (id: number, lat: number, lon: number) => {
+    elements.push({ type: 'node', id, lat, lon });
+  };
+
+  const westLon = -117.05;
+  const eastLon = -116.78; // ~25 km
+  const baseLat = 32.72;
+
+  addNode(NODE_A_ID, baseLat, westLon);
+  addNode(NODE_B_ID, baseLat, eastLon);
+
+  const canyonIds = [NODE_A_ID];
+  const steps = 22;
+  for (let i = 1; i < steps; i++) {
+    const id = 700 + i;
+    const lat = baseLat + (i % 2 === 1 ? 0.016 : 0);
+    addNode(id, lat, westLon + (eastLon - westLon) * (i / steps));
+    canyonIds.push(id);
+  }
+  canyonIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 7100,
+    nodes: canyonIds,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '40 mph',
+      name: 'Lone Canyon',
+    },
+  });
+
+  return { elements };
+}
+
 function buildLongCanyonWithArterialBypass(): { elements: any[] } {
   const elements: any[] = [];
   const addNode = (id: number, lat: number, lon: number) => {

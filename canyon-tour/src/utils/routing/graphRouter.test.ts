@@ -1,5 +1,7 @@
 import {
   edgeCost,
+  edgeTravelTimeSeconds,
+  twistinessSpeedFactor,
   findBestPath,
   findFastestPath,
   CORE_SCENIC_PROFILE,
@@ -120,6 +122,31 @@ describe('edgeCost', () => {
   });
 });
 
+describe('twistinessSpeedFactor / edgeTravelTimeSeconds', () => {
+  test('high-twistiness roads have slower effective speed than straight roads of the same class', () => {
+    expect(twistinessSpeedFactor(0.5)).toBe(1);
+    expect(twistinessSpeedFactor(1.2)).toBe(1);
+    expect(twistinessSpeedFactor(3.5)).toBeLessThan(0.75);
+    expect(twistinessSpeedFactor(3.5)).toBeGreaterThan(0.5);
+
+    const straight = makeEdge({
+      twistiness: 0.2,
+      lengthMeters: 5000,
+      highway: 'secondary',
+      tags: { highway: 'secondary', lanes: '2', surface: 'asphalt', maxspeed: '45 mph' },
+    });
+    const twisty = makeEdge({
+      twistiness: 3.5,
+      lengthMeters: 5000,
+      highway: 'secondary',
+      tags: { highway: 'secondary', lanes: '2', surface: 'asphalt', maxspeed: '45 mph' },
+    });
+
+    // Same tagged speed + length → twisty canyon takes longer (Google ~25–30 mph).
+    expect(edgeTravelTimeSeconds(twisty)).toBeGreaterThan(edgeTravelTimeSeconds(straight) * 1.25);
+  });
+});
+
 describe('findFastestPath', () => {
   test('prefers the motorway bypass over a slower scenic canyon', () => {
     const graph = buildRoadGraph(buildScenicWithHighwayBypass());
@@ -135,6 +162,24 @@ describe('findFastestPath', () => {
     expect(fastest).toBeDefined();
     expect(fastest.edges.every(e => e.tags.name === 'State Route Bypass')).toBe(true);
     expect(fastest.edges.every(e => e.highway === 'primary')).toBe(true);
+  });
+
+  test('with avoidHighways, still uses trunk surface highways (CA-67 class)', () => {
+    // Google avoid=highways blocks motorways only — trunk state highways stay open.
+    const osm = buildScenicWithHighwayBypass();
+    // Retag the primary bypass as trunk (models CA-67 / CA-78).
+    const sr = osm.elements.find((e: { type: string; id: number }) => e.type === 'way' && e.id === 5003);
+    expect(sr).toBeDefined();
+    (sr as { tags: Record<string, string> }).tags.highway = 'trunk';
+    (sr as { tags: Record<string, string> }).tags.name = 'Trunk State Route';
+
+    const graph = buildRoadGraph(osm);
+    const fastest = findFastestPath(graph, NODE_A_ID, NODE_B_ID, { avoidHighways: true })!;
+    expect(fastest).toBeDefined();
+    expect(fastest.edges.every(e => e.tags.name === 'Trunk State Route')).toBe(true);
+    expect(fastest.edges.every(e => e.highway === 'trunk')).toBe(true);
+    // Motorway still blocked.
+    expect(fastest.edges.some(e => e.highway === 'motorway')).toBe(false);
   });
 
   test('scenic core refuses the motorway even when it is fastest', () => {

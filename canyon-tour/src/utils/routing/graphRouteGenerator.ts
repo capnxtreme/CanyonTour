@@ -57,6 +57,17 @@ const SKIP_TOLERANCE_WEIGHTED_METERS = 400;
  */
 const CANYON_COVERAGE_SPACING_METERS = 5500;
 /**
+ * Substantial contiguous canyon runs (secondary/tertiary/unclassified) at or
+ * above this length get at least one protected anchor pin — independent of
+ * whether findFastestPath already diverged — so Google cannot peel onto
+ * CA-94 / CA-67 / Dehesa when our local travel-time model agrees.
+ */
+const MIN_PROTECTED_CANYON_METERS = 4500;
+/** Protected canyon locks: roughly one pin per this spacing on long runs. */
+const PROTECTED_CANYON_SPACING_METERS = 10000;
+/** Length-weighted average twistiness required to treat a run as a canyon lock. */
+const MIN_PROTECTED_CANYON_TWISTINESS = 1.2;
+/**
  * Keep pins this far from snap-risk junctions (degree≥3 nodes that touch a
  * residential / tertiary / unclassified side street). Primary through-
  * junctions alone do not count — canyon-mouth anchors near a state route
@@ -746,16 +757,21 @@ interface SkippedStretch {
  * 4. Drop one mid-segment pin on that stretch (away from junctions).
  * 5. Repeat until the fastest stitch follows the scenic route (within
  *    tolerance) or we hit the 9-waypoint cap.
- * 6. Densify long canyon-class runs (coverage pass).
- * 7. Lock the far entrance of a destination spur (approach / first-third)
+ * 6. Guarantee protected canyon-corridor anchors on every substantial
+ *    twisty secondary/tertiary/unclassified run (≥~4.5 km, elevated
+ *    twistiness) — independent of divergence — with ~1 pin per 10 km on
+ *    long canyons so prune cannot strip Lyons Valley–class corridors to 0.
+ * 7. Densify long canyon-class runs (unprotected coverage pass).
+ * 8. Lock the far entrance of a destination spur (approach / first-third)
  *    so Google cannot approach the destination-side pin from the near side
  *    and U-turn — protected from pruning.
- * 8. For corridor-diverse alternatives, lock the longest unique stretch
+ * 9. For corridor-diverse alternatives, lock the longest unique stretch
  *    versus earlier options with a protected junction-cleared pin (Google
  *    otherwise snaps back to the previous option's faster corridor).
- * 9. Backward-prune any non-protected mid-corridor pin whose neighbors
+ * 10. Backward-prune any non-protected mid-corridor pin whose neighbors
  *    already lock the corridor (fastest path under the same avoidHighways
- *    mode as the share URL still follows scenic).
+ *    mode as the share URL still follows scenic). Protected canyon / spur /
+ *    unique-corridor locks are never removed.
  */
 export function pathToWaypoints(
   path: GraphPath,
@@ -809,9 +825,22 @@ export function pathToWaypoints(
     pins.sort((a, b) => a.distanceAlong - b.distanceAlong);
   }
 
-  // Coverage pass: when divergence already proved Google would leave the
-  // corridor, keep anchoring long canyon runs up to the 9-pin budget so a
-  // primary arterial can't peel off between sparse mid-canyon pins.
+  // Guaranteed canyon locks: every substantial twisty canyon run gets
+  // protected junction-cleared anchors (~1 per 10 km) even when our local
+  // travel-time model already agrees with the scenic path (so prune cannot
+  // wipe Lyons Valley–class corridors back to 0 pins).
+  ensureProtectedCanyonLocks(
+    path,
+    polyline,
+    cumulative,
+    edgeRanges,
+    pins,
+    totalLength,
+    junctions
+  );
+
+  // Coverage densify: extra mid-canyon pins (unprotected) so a primary
+  // arterial can't peel off between sparse locks; prune may thin these.
   if (pins.length > 0) {
     ensureCanyonCoveragePins(
       path,
@@ -985,20 +1014,8 @@ interface PathAnchor {
   distanceAlong: number;
 }
 
-/**
- * Place additional mid-edge pins along long canyon-class runs so Google stays
- * glued to the corridor even when our avoid=highways travel-time model already
- * agrees with the scenic path (and divergence therefore stops early).
- */
-function ensureCanyonCoveragePins(
-  path: GraphPath,
-  polyline: { point: Coordinates; edgeIndex: number }[],
-  cumulative: number[],
-  edgeRanges: EdgeDistanceRange[],
-  pins: DivergencePin[],
-  totalLength: number,
-  junctions: Coordinates[]
-): void {
+/** Contiguous canyon-class edge-index runs on the scenic path (name-free). */
+function findCanyonClassRuns(path: GraphPath): number[][] {
   const canyonRuns: number[][] = [];
   let current: number[] = [];
   path.edges.forEach((edge, index) => {
@@ -1010,8 +1027,82 @@ function ensureCanyonCoveragePins(
     }
   });
   if (current.length > 0) canyonRuns.push(current);
+  return canyonRuns;
+}
 
-  for (const run of canyonRuns) {
+function runTwistiness(path: GraphPath, run: number[]): number {
+  let twistSum = 0;
+  let lengthSum = 0;
+  for (const idx of run) {
+    const edge = path.edges[idx];
+    twistSum += edge.twistiness * edge.lengthMeters;
+    lengthSum += edge.lengthMeters;
+  }
+  return lengthSum > 0 ? twistSum / lengthSum : 0;
+}
+
+/**
+ * Guarantee protected junction-cleared anchors on every substantial twisty
+ * canyon corridor — independent of findFastestPath divergence. Long runs
+ * (Lyons Valley–class, 15–30+ km) get ~1 protected pin per 10 km (2–3+ pins);
+ * shorter qualifying runs get at least one. Prune never drops these locks.
+ */
+function ensureProtectedCanyonLocks(
+  path: GraphPath,
+  polyline: { point: Coordinates; edgeIndex: number }[],
+  cumulative: number[],
+  edgeRanges: EdgeDistanceRange[],
+  pins: DivergencePin[],
+  totalLength: number,
+  junctions: Coordinates[]
+): void {
+  for (const run of findCanyonClassRuns(path)) {
+    const length = runLengthMeters(path, run);
+    if (length < MIN_PROTECTED_CANYON_METERS) continue;
+    if (runTwistiness(path, run) < MIN_PROTECTED_CANYON_TWISTINESS) continue;
+
+    const startDist = edgeRanges[run[0]]?.startDistance ?? 0;
+    const endDist = edgeRanges[run[run.length - 1]]?.endDistance ?? startDist;
+    if (!Number.isFinite(startDist) || !Number.isFinite(endDist) || endDist <= startDist) {
+      continue;
+    }
+
+    const lockCount = Math.max(1, Math.round(length / PROTECTED_CANYON_SPACING_METERS));
+    for (let i = 0; i < lockCount; i++) {
+      const fraction = (i + 0.5) / lockCount;
+      const targetDistance = startDist + (endDist - startDist) * fraction;
+      placeProtectedUniqueLockPin(
+        path,
+        polyline,
+        cumulative,
+        edgeRanges,
+        run,
+        targetDistance,
+        pins,
+        totalLength,
+        junctions
+      );
+    }
+  }
+}
+
+/**
+ * Place additional mid-edge pins along long canyon-class runs so Google stays
+ * glued to the corridor even when our avoid=highways travel-time model already
+ * agrees with the scenic path (and divergence therefore stops early).
+ * These densify pins are unprotected — prune may thin them once protected
+ * canyon locks already hold the corridor.
+ */
+function ensureCanyonCoveragePins(
+  path: GraphPath,
+  polyline: { point: Coordinates; edgeIndex: number }[],
+  cumulative: number[],
+  edgeRanges: EdgeDistanceRange[],
+  pins: DivergencePin[],
+  totalLength: number,
+  junctions: Coordinates[]
+): void {
+  for (const run of findCanyonClassRuns(path)) {
     if (pins.length >= MAX_WAYPOINTS) break;
     const runStart = edgeRanges[run[0]]?.startDistance ?? 0;
     const runEnd = edgeRanges[run[run.length - 1]]?.endDistance ?? 0;

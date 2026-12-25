@@ -223,15 +223,16 @@ Requirements that drive the graph router and share-URL pins:
    `avoidHighways` skips only limited-access `motorway` / `motorway_link`
    (matching Google Maps) — **not** surface `trunk` / `trunk_link` state
    highways like CA-67 / CA-78 — so divergence sees those arterial peels.
-4c. **Protected canyon corridor locks**: independently of divergence, every
-   contiguous secondary/tertiary/unclassified run ≥~4.5 km with elevated
-   twistiness (≥1.2 length-weighted) gets junction-cleared (≥200 m)
-   **protected** anchor pins (~1 per 15 km on long canyons, so ~2 clean
-   pins on a ~28 km Lyons Valley–class corridor). Pins are never placed
-   within ~4 km of Start (so short approach connectors cannot force a
-   Google U-turn) or ~1.5 km of End (so destination spurs can still lock).
-   `pruneRedundantPins` never drops these locks (still respects the 9-pin
-   cap and ≥1.6 km pin separation).
+4c. **Protected canyon corridor locks**: after via / far-entrance / divergence
+   (and unique-corridor on Options 2–3), remaining slots may lock high-twist
+   sub-runs of secondary/tertiary/unclassified (≥~8 km, length-weighted
+   twistiness ≥1.2, **and** per-edge twistiness ≥2.0 so mild suburban
+   secondaries chained onto a canyon never absorb slots). Junction-cleared
+   (≥200 m) **protected** anchors (~1 per 15 km), longest-first, hard-capped
+   (≤3 on Option 1, ≤2 on Options 2–3). Same contiguous run never stacks a
+   canyon-lock on top of unique-corridor / divergence. Pins are never placed
+   within ~4 km of Start or ~1.5 km of End. `pruneRedundantPins` never drops
+   these locks (still respects the 9-pin cap and ≥1.6 km pin separation).
 5. **Universal share URLs**: emit official Google Maps Directions Universal
    URLs (`https://www.google.com/maps/dir/?api=1&origin=…&destination=…&waypoints=…&travelmode=driving`).
    `avoid=highways` is **conditional per option**: when the scenic `GraphPath`
@@ -242,12 +243,18 @@ Requirements that drive the graph router and share-URL pins:
    Google off I-5/I-15. When the path relies on a substantial motorway /
    freeway leg, omit `avoid=highways` and run divergence with freeways open so
    Google can follow that bridge. Toll avoidance still follows the preferences panel.
-5a. **Twistiness-weighted pin budget**: divergence ranks skipped stretches by
-   twistiness-weighted length (quadratic twist boost; high-twist primary counts
-   as canyon-class). On long routes (≥~120 km), divergence leaves reserved slots
-   for protected canyon locks and widens min pin separation near the 9-pin cap
-   so a 50+ km unpinned high-twist canyon always beats tightly packed 5–9 km
-   low-twist suburban peels.
+5a. **Divergence-first pin budget (no pre-lock starvation)**: force-via and
+   destination-spur far-entrance lock first; then iterative fastest-path
+   divergence owns nearly the full 9-pin budget (only holding back already-
+   placed via/spur slots plus at most one unique-corridor slot on Options
+   2–3). Canyon locks never reserve a large pre-budget that leaves a
+   200+ km route with a single divergence pin. Divergence ranks skipped
+   stretches by twistiness-weighted length (quadratic twist boost; high-twist
+   primary counts as canyon-class). On long routes (≥~120 km) min pin
+   separation widens near the cap. After canyon/unique locks, a gap-refill
+   pass may evict a weaker canyon lock when a ≥~25 km weighted skipped
+   stretch remains — so an 80+ km unpinned loop (CA-79–class) always beats
+   packed short suburban peels.
 5b. **Unified scenic options (not personality profiles)**: one core scenic
    cost profile generates Option 1. Up to two more corridor-diverse options
    are produced by soft-penalizing *interior* edges of earlier winners
@@ -302,10 +309,17 @@ Requirements that drive the graph router and share-URL pins:
    edge IDs against earlier kept paths and find the longest contiguous
    unique corridor stretch (≥3 km of secondary/tertiary/unclassified/primary).
    Place a junction-cleared (≥200 m) protected pin near that stretch's
-   midpoint; if the unique stretch exceeds 20 km, also lock ~25% and ~75%
-   so Google cannot fall back to the previous option's faster corridor.
+   midpoint; if the unique stretch exceeds 20 km, lock ~33% and ~67%; if it
+   exceeds ~80 km, lock ~25% / ~50% / ~75% so a far CA-79–class third is not
+   bare. Never stack a canyon-lock on the same contiguous unique run.
    Name-free: edge-set comparison only. These pins are protected from
    backward pruning.
+6f. **Large-gap coverage**: after divergence / unique / canyon locks, if any
+   consecutive pin gap (including start→first and last→end) is ≥~45 km,
+   place a protected coverage pin near the midpoint even when local
+   fastest already agrees — Google still peels onto arterials our model
+   keeps. Prevents 80+ km unpinned loops on long Options 2–3 where densify
+   is skipped.
 7. **No retracing / contiguous routes**: Dijkstra never revisits a node within
    a single search. Across concatenated corridor-completion legs, out-and-back
    spurs are stripped using *travelled* direction from `nodeIds` (not stored

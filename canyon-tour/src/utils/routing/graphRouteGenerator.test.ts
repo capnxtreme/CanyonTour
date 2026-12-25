@@ -521,6 +521,63 @@ describe('pathToWaypoints (fastest-path divergence anchoring)', () => {
     }
   });
 
+  test('pre-locks do not starve divergence on a long alternative with an 80 km far loop', () => {
+    // Models Bird Rock → Palomar Option 2: many early short twisty suburban
+    // peels + a unique mid corridor + an ~80 km far high-twist loop that
+    // fastest would skip. Canyon/unique pre-locks must not eat the 9-pin
+    // budget before divergence covers the far loop, and must not stack
+    // unique-corridor + canyon-lock on the same road.
+    const osm = buildPreLockStarvationNetwork();
+    const graph = buildRoadGraph(osm);
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
+    expect(path.totalLengthMeters).toBeGreaterThan(150000);
+    expect(path.edges.some(e => e.tags.name === 'Far Loop Canyon')).toBe(true);
+
+    // Prior option shares the early suburb approach so mid/far stretches are
+    // "unique corridor" on this alternative.
+    const priorPath = {
+      ...path,
+      edges: path.edges.filter(e => e.tags.name === 'Short Suburb A'),
+    };
+    expect(priorPath.edges.length).toBeGreaterThan(0);
+
+    const waypoints = pathToWaypoints(
+      path,
+      CORE_SCENIC_PROFILE,
+      graph,
+      null,
+      [priorPath as typeof path]
+    );
+    expect(waypoints.length).toBeGreaterThan(0);
+    expect(waypoints.length).toBeLessThanOrEqual(9);
+
+    // The 80 km far loop must get at least one pin.
+    const farPins = waypoints.filter(wp => wp.location === 'Far Loop Canyon');
+    expect(farPins.length).toBeGreaterThanOrEqual(1);
+
+    // No huge unpinned gap: at least one far-loop pin past the unique mid
+    // corridor mouth (~-117.15), well into the 80 km loop.
+    const farLons = farPins.map(wp => wp.coordinates!.lon);
+    expect(Math.max(...farLons)).toBeGreaterThan(-117.0);
+
+    // Never stack unique-corridor + canyon-lock on the same named road.
+    const byRoad = new Map<string, Set<string>>();
+    for (const wp of waypoints) {
+      const reasons = byRoad.get(wp.location) ?? new Set();
+      if (wp.pinReason) reasons.add(wp.pinReason);
+      byRoad.set(wp.location, reasons);
+    }
+    for (const [, reasons] of byRoad) {
+      expect(reasons.has('unique-corridor') && reasons.has('canyon-lock')).toBe(false);
+    }
+
+    // Short suburban peels must not dominate the pin budget.
+    const shortSuburbPins = waypoints.filter(
+      wp => wp.location === 'Short Suburb A' || wp.location === 'Short Suburb B'
+    );
+    expect(shortSuburbPins.length).toBeLessThanOrEqual(farPins.length + 1);
+  });
+
   test('places its waypoint mid-canyon against the non-freeway shortcut', () => {
     const osm = buildScenicWithHighwayBypass();
     const graph = buildRoadGraph(osm);
@@ -1268,6 +1325,92 @@ function buildLongSuburbanThenBigCanyonNetwork(): { elements: any[] } {
   elements.push({
     type: 'way',
     id: 9700,
+    nodes: arterialIds,
+    tags: {
+      highway: 'primary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '55 mph',
+      name: 'Fast Arterial',
+    },
+  });
+
+  return { elements };
+}
+
+/**
+ * Long alternative-style corridor: two early short twisty suburb secondaries,
+ * a mid unique corridor, then an ~80 km far high-twist loop — all with a
+ * parallel primary so divergence sees peels. Used to regress canyon/unique
+ * pre-lock starvation of the far loop (Bird Rock → Palomar Option 2).
+ */
+function buildPreLockStarvationNetwork(): { elements: any[] } {
+  const elements: any[] = [];
+  const addNode = (id: number, lat: number, lon: number) => {
+    elements.push({ type: 'node', id, lat, lon });
+  };
+
+  const westLon = -117.55;
+  const afterA = -117.45; // ~10 km short suburb A
+  const afterB = -117.35; // ~10 km short suburb B
+  const afterUnique = -117.15; // ~20 km unique mid corridor
+  const eastLon = -116.35; // ~80 km far loop
+  const baseLat = 32.72;
+
+  addNode(NODE_A_ID, baseLat, westLon);
+  addNode(8101, baseLat, afterA);
+  addNode(8102, baseLat, afterB);
+  addNode(8103, baseLat, afterUnique);
+  addNode(NODE_B_ID, baseLat, eastLon);
+
+  const pushTwistyWay = (
+    wayId: number,
+    fromId: number,
+    toId: number,
+    fromLon: number,
+    toLon: number,
+    nodeBase: number,
+    steps: number,
+    wobble: number,
+    name: string
+  ) => {
+    const ids = [fromId];
+    for (let i = 1; i < steps; i++) {
+      const id = nodeBase + i;
+      addNode(id, baseLat + (i % 2 === 1 ? wobble : 0), fromLon + (toLon - fromLon) * (i / steps));
+      ids.push(id);
+    }
+    ids.push(toId);
+    elements.push({
+      type: 'way',
+      id: wayId,
+      nodes: ids,
+      tags: {
+        highway: 'secondary',
+        lanes: '2',
+        surface: 'asphalt',
+        maxspeed: '40 mph',
+        name,
+      },
+    });
+  };
+
+  pushTwistyWay(9801, NODE_A_ID, 8101, westLon, afterA, 8200, 8, 0.012, 'Short Suburb A');
+  pushTwistyWay(9802, 8101, 8102, afterA, afterB, 8300, 8, 0.012, 'Short Suburb B');
+  pushTwistyWay(9803, 8102, 8103, afterB, afterUnique, 8400, 14, 0.014, 'Unique Mid Canyon');
+  pushTwistyWay(9804, 8103, NODE_B_ID, afterUnique, eastLon, 8500, 36, 0.016, 'Far Loop Canyon');
+
+  // Parallel primary arterial (avoid=highways fastest peel).
+  const arterialIds = [NODE_A_ID];
+  for (let i = 1; i <= 30; i++) {
+    const id = 8600 + i;
+    addNode(id, baseLat - 0.025, westLon + (eastLon - westLon) * (i / 31));
+    arterialIds.push(id);
+  }
+  arterialIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 9900,
     nodes: arterialIds,
     tags: {
       highway: 'primary',

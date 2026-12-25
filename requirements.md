@@ -87,7 +87,9 @@ A web application that helps users plan and share scenic canyon drives with frie
    non-functional Add Custom Waypoint UI.
 4. **1-click share on every route card**: Open in Google Maps, Copy Link
    (with Copied! feedback), QR toggle, and **Copy Debug** (self-contained
-   `#route=CT1....` replay URL) — no extra Generate step.
+   `#route=CT1....` replay URL) — no extra Generate step. No per-waypoint
+   checkbox list on cards (pins stay on the map; Avoid-road chips + Force via
+   remain the override controls).
 5. **US miles by default** on cards/map overlays (`57.1 mi · 1h 36m`), with
    singular/plural waypoint copy.
 6. **Road-name dedupe for titles/descriptions**: normalize equivalent OSM
@@ -233,11 +235,19 @@ Requirements that drive the graph router and share-URL pins:
 5. **Universal share URLs**: emit official Google Maps Directions Universal
    URLs (`https://www.google.com/maps/dir/?api=1&origin=…&destination=…&waypoints=…&travelmode=driving`).
    `avoid=highways` is **conditional per option**: when the scenic `GraphPath`
-   uses zero `motorway` / `motorway_link` edges, keep `avoid=highways` (and the
+   uses zero `motorway` / `motorway_link` edges, **or** only a trivial freeway
+   hop (<4% of path length **and** <5 km), keep `avoid=highways` (and the
    matching pin-divergence mode) so pins fight non-freeway shortcuts (CA-94 /
-   CA-78 skipping Lyons or Wynola). When the path uses a motorway bridge,
-   omit `avoid=highways` and run divergence with freeways open so Google can
-   follow that short hop. Toll avoidance still follows the preferences panel.
+   CA-78 skipping Lyons or Wynola) instead of burning the 9-pin budget keeping
+   Google off I-5/I-15. When the path relies on a substantial motorway /
+   freeway leg, omit `avoid=highways` and run divergence with freeways open so
+   Google can follow that bridge. Toll avoidance still follows the preferences panel.
+5a. **Twistiness-weighted pin budget**: divergence ranks skipped stretches by
+   twistiness-weighted length (quadratic twist boost; high-twist primary counts
+   as canyon-class). On long routes (≥~120 km), divergence leaves reserved slots
+   for protected canyon locks and widens min pin separation near the 9-pin cap
+   so a 50+ km unpinned high-twist canyon always beats tightly packed 5–9 km
+   low-twist suburban peels.
 5b. **Unified scenic options (not personality profiles)**: one core scenic
    cost profile generates Option 1. Up to two more corridor-diverse options
    are produced by soft-penalizing *interior* edges of earlier winners

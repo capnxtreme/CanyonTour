@@ -376,13 +376,37 @@ export function pathUsesMotorwayEdges(path: GraphPath): boolean {
 }
 
 /**
+ * Trivial freeway hop: keep `avoid=highways` when the scenic path only uses a
+ * tiny motorway connector (e.g. ~1–3% / <5 km of a long canyon route). A
+ * meaningful freeway leg still omits avoid=highways so Google can follow it.
+ * Both thresholds must hold — a short hop on a short route (high fraction) or
+ * a long freeway that is a small fraction of an ultra-long route still open
+ * freeways for Google / pin divergence.
+ */
+export const TRIVIAL_MOTORWAY_FRACTION = 0.04;
+export const TRIVIAL_MOTORWAY_MAX_METERS = 5000;
+
+/**
  * Google Maps `avoid=highways` (and the matching pin divergence mode) should
- * stay on when the scenic path never touches a motorway. When the path uses a
- * short motorway bridge between canyons, omit avoid=highways so Google can
- * follow that bridge.
+ * stay on when the scenic path never touches a motorway, or only hops a
+ * trivial connector. When the path relies on a substantial motorway bridge /
+ * freeway leg, omit avoid=highways so Google can follow that bridge.
  */
 export function scenicPathAvoidsHighways(path: GraphPath): boolean {
-  return !pathUsesMotorwayEdges(path);
+  const motorwayLengthMeters = path.edges
+    .filter(edge => edge.highway === 'motorway' || edge.highway === 'motorway_link')
+    .reduce((sum, edge) => sum + edge.lengthMeters, 0);
+  if (motorwayLengthMeters <= 0) return true;
+
+  const fraction =
+    path.totalLengthMeters > 0 ? motorwayLengthMeters / path.totalLengthMeters : 1;
+  if (
+    fraction < TRIVIAL_MOTORWAY_FRACTION &&
+    motorwayLengthMeters < TRIVIAL_MOTORWAY_MAX_METERS
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export interface FastestPathOptions {

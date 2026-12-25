@@ -78,6 +78,14 @@ function tooCloseToEndpoints(distanceAlong: number, totalLength: number): boolea
 /** Minimum spacing between pins so Google doesn't collapse neighboring stops. */
 const MIN_PIN_SEPARATION_METERS = 1600;
 /**
+ * On long corridors near the 9-pin cap, keep non-protected divergence pins at
+ * least this far apart so a huge remaining high-twist gap is not starved by
+ * tightly packed 5–9 km suburban peels.
+ */
+const LONG_ROUTE_DIVERGENCE_SEPARATION_METERS = 12000;
+/** Routes at/above this length use the long-route divergence spacing guard. */
+const LONG_ROUTE_PIN_BUDGET_METERS = 120000;
+/**
  * Protected canyon / unique-corridor locks on Options 2–3 must stay this far
  * apart (and not stack on top of each other) so lean 5–7 pin sets stay
  * contiguous without redundant Dehesa / Old Hwy 80 doubles.
@@ -1016,10 +1024,11 @@ export function pathToWaypoints(
   const totalLength = cumulative[cumulative.length - 1];
   if (totalLength === 0) return [];
 
-  // Match the share-URL avoid=highways flag: pure canyon paths keep
-  // avoidHighways so pins fight CA-94-style shortcuts; motorway-bridge paths
+  // Match the share-URL avoid=highways flag exactly (including the trivial
+  // freeway-hop threshold): pure / near-pure canyon paths keep avoidHighways
+  // so pins fight CA-94-style shortcuts; substantial motorway-bridge paths
   // open freeways in the divergence check so Google is not forced onto a
-  // rough frontage that parallels a short I-8 hop.
+  // rough frontage that parallels a real freeway leg.
   const avoidHighways = scenicPathAvoidsHighways(path);
   const isAlternative = priorPaths.length > 0;
 
@@ -1027,8 +1036,24 @@ export function pathToWaypoints(
   const junctions = collectJunctionCoordinates(graph);
   const pins: DivergencePin[] = [];
 
-  while (pins.length < MAX_WAYPOINTS) {
-    const stretch = findLargestSkippedStretch(path, graph, pins, avoidHighways);
+  // Leave room for protected canyon locks on long corridors so divergence
+  // cannot burn all 9 pins on early suburban peels before far canyons lock.
+  const reservedCanyonSlots = Math.min(
+    countExpectedCanyonLockSlots(path),
+    Math.max(0, MAX_WAYPOINTS - 1)
+  );
+  const divergenceBudget = Math.max(1, MAX_WAYPOINTS - reservedCanyonSlots);
+
+  while (pins.length < divergenceBudget) {
+    const minSeparation = divergenceMinSeparation(totalLength, pins.length, divergenceBudget);
+    const stretch = findLargestSkippedStretch(
+      path,
+      graph,
+      pins,
+      avoidHighways,
+      minSeparation,
+      totalLength
+    );
     if (!stretch || stretch.weightedLength < SKIP_TOLERANCE_WEIGHTED_METERS) {
       break;
     }
@@ -1041,7 +1066,8 @@ export function pathToWaypoints(
       stretch,
       pins,
       totalLength,
-      junctions
+      junctions,
+      minSeparation
     );
     if (!pin) break;
     pin.placementReason = pin.placementReason ?? 'divergence';
@@ -1162,26 +1188,40 @@ export function pathToWaypoints(
 }
 
 function stretchScore(edge: GraphEdge): number {
-  return edge.lengthMeters * (1 + edge.twistiness);
+  // Quadratic twist boost so a long high-twist canyon always outranks a
+  // cluster of short low-twist suburban secondary peels when pins are scarce.
+  const twistBoost = 1 + edge.twistiness * edge.twistiness;
+  return edge.lengthMeters * twistBoost;
 }
 
-/** Canyon-class roads we must force Google onto (not freeways / arterials). */
+/**
+ * Canyon-class roads we must force Google onto. Includes high-twist primary
+ * state routes (CA-79 class) — name-free: highway class + geometry twistiness.
+ */
 function isCanyonClass(edge: GraphEdge): boolean {
-  return edge.highway === 'secondary' || edge.highway === 'tertiary' || edge.highway === 'unclassified';
+  if (
+    edge.highway === 'secondary' ||
+    edge.highway === 'tertiary' ||
+    edge.highway === 'unclassified'
+  ) {
+    return true;
+  }
+  return edge.highway === 'primary' && edge.twistiness >= MIN_PROTECTED_CANYON_TWISTINESS;
 }
 
 /**
  * Among all consecutive anchor pairs, find the biggest high-value scenic
- * stretch that the travel-time path skips. When the whole scenic path is
- * skipped (typical once motorways are in the fastest graph), we score
- * canyon-class sub-runs (secondary/tertiary/unclassified) so the pin lands
- * mid-canyon rather than mid-route on a parallel arterial.
+ * stretch that the travel-time path skips. Scores both full skipped runs and
+ * canyon-class sub-runs with twistiness-weighted length so a 50+ km high-twist
+ * corridor (including twisty primary) beats short low-twist suburban peels.
  */
 function findLargestSkippedStretch(
   path: GraphPath,
   graph: RoadGraph,
   pins: DivergencePin[],
-  avoidHighways: boolean
+  avoidHighways: boolean,
+  minSeparationMeters: number = MIN_PIN_SEPARATION_METERS,
+  totalLength: number = path.totalLengthMeters
 ): SkippedStretch | null {
   const anchors = buildAnchors(path, pins);
   const alreadyPinned = new Set(pins.map(p => p.edgeIndex));
@@ -1208,18 +1248,105 @@ function findLargestSkippedStretch(
     const skipped = scenicEdgeIndices.filter(idx => !fastestIds.has(path.edges[idx].id));
     if (skipped.length === 0) continue;
 
-    // Prefer contiguous canyon-class sub-runs inside the skipped set.
     for (const run of contiguousRuns(skipped)) {
+      best = betterSkippedStretch(
+        path,
+        run,
+        pins,
+        minSeparationMeters,
+        totalLength,
+        best
+      );
       const canyonRun = run.filter(idx => isCanyonClass(path.edges[idx]));
-      const candidateIndices = canyonRun.length > 0 ? extractMaximalSubRun(canyonRun) : run;
-      const candidate = scoreStretch(path, candidateIndices);
-      if (!best || candidate.weightedLength > best.weightedLength) {
-        best = candidate;
+      for (const sub of contiguousRuns(canyonRun)) {
+        best = betterSkippedStretch(
+          path,
+          sub,
+          pins,
+          minSeparationMeters,
+          totalLength,
+          best
+        );
       }
     }
   }
 
   return best;
+}
+
+/** Prefer `edgeIndices` when it outscores `best` and can host a separated pin. */
+function betterSkippedStretch(
+  path: GraphPath,
+  edgeIndices: number[],
+  pins: DivergencePin[],
+  minSeparationMeters: number,
+  totalLength: number,
+  best: SkippedStretch | null
+): SkippedStretch | null {
+  if (edgeIndices.length === 0) return best;
+  const candidate = scoreStretch(path, edgeIndices);
+  if (best && candidate.weightedLength <= best.weightedLength) return best;
+  if (!stretchCanHostPin(path, edgeIndices, pins, minSeparationMeters, totalLength)) {
+    return best;
+  }
+  return candidate;
+}
+
+/**
+ * Rough check that a skipped stretch has room for a junction-cleared pin given
+ * current separation — used so we skip over packed suburban peels and keep
+ * searching for a larger far-corridor gap.
+ */
+function stretchCanHostPin(
+  path: GraphPath,
+  edgeIndices: number[],
+  pins: DivergencePin[],
+  minSeparationMeters: number,
+  totalLength: number
+): boolean {
+  let start = 0;
+  let end = 0;
+  for (let i = 0; i < edgeIndices.length; i++) {
+    const edge = path.edges[edgeIndices[i]];
+    if (i === 0) start = 0; // relative; we only need span length + endpoint clearance
+    end += edge.lengthMeters;
+  }
+  const rawLength = end - start;
+  if (rawLength < Math.min(minSeparationMeters * 0.5, PREFERRED_EDGE_LENGTH_METERS)) {
+    return false;
+  }
+  // Approximate mid-stretch distance along the full path from edge indices.
+  let distanceBefore = 0;
+  for (let i = 0; i < edgeIndices[0]; i++) {
+    distanceBefore += path.edges[i].lengthMeters;
+  }
+  const midDistance = distanceBefore + rawLength / 2;
+  if (tooCloseToEndpoints(midDistance, totalLength)) return false;
+  return !pins.some(p => Math.abs(p.distanceAlong - midDistance) < minSeparationMeters);
+}
+
+function divergenceMinSeparation(
+  totalLength: number,
+  pinsPlaced: number,
+  divergenceBudget: number
+): number {
+  const slotsLeft = divergenceBudget - pinsPlaced;
+  if (totalLength < LONG_ROUTE_PIN_BUDGET_METERS || slotsLeft > 3) {
+    return MIN_PIN_SEPARATION_METERS;
+  }
+  return LONG_ROUTE_DIVERGENCE_SEPARATION_METERS;
+}
+
+/** How many protected canyon-lock slots this path would request (capped later). */
+function countExpectedCanyonLockSlots(path: GraphPath): number {
+  let count = 0;
+  for (const run of findCanyonClassRuns(path)) {
+    const length = runLengthMeters(path, run);
+    if (length < MIN_PROTECTED_CANYON_METERS) continue;
+    if (runTwistiness(path, run) < MIN_PROTECTED_CANYON_TWISTINESS) continue;
+    count += Math.max(1, Math.round(length / PROTECTED_CANYON_SPACING_METERS));
+  }
+  return count;
 }
 
 /** Split a sorted list of edge indices into maximal contiguous runs. */
@@ -1234,20 +1361,21 @@ function contiguousRuns(indices: number[]): number[][] {
   return runs;
 }
 
-/** Longest contiguous sub-run (by count) within an already-filtered index list. */
-function extractMaximalSubRun(indices: number[]): number[] {
-  const runs = contiguousRuns(indices);
-  return runs.reduce((best, run) => (run.length > best.length ? run : best), runs[0] ?? []);
-}
-
 function scoreStretch(path: GraphPath, edgeIndices: number[]): SkippedStretch {
   let rawLength = 0;
   let weightedLength = 0;
   for (const idx of edgeIndices) {
     const edge = path.edges[idx];
     rawLength += edge.lengthMeters;
-    // Boost secondary so a long canyon run beats a shorter tertiary spur.
-    const classBoost = edge.highway === 'secondary' ? 1.4 : edge.highway === 'tertiary' ? 1.1 : 1;
+    // Class boost: secondary canyons > tertiary > high-twist primary > other.
+    const classBoost =
+      edge.highway === 'secondary'
+        ? 1.4
+        : edge.highway === 'tertiary'
+          ? 1.1
+          : edge.highway === 'primary' && edge.twistiness >= MIN_PROTECTED_CANYON_TWISTINESS
+            ? 1.25
+            : 1;
     weightedLength += stretchScore(edge) * classBoost;
   }
   return { edgeIndices, weightedLength, rawLength };
@@ -2099,11 +2227,14 @@ function hasMeaningfulScenicSkip(
   if (skipped.length === 0) return false;
 
   for (const run of contiguousRuns(skipped)) {
-    const canyonRun = run.filter(idx => isCanyonClass(path.edges[idx]));
-    const candidateIndices = canyonRun.length > 0 ? extractMaximalSubRun(canyonRun) : run;
-    const candidate = scoreStretch(path, candidateIndices);
-    if (candidate.weightedLength >= SKIP_TOLERANCE_WEIGHTED_METERS) {
+    if (scoreStretch(path, run).weightedLength >= SKIP_TOLERANCE_WEIGHTED_METERS) {
       return true;
+    }
+    const canyonRun = run.filter(idx => isCanyonClass(path.edges[idx]));
+    for (const sub of contiguousRuns(canyonRun)) {
+      if (scoreStretch(path, sub).weightedLength >= SKIP_TOLERANCE_WEIGHTED_METERS) {
+        return true;
+      }
     }
   }
   return false;
@@ -2171,12 +2302,13 @@ export function pickJunctionSafePin(
   targetDistance: number,
   existing: DivergencePin[],
   totalLength: number,
-  junctions: Coordinates[]
+  junctions: Coordinates[],
+  minSeparationMeters: number = MIN_PIN_SEPARATION_METERS
 ): DivergencePin | null {
   if (tooCloseToEndpoints(targetDistance, totalLength)) {
     return null;
   }
-  if (existing.some(p => Math.abs(p.distanceAlong - targetDistance) < MIN_PIN_SEPARATION_METERS)) {
+  if (existing.some(p => Math.abs(p.distanceAlong - targetDistance) < minSeparationMeters)) {
     return null;
   }
 
@@ -2211,7 +2343,7 @@ export function pickJunctionSafePin(
       if (tooCloseToEndpoints(distanceAlong, totalLength)) {
         continue;
       }
-      if (existing.some(p => Math.abs(p.distanceAlong - distanceAlong) < MIN_PIN_SEPARATION_METERS)) {
+      if (existing.some(p => Math.abs(p.distanceAlong - distanceAlong) < minSeparationMeters)) {
         continue;
       }
 
@@ -2249,7 +2381,7 @@ export function pickJunctionSafePin(
         if (tooCloseToEndpoints(distanceAlong, totalLength)) {
           continue;
         }
-        if (existing.some(p => Math.abs(p.distanceAlong - distanceAlong) < MIN_PIN_SEPARATION_METERS)) {
+        if (existing.some(p => Math.abs(p.distanceAlong - distanceAlong) < minSeparationMeters)) {
           continue;
         }
         candidates.push({
@@ -2331,7 +2463,8 @@ function placePinOnStretch(
   stretch: SkippedStretch,
   existing: DivergencePin[],
   totalLength: number,
-  junctions: Coordinates[]
+  junctions: Coordinates[],
+  minSeparationMeters: number = MIN_PIN_SEPARATION_METERS
 ): DivergencePin | null {
   // Target the geographic midpoint of the skipped stretch, then relocate onto
   // the longest high-clearance edge nearby so we never park on a short edge
@@ -2352,7 +2485,8 @@ function placePinOnStretch(
     stretchMidDistance,
     existing,
     totalLength,
-    junctions
+    junctions,
+    minSeparationMeters
   );
 }
 

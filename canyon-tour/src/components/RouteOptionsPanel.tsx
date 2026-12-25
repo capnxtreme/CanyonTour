@@ -18,7 +18,6 @@ interface RouteOptionsPanelProps {
   /** Shown when viewing a `#route=CT1....` shared debug payload. */
   debugReplayBanner?: { sha: string } | null;
   onSelectRoute: (index: number) => void;
-  onToggleWaypoint: (id: string) => void;
   onAvoidRoad?: (road: string) => void;
   onRecalculateLive?: () => void;
 }
@@ -33,7 +32,6 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
   avoidRoads = [],
   debugReplayBanner = null,
   onSelectRoute,
-  onToggleWaypoint,
   onAvoidRoad,
   onRecalculateLive,
 }) => {
@@ -45,7 +43,6 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
     return null;
   }
 
-  const selectedRoute = selectedRouteIndex !== null ? routeOptions[selectedRouteIndex] : null;
   const avoidedKeys = new Set(avoidRoads.map(normalizeAvoidRoadKey));
 
   const handleCopy = async (index: number, url: string, event: React.MouseEvent) => {
@@ -226,37 +223,6 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
               </div>
             );
           })}
-
-          {selectedRoute && selectedRoute.waypoints.length > 0 && (
-            <div className="waypoint-list">
-              <h4 className="mb-2 mt-2 text-sm font-semibold text-slate-800">
-                Waypoints for {selectedRoute.name}
-              </h4>
-              {selectedRoute.waypoints.map((suggestion, wpIndex) => (
-                <div key={suggestion.id} className="waypoint-item">
-                  <div className="flex-1 min-w-0">
-                    <div className="waypoint-location">{suggestion.location}</div>
-                    <p className="waypoint-description">
-                      {suggestion.pinReason
-                        ? `#${wpIndex + 1} · ${suggestion.pinReason}${
-                            suggestion.description ? ` · ${suggestion.description}` : ''
-                          }`
-                        : suggestion.description}
-                    </p>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={suggestion.checked}
-                    onChange={() => onToggleWaypoint(suggestion.id)}
-                    onClick={(e) => e.stopPropagation()}
-                    className="waypoint-checkbox"
-                    aria-label={`Include waypoint ${suggestion.location}`}
-                    disabled={suggestion.type === 'via_stop'}
-                  />
-                </div>
-              ))}
-            </div>
-          )}
         </div>
       )}
     </div>

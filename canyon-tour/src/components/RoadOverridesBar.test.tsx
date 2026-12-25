@@ -44,7 +44,6 @@ describe('road override UI', () => {
         routeUrls={['https://maps.example/a']}
         avoidRoads={[]}
         onSelectRoute={vi.fn()}
-        onToggleWaypoint={vi.fn()}
         onAvoidRoad={onAvoidRoad}
       />
     );

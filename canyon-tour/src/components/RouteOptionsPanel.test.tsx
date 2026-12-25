@@ -38,7 +38,6 @@ describe('RouteOptionsPanel', () => {
         isLoading={false}
         routeUrls={['https://maps.example/a', 'https://maps.example/b']}
         onSelectRoute={vi.fn()}
-        onToggleWaypoint={vi.fn()}
       />
     );
 
@@ -54,7 +53,6 @@ describe('RouteOptionsPanel', () => {
         isLoading={false}
         routeUrls={['https://maps.example/a', 'https://maps.example/b']}
         onSelectRoute={vi.fn()}
-        onToggleWaypoint={vi.fn()}
       />
     );
 
@@ -82,7 +80,6 @@ describe('RouteOptionsPanel', () => {
         debugUrls={['https://example.com/#route=CT1.abc', 'https://example.com/#route=CT1.def']}
         debugReplayBanner={{ sha: 'abc1234' }}
         onSelectRoute={vi.fn()}
-        onToggleWaypoint={vi.fn()}
         onRecalculateLive={vi.fn()}
       />
     );
@@ -94,5 +91,56 @@ describe('RouteOptionsPanel', () => {
     expect(debugButtons).toHaveLength(2);
     fireEvent.click(debugButtons[0]);
     expect(writeText).toHaveBeenCalledWith('https://example.com/#route=CT1.abc');
+  });
+
+  test('omits waypoint selector/remover while keeping Avoid road chips and Copy Debug', () => {
+    const onAvoidRoad = vi.fn();
+    const options: RouteOption[] = [
+      {
+        ...sampleOptions[0],
+        prominentRoads: ['Lyons Valley Rd', 'CA-79'],
+        waypoints: [
+          {
+            id: '1',
+            location: 'Lyons Valley Rd',
+            description: 'Scenic pin',
+            checked: true,
+            type: 'waypoint',
+            pinReason: 'divergence',
+            coordinates: { lat: 32.8, lon: -116.8 },
+          },
+          {
+            id: '2',
+            location: 'CA-79',
+            description: 'Canyon lock',
+            checked: true,
+            type: 'waypoint',
+            pinReason: 'canyon-lock',
+            coordinates: { lat: 32.9, lon: -116.7 },
+          },
+        ],
+      },
+    ];
+
+    render(
+      <RouteOptionsPanel
+        routeOptions={options}
+        selectedRouteIndex={0}
+        isLoading={false}
+        routeUrls={['https://maps.example/a']}
+        debugUrls={['https://example.com/#route=CT1.abc']}
+        onSelectRoute={vi.fn()}
+        onAvoidRoad={onAvoidRoad}
+      />
+    );
+
+    expect(screen.queryByText(/Waypoints for/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/Include waypoint/i)).not.toBeInTheDocument();
+
+    expect(screen.getByText(/Tap to avoid/i)).toBeInTheDocument();
+    expect(screen.getByTitle('Avoid Lyons Valley Rd')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Copy Debug' })).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Open in Google Maps' })).toBeInTheDocument();
   });
 });

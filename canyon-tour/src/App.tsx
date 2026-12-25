@@ -16,6 +16,13 @@ import { SavedRoute, getSavedRoutes, saveRoute, deleteSavedRoute, renameSavedRou
 import type { LocationSuggestion } from './components/LocationAutocomplete';
 import { normalizeAvoidRoadKey } from './utils/routing/avoidRoads';
 import type { ViaLocation } from './utils/routing/graphRouteGenerator';
+import {
+  buildDebugShareUrl,
+  buildRouteDebugPayload,
+  parseDebugFromUrlHash,
+  routeOptionFromDebugPayload,
+  type RouteDebugPayloadV1,
+} from './utils/routeDebugEncoding';
 
 interface StatusMessage {
   type: 'error' | 'info' | 'success';
@@ -55,6 +62,8 @@ function App() {
   const [showViaForm, setShowViaForm] = useState(false);
   const [viaDraft, setViaDraft] = useState('');
   const [formCollapsed, setFormCollapsed] = useState(false);
+  const [debugReplay, setDebugReplay] = useState<RouteDebugPayloadV1 | null>(null);
+  const [debugHashError, setDebugHashError] = useState<string | null>(null);
   const osmCacheRef = useRef<{
     start: Coordinates;
     end: Coordinates;
@@ -64,6 +73,7 @@ function App() {
   const directionsRendererRef = useRef<google.maps.DirectionsRenderer | null>(null);
   const markersRef = useRef<google.maps.Marker[]>([]);
   const searchGenRef = useRef(0);
+  const appliedDebugHashRef = useRef<string | null>(null);
 
   const onMapLoad = useCallback((map: google.maps.Map) => {
     mapRef.current = map;
@@ -102,6 +112,109 @@ function App() {
     () => routeOptions.map(option => buildOptionUrl(option)),
     [routeOptions, buildOptionUrl]
   );
+
+  const debugUrls = useMemo(() => {
+    if (!route.start || !route.end || !startCoords || !endCoords) {
+      return routeOptions.map(() => '');
+    }
+    return routeOptions.map((option, index) => {
+      if (!option.pathGeometry || option.pathGeometry.length < 2) return '';
+      try {
+        const payload = buildRouteDebugPayload({
+          option,
+          optionIndex: index,
+          originName: route.start,
+          origin: startCoords,
+          destinationName: route.end,
+          destination: endCoords,
+          avoidRoads,
+          viaStops: viaStops.map(s => ({
+            label: s.label,
+            coordinates: s.coordinates,
+          })),
+        });
+        return buildDebugShareUrl(payload);
+      } catch (err) {
+        Logger.error('Failed to build debug share URL', err);
+        return '';
+      }
+    });
+  }, [
+    routeOptions,
+    route.start,
+    route.end,
+    startCoords,
+    endCoords,
+    avoidRoads,
+    viaStops,
+  ]);
+
+  const applyDebugPayload = useCallback((payload: RouteDebugPayloadV1) => {
+    const option = routeOptionFromDebugPayload(payload);
+    const origin: Coordinates = { lat: payload.o.lat, lon: payload.o.lng };
+    const destination: Coordinates = { lat: payload.d.lat, lon: payload.d.lng };
+
+    setRoute({ start: payload.o.n, end: payload.d.n, waypoints: [] });
+    setStartCoords(origin);
+    setEndCoords(destination);
+    setAvoidRoads(payload.av?.slice() ?? []);
+    setViaStops(
+      (payload.via ?? []).map((v, i) => ({
+        id: `debug-via-${i}`,
+        label: v.n,
+        coordinates: { lat: v.lat, lon: v.lng },
+      }))
+    );
+    setRouteOptions([option]);
+    setSelectedRouteIndex(0);
+    setSavedShare(null);
+    setFormCollapsed(true);
+    setIsLoadingSuggestions(false);
+    setLoadingStatus(null);
+    setDebugReplay(payload);
+    setDebugHashError(null);
+    setStatusMessage(null);
+    osmCacheRef.current = null;
+  }, []);
+
+  const clearDebugHash = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    const { pathname, search } = window.location;
+    window.history.replaceState(null, '', `${pathname}${search}`);
+    appliedDebugHashRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    const consumeHash = () => {
+      const hash = window.location.hash || '';
+      if (!hash.includes('route=')) {
+        if (appliedDebugHashRef.current) {
+          appliedDebugHashRef.current = null;
+        }
+        return;
+      }
+      if (appliedDebugHashRef.current === hash) return;
+
+      const payload = parseDebugFromUrlHash(hash);
+      if (!payload) {
+        appliedDebugHashRef.current = hash;
+        setDebugHashError(
+          'Could not read this shared debug route (malformed or unsupported). The rest of the app still works.'
+        );
+        setDebugReplay(null);
+        return;
+      }
+
+      appliedDebugHashRef.current = hash;
+      applyDebugPayload(payload);
+    };
+
+    consumeHash();
+    window.addEventListener('hashchange', consumeHash);
+    return () => window.removeEventListener('hashchange', consumeHash);
+  }, [applyDebugPayload]);
 
   const runRouting = useCallback(async (
     resolvedStart: Coordinates,
@@ -157,6 +270,9 @@ function App() {
     const roadsToAvoid = overrideAvoid ?? avoidRoads;
     const vias = overrideVias ?? viaLocations;
 
+    setDebugReplay(null);
+    setDebugHashError(null);
+    clearDebugHash();
     setIsLoadingSuggestions(true);
     setLoadingStatus('Geocoding…');
     setRouteOptions([]);
@@ -242,6 +358,13 @@ function App() {
         setLoadingStatus(null);
       }
     }
+  };
+
+  const handleRecalculateLive = () => {
+    setDebugReplay(null);
+    setDebugHashError(null);
+    clearDebugHash();
+    void handleSearch();
   };
 
   const selectedRoute = useMemo(() => {
@@ -477,6 +600,12 @@ function App() {
             </div>
           )}
 
+          {debugHashError && (
+            <div role="alert" className="status-banner status-error">
+              {debugHashError}
+            </div>
+          )}
+
           {showCollapsedSummary ? (
             <div className="route-summary-chip">
               <span className="route-summary-text">
@@ -541,10 +670,15 @@ function App() {
           isLoading={isLoadingSuggestions}
           loadingStatus={loadingStatus}
           routeUrls={routeUrls}
+          debugUrls={debugUrls}
           avoidRoads={avoidRoads}
+          debugReplayBanner={
+            debugReplay ? { sha: debugReplay.sha } : null
+          }
           onSelectRoute={setSelectedRouteIndex}
           onToggleWaypoint={toggleSuggestedWaypoint}
-          onAvoidRoad={handleAvoidRoad}
+          onAvoidRoad={debugReplay ? undefined : handleAvoidRoad}
+          onRecalculateLive={debugReplay ? handleRecalculateLive : undefined}
         />
 
         <SharePanel

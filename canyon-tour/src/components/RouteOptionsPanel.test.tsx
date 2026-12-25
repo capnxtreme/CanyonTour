@@ -68,4 +68,31 @@ describe('RouteOptionsPanel', () => {
     fireEvent.click(screen.getAllByRole('button', { name: 'QR Code' })[0]);
     expect(screen.getByText(/Scan to open this corridor/i)).toBeInTheDocument();
   });
+
+  test('exposes Copy Debug and shows debug replay banner', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.assign(navigator, { clipboard: { writeText } });
+
+    render(
+      <RouteOptionsPanel
+        routeOptions={sampleOptions}
+        selectedRouteIndex={0}
+        isLoading={false}
+        routeUrls={['https://maps.example/a', 'https://maps.example/b']}
+        debugUrls={['https://example.com/#route=CT1.abc', 'https://example.com/#route=CT1.def']}
+        debugReplayBanner={{ sha: 'abc1234' }}
+        onSelectRoute={vi.fn()}
+        onToggleWaypoint={vi.fn()}
+        onRecalculateLive={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText(/Viewing shared debug route \(build abc1234\)/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Recalculate live' })).toBeInTheDocument();
+
+    const debugButtons = screen.getAllByRole('button', { name: 'Copy Debug' });
+    expect(debugButtons).toHaveLength(2);
+    fireEvent.click(debugButtons[0]);
+    expect(writeText).toHaveBeenCalledWith('https://example.com/#route=CT1.abc');
+  });
 });

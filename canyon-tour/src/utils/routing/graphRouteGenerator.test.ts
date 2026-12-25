@@ -651,6 +651,30 @@ describe('pathToWaypoints (backward pruning)', () => {
       expect(clearanceToJunctions(wp.coordinates!, junctions)).toBeGreaterThanOrEqual(200);
     });
   });
+
+  test('propagates pinReason from placement (canyon-lock when divergence agrees)', () => {
+    const osm = buildLongTwistySingleCanyon();
+    const graph = buildRoadGraph(osm);
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
+    const waypoints = pathToWaypoints(path, CORE_SCENIC_PROFILE, graph);
+    expect(waypoints.length).toBeGreaterThanOrEqual(1);
+    // Local fastest matches scenic → protected canyon locks (+ optional densify).
+    expect(waypoints.some(wp => wp.pinReason === 'canyon-lock')).toBe(true);
+    expect(
+      waypoints.every(wp => wp.pinReason === 'canyon-lock' || wp.pinReason === 'densify')
+    ).toBe(true);
+  });
+
+  test('propagates divergence pinReason against a non-freeway shortcut', () => {
+    const osm = buildScenicWithHighwayBypass();
+    const graph = buildRoadGraph(osm);
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
+    const waypoints = pathToWaypoints(path, CORE_SCENIC_PROFILE, graph);
+    expect(waypoints.some(wp => wp.pinReason === 'divergence' || wp.pinReason === 'canyon-lock')).toBe(
+      true
+    );
+    expect(waypoints.every(wp => typeof wp.pinReason === 'string')).toBe(true);
+  });
 });
 
 describe('pathToWaypoints (destination-spur far-entrance lock)', () => {

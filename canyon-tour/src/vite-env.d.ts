@@ -8,3 +8,6 @@ interface ImportMetaEnv {
 interface ImportMeta {
   readonly env: ImportMetaEnv;
 }
+
+/** Short git commit hash injected by Vite `define` (fallback `'dev'`). */
+declare const __APP_GIT_SHA__: string;

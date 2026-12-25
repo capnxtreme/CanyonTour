@@ -12,10 +12,15 @@ interface RouteOptionsPanelProps {
   loadingStatus?: string | null;
   /** Precomputed Google Maps Universal URLs, one per option. */
   routeUrls?: string[];
+  /** Precomputed CanyonTour Copy Debug URLs, one per option. */
+  debugUrls?: string[];
   avoidRoads?: string[];
+  /** Shown when viewing a `#route=CT1....` shared debug payload. */
+  debugReplayBanner?: { sha: string } | null;
   onSelectRoute: (index: number) => void;
   onToggleWaypoint: (id: string) => void;
   onAvoidRoad?: (road: string) => void;
+  onRecalculateLive?: () => void;
 }
 
 const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
@@ -24,12 +29,16 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
   isLoading,
   loadingStatus,
   routeUrls = [],
+  debugUrls = [],
   avoidRoads = [],
+  debugReplayBanner = null,
   onSelectRoute,
   onToggleWaypoint,
   onAvoidRoad,
+  onRecalculateLive,
 }) => {
   const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
+  const [copiedDebugIndex, setCopiedDebugIndex] = useState<number | null>(null);
   const [qrIndex, setQrIndex] = useState<number | null>(null);
 
   if (routeOptions.length === 0 && !isLoading) {
@@ -48,9 +57,42 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
     }
   };
 
+  const handleCopyDebug = async (index: number, url: string, event: React.MouseEvent) => {
+    event.stopPropagation();
+    if (!url) return;
+    const ok = await copyTextToClipboard(url);
+    if (ok) {
+      setCopiedDebugIndex(index);
+      window.setTimeout(
+        () => setCopiedDebugIndex((current) => (current === index ? null : current)),
+        2000
+      );
+    }
+  };
+
   return (
     <div className="route-options-panel rounded-lg border border-sky-200 bg-sky-50/80 p-4">
       <h3 className="mb-3 text-lg font-semibold text-sky-900">Scenic route options</h3>
+
+      {debugReplayBanner && (
+        <div
+          className="debug-replay-banner mb-3 flex flex-wrap items-center gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-950"
+          role="status"
+        >
+          <span>
+            Viewing shared debug route (build {debugReplayBanner.sha})
+          </span>
+          {onRecalculateLive && (
+            <button
+              type="button"
+              className="route-action-btn"
+              onClick={onRecalculateLive}
+            >
+              Recalculate live
+            </button>
+          )}
+        </div>
+      )}
 
       {isLoading ? (
         <div className="flex items-center space-x-3 py-4">
@@ -63,8 +105,10 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
         <div className="space-y-3">
           {routeOptions.map((option, index) => {
             const url = routeUrls[index] || '';
+            const debugUrl = debugUrls[index] || '';
             const selected = selectedRouteIndex === index;
             const roads = (option.prominentRoads || []).slice(0, 5);
+            const showActions = Boolean(url || debugUrl);
             return (
               <div
                 key={`${option.name}-${index}`}
@@ -91,34 +135,50 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
                   <div className="mt-1 text-xs text-slate-500">{option.description}</div>
                 )}
 
-                {url && (
+                {showActions && (
                   <div className="mt-3 flex flex-wrap items-center gap-2 route-card-actions">
-                    <a
-                      href={url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onClick={(e) => e.stopPropagation()}
-                      className="route-action-btn route-action-primary"
-                    >
-                      Open in Google Maps
-                    </a>
-                    <button
-                      type="button"
-                      onClick={(e) => handleCopy(index, url, e)}
-                      className="route-action-btn"
-                    >
-                      {copiedIndex === index ? 'Copied!' : 'Copy Link'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setQrIndex((current) => (current === index ? null : index));
-                      }}
-                      className="route-action-btn"
-                    >
-                      {qrIndex === index ? 'Hide QR' : 'QR Code'}
-                    </button>
+                    {url && (
+                      <a
+                        href={url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={(e) => e.stopPropagation()}
+                        className="route-action-btn route-action-primary"
+                      >
+                        Open in Google Maps
+                      </a>
+                    )}
+                    {url && (
+                      <button
+                        type="button"
+                        onClick={(e) => handleCopy(index, url, e)}
+                        className="route-action-btn"
+                      >
+                        {copiedIndex === index ? 'Copied!' : 'Copy Link'}
+                      </button>
+                    )}
+                    {url && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setQrIndex((current) => (current === index ? null : index));
+                        }}
+                        className="route-action-btn"
+                      >
+                        {qrIndex === index ? 'Hide QR' : 'QR Code'}
+                      </button>
+                    )}
+                    {debugUrl && (
+                      <button
+                        type="button"
+                        onClick={(e) => handleCopyDebug(index, debugUrl, e)}
+                        className="route-action-btn"
+                        title="Copy a self-contained debug URL with the intended OSM path"
+                      >
+                        {copiedDebugIndex === index ? 'Copied!' : 'Copy Debug'}
+                      </button>
+                    )}
                   </div>
                 )}
 
@@ -172,11 +232,17 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
               <h4 className="mb-2 mt-2 text-sm font-semibold text-slate-800">
                 Waypoints for {selectedRoute.name}
               </h4>
-              {selectedRoute.waypoints.map((suggestion) => (
+              {selectedRoute.waypoints.map((suggestion, wpIndex) => (
                 <div key={suggestion.id} className="waypoint-item">
                   <div className="flex-1 min-w-0">
                     <div className="waypoint-location">{suggestion.location}</div>
-                    <p className="waypoint-description">{suggestion.description}</p>
+                    <p className="waypoint-description">
+                      {suggestion.pinReason
+                        ? `#${wpIndex + 1} · ${suggestion.pinReason}${
+                            suggestion.description ? ` · ${suggestion.description}` : ''
+                          }`
+                        : suggestion.description}
+                    </p>
                   </div>
                   <input
                     type="checkbox"

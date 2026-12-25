@@ -128,16 +128,23 @@ Requirements that drive the graph router and share-URL pins:
    extend past Start (~6 km) and End (~12.5 km) for canyon mouths and
    destination spurs.
 3b. **Scoped Overpass fetch (responsive UI)**: inside the corridor polygon,
-   query only arterials + links (`motorway|trunk|primary|secondary|tertiary|
-   unclassified` and their `_link` classes) with unpaved/tracktype exclusions.
-   Fetch `highway=residential` **only** within ~2.5 km of start and end so
-   suburban addresses connect without downloading every urban cul-de-sac in
-   the county. Use slim Overpass output (`out body; >; out skel qt;`), a
-   **60s** AbortController per attempt (server `[timeout:45]`), failover
-   across ≥2 public Overpass mirrors on 429/504/timeout/network/empty errors,
-   an in-memory cache, and a persistent IndexedDB cache (7-day TTL, max ~10
-   corridors, graceful no-op when `indexedDB` is unavailable). If every
-   mirror fails, the UI must show a clear error (not spin forever).
+   query only arterials + links (`motorway|trunk|primary|secondary|tertiary`
+   and their `_link` classes) with unpaved/tracktype exclusions — **not**
+   `unclassified` across the wide corridor. Fetch `highway=residential` and
+   `highway=unclassified` **only** within ~2.5 km of start and end so
+   suburban / rural addresses connect without downloading every narrow lane
+   in the county. Use slim Overpass output (`out body; >; out skel qt;`), a
+   **60s** AbortController per attempt (server `[timeout:45]`), and
+   **hedged** multi-mirror requests: start mirror #1 immediately; if it fails
+   fast (429/5xx/network/empty) or has not returned valid response headers
+   within ~7s, race the next mirror in parallel; first non-empty JSON wins and
+   slower in-flight mirrors are aborted. Persist an in-memory corridor cache
+   plus IndexedDB (7-day TTL): exact corridors, reusable **0.5° geographic
+   tiles** (complete bbox fills only), endpoint local buffers, and region
+   AABB coverage so a nearby Start→End (e.g. Hooleys→Barona after
+   Hooleys→Wynola) can merge cached tiles / a covering region with **0 network
+   calls** (graceful no-op when `indexedDB` is unavailable). If every mirror
+   fails, the UI must show a clear error (not spin forever).
 3c. **Non-blocking route generation**: `buildRoadGraph` + scenic option
    generation run in a Vite module Web Worker when available (main-thread
    fallback in tests/Node). The UI reports staged progress:

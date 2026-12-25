@@ -2,31 +2,51 @@ import { Coordinates } from '../../types';
 import {
   buildRotatedCorridorPolygon,
   corridorCacheKey,
+  CorridorPolygon,
 } from './corridorPolygon';
 import {
   clearOsmCorridorIdbCache,
+  extractLocalElements,
+  findCoveringOsmRegion,
+  mergeOsmElements,
+  OsmCacheData,
+  osmTileBBox,
+  partitionArterialsIntoTiles,
   readOsmCorridorCache,
-  writeOsmCorridorCache,
+  readOsmLocalCache,
+  readOsmTiles,
+  tilesCoveringRing,
+  writeOsmCorridorCacheWithBBox,
+  writeOsmLocalCache,
+  writeOsmTiles,
 } from './osmCache';
 
 interface OsmData {
   elements: any[];
 }
 
-/** Arterials + links queried across the scenic corridor (no residential). */
+/**
+ * Arterials + links queried across the scenic corridor.
+ * `unclassified` is intentionally omitted here — rural one-lane lanes would
+ * dominate a 70+ km-wide corridor — and re-added only near start/end.
+ */
 const ARTERIAL_HIGHWAY_REGEX =
-  '^(motorway|trunk|primary|secondary|tertiary|unclassified|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link)$';
+  '^(motorway|trunk|primary|secondary|tertiary|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link)$';
+
+/** Endpoint connectors: suburban cul-de-sacs + unnamed rural feeders. */
+const LOCAL_HIGHWAY_REGEX = '^(residential|unclassified)$';
 
 const SURFACE_EXCLUDE =
   'unpaved|gravel|fine_gravel|dirt|sand|ground|mud|earth|compacted|pebblestone|grass|wood|rock|clay|cobblestone';
 
-/** Residential cul-de-sacs only near trip endpoints (meters). */
+/** Residential / unclassified only near trip endpoints (meters). */
 export const RESIDENTIAL_AROUND_METERS = 2500;
 
 /**
- * Public Overpass mirrors — tried in order on 429/504/timeout/network errors
- * or empty payloads. Prefer mirrors that typically hold a full planet extract;
- * some public hosts answer 200 with an empty database.
+ * Public Overpass mirrors. Hedged requests start #1 immediately and race
+ * later mirrors if headers are slow or the attempt fails fast.
+ * Prefer mirrors that typically hold a full planet extract; some public
+ * hosts answer 200 with an empty database.
  */
 export const OVERPASS_ENDPOINTS = [
   'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
@@ -41,6 +61,12 @@ export const OVERPASS_ENDPOINTS = [
  */
 export const OVERPASS_ATTEMPT_TIMEOUT_MS = 60_000;
 
+/**
+ * Hedge delay (ms): if mirror N has not returned valid response headers
+ * (or failed fast), launch mirror N+1 in parallel.
+ */
+export const OVERPASS_HEDGE_DELAY_MS = 7_000;
+
 /** Server-side Overpass query budget (seconds). */
 const SERVER_TIMEOUT_SECONDS = 45;
 
@@ -48,10 +74,36 @@ const MAX_MEMORY_CACHE_ENTRIES = 12;
 
 type CacheEntry = { data: OsmData; fetchedAt: number };
 
+const pavedFilters = `["surface"!~"${SURFACE_EXCLUDE}"]\n     ["tracktype"!~"."]`;
+
+function localAroundClause(coords: Coordinates): string {
+  return `way["highway"~"${LOCAL_HIGHWAY_REGEX}"]
+     ${pavedFilters}
+     (around:${RESIDENTIAL_AROUND_METERS},${coords.lat},${coords.lon});`;
+}
+
+function arterialPolyClause(corridor: CorridorPolygon): string {
+  return `way["highway"~"${ARTERIAL_HIGHWAY_REGEX}"]
+     ${pavedFilters}
+     (${corridor.overpassPolyFilter});`;
+}
+
+function arterialBBoxClause(bbox: {
+  south: number;
+  west: number;
+  north: number;
+  east: number;
+}): string {
+  // Overpass bbox filter: (south,west,north,east)
+  return `way["highway"~"${ARTERIAL_HIGHWAY_REGEX}"]
+     ${pavedFilters}
+     (${bbox.south},${bbox.west},${bbox.north},${bbox.east});`;
+}
+
 /**
  * Builds a scenic-corridor Overpass query:
  * - arterials inside a rotated corridor polygon along start→end
- * - residential only within RESIDENTIAL_AROUND_METERS of start/end
+ * - residential + unclassified only within RESIDENTIAL_AROUND_METERS of start/end
  * - slim `out body; >; out skel qt;` geometry (keeps way tags + node lat/lon)
  */
 export function buildScenicOverpassQuery(
@@ -60,28 +112,54 @@ export function buildScenicOverpassQuery(
   corridor = buildRotatedCorridorPolygon(startCoords, endCoords)
 ): string {
   // Fetch paved arterials in the rotated corridor by OSM metadata only (no
-  // street names). Unnamed rural roads are often the best scenic roads.
-  // Include motorway/trunk so the travel-time ("fastest") graph can see real
-  // freeways; scenic profiles price them out of the chosen canyon drive.
-  // Residential is intentionally omitted from the corridor — urban San Diego
-  // County cul-de-sacs otherwise dominate a 30–50+ MB payload — and re-added
-  // only near start/end so suburban addresses still connect to the graph.
-  // Surface + tracktype filters are defense-in-depth; roadSuitability also
-  // hard-excludes unpaved / tracktype / restricted-access ways when building
-  // the graph (cached Overpass payloads may predate these query clauses).
-  const pavedFilters = `["surface"!~"${SURFACE_EXCLUDE}"]\n     ["tracktype"!~"."]`;
+  // street names). Include motorway/trunk so the travel-time ("fastest")
+  // graph can see real freeways; scenic profiles price them out of the
+  // chosen canyon drive.
+  // Residential + unclassified are intentionally omitted from the corridor —
+  // urban cul-de-sacs and narrow rural lanes otherwise dominate a 30–50+ MB
+  // payload — and re-added only near start/end so suburban / rural addresses
+  // still connect to the graph.
+  return `[out:json][timeout:${SERVER_TIMEOUT_SECONDS}];
+(
+  ${arterialPolyClause(corridor)}
+  ${localAroundClause(startCoords)}
+  ${localAroundClause(endCoords)}
+);
+out body;
+>;
+out skel qt;`;
+}
+
+/**
+ * Builds a partial Overpass query for missing regional tiles and/or endpoint
+ * local buffers. Used when the reusable tile cache can satisfy most of a
+ * corridor and only the gaps need a network fetch.
+ *
+ * Cold starts pass every corridor tile as "missing" so each 0.5° tile is a
+ * complete bbox extract (safe to reuse across nearby Start→End searches).
+ */
+export function buildPartialOverpassQuery(options: {
+  missingTileKeys: string[];
+  fetchLocalStart: boolean;
+  fetchLocalEnd: boolean;
+  startCoords: Coordinates;
+  endCoords: Coordinates;
+}): string | null {
+  const clauses: string[] = [];
+
+  for (const key of options.missingTileKeys) {
+    const bbox = osmTileBBox(key);
+    if (!bbox) continue;
+    clauses.push(arterialBBoxClause(bbox));
+  }
+  if (options.fetchLocalStart) clauses.push(localAroundClause(options.startCoords));
+  if (options.fetchLocalEnd) clauses.push(localAroundClause(options.endCoords));
+
+  if (clauses.length === 0) return null;
 
   return `[out:json][timeout:${SERVER_TIMEOUT_SECONDS}];
 (
-  way["highway"~"${ARTERIAL_HIGHWAY_REGEX}"]
-     ${pavedFilters}
-     (${corridor.overpassPolyFilter});
-  way["highway"="residential"]
-     ${pavedFilters}
-     (around:${RESIDENTIAL_AROUND_METERS},${startCoords.lat},${startCoords.lon});
-  way["highway"="residential"]
-     ${pavedFilters}
-     (around:${RESIDENTIAL_AROUND_METERS},${endCoords.lat},${endCoords.lon});
+  ${clauses.join('\n  ')}
 );
 out body;
 >;
@@ -95,7 +173,7 @@ export function clearOsmRoadCache(): void {
   roadDataCache.clear();
 }
 
-/** Clears in-memory + IndexedDB corridor caches. */
+/** Clears in-memory + IndexedDB corridor / tile / local caches. */
 export async function clearAllOsmCaches(): Promise<void> {
   clearOsmRoadCache();
   await clearOsmCorridorIdbCache();
@@ -113,9 +191,199 @@ function isRetryableStatus(status: number): boolean {
   return status === 429 || status === 502 || status === 503 || status === 504;
 }
 
+function isValidOsmPayload(data: OsmData | null | undefined): data is OsmData {
+  return !!data && Array.isArray(data.elements) && data.elements.length > 0;
+}
+
+type HedgeAttemptResult =
+  | { ok: true; data: OsmData; endpoint: string; elapsedMs: number }
+  | { ok: false; endpoint: string; reason: string };
+
+/**
+ * Runs a single Overpass mirror attempt. Resolves when headers arrive and the
+ * JSON body parses; the caller decides whether to hedge / abort siblings.
+ */
+async function attemptOverpassMirror(
+  endpoint: string,
+  body: string,
+  signal: AbortSignal
+): Promise<HedgeAttemptResult> {
+  const started = Date.now();
+  try {
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      body,
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'User-Agent': 'CanyonTour/1.0 (scenic route planner)',
+      },
+      signal,
+    });
+
+    if (signal.aborted) {
+      return { ok: false, endpoint, reason: 'aborted' };
+    }
+
+    if (isRetryableStatus(response.status) || !response.ok) {
+      return { ok: false, endpoint, reason: `HTTP ${response.status}` };
+    }
+
+    const data = (await response.json()) as OsmData;
+    if (signal.aborted) {
+      return { ok: false, endpoint, reason: 'aborted' };
+    }
+
+    const elementCount = data.elements?.length || 0;
+    // Some mirrors return HTTP 200 with an empty / stub planet extract.
+    if (elementCount === 0) {
+      return { ok: false, endpoint, reason: '0 elements' };
+    }
+
+    return {
+      ok: true,
+      data,
+      endpoint,
+      elapsedMs: Date.now() - started,
+    };
+  } catch (error) {
+    const name = error instanceof Error ? error.name : '';
+    const message = error instanceof Error ? error.message : String(error);
+    if (name === 'AbortError' || signal.aborted) {
+      return { ok: false, endpoint, reason: 'aborted' };
+    }
+    return { ok: false, endpoint, reason: message };
+  }
+}
+
+/**
+ * Hedged multi-mirror Overpass fetch:
+ * - Launch mirror #1 immediately.
+ * - If it fails fast OR has not returned valid response headers within
+ *   OVERPASS_HEDGE_DELAY_MS, launch the next mirror in parallel.
+ * - First mirror to yield non-empty Overpass JSON wins; siblings are aborted.
+ * - Each attempt still has OVERPASS_ATTEMPT_TIMEOUT_MS so a slow body download
+ *   after valid headers is not killed by the hedge timer.
+ */
+export async function executeHedgedOverpassQuery(
+  query: string,
+  options?: {
+    endpoints?: readonly string[];
+    hedgeDelayMs?: number;
+    attemptTimeoutMs?: number;
+  }
+): Promise<OsmData | null> {
+  const endpoints = options?.endpoints ?? OVERPASS_ENDPOINTS;
+  const hedgeDelayMs = options?.hedgeDelayMs ?? OVERPASS_HEDGE_DELAY_MS;
+  const attemptTimeoutMs = options?.attemptTimeoutMs ?? OVERPASS_ATTEMPT_TIMEOUT_MS;
+  const body = `data=${encodeURIComponent(query)}`;
+
+  if (endpoints.length === 0) return null;
+
+  return new Promise(resolve => {
+    const controllers: AbortController[] = [];
+    const launched = new Set<number>();
+    const finished = new Set<number>();
+    const hedgeTimers = new Map<number, ReturnType<typeof setTimeout>>();
+    let settled = false;
+
+    const clearHedgeTimers = () => {
+      for (const timer of hedgeTimers.values()) clearTimeout(timer);
+      hedgeTimers.clear();
+    };
+
+    const finish = (data: OsmData | null) => {
+      if (settled) return;
+      settled = true;
+      clearHedgeTimers();
+      for (const controller of controllers) {
+        try {
+          controller.abort();
+        } catch {
+          /* ignore */
+        }
+      }
+      resolve(data);
+    };
+
+    const maybeExhausted = () => {
+      if (settled) return;
+      if (finished.size >= launched.size && launched.size >= endpoints.length) {
+        console.log('  - Failed to get response from all Overpass mirrors');
+        finish(null);
+      }
+    };
+
+    const launch = (index: number) => {
+      if (settled || index < 0 || index >= endpoints.length || launched.has(index)) {
+        return;
+      }
+      launched.add(index);
+      const endpoint = endpoints[index];
+      const controller = new AbortController();
+      controllers[index] = controller;
+      const timeoutId = setTimeout(() => controller.abort(), attemptTimeoutMs);
+
+      // Schedule the next hedge in case headers never arrive.
+      if (index + 1 < endpoints.length) {
+        const hedgeTimer = setTimeout(() => {
+          if (settled || finished.has(index)) return;
+          console.log(
+            `  - Overpass ${endpoint} still waiting for headers after ${hedgeDelayMs}ms; ` +
+              `hedging with mirror ${index + 2}/${endpoints.length}...`
+          );
+          launch(index + 1);
+        }, hedgeDelayMs);
+        hedgeTimers.set(index, hedgeTimer);
+      }
+
+      void attemptOverpassMirror(endpoint, body, controller.signal)
+        .then(result => {
+          clearTimeout(timeoutId);
+          const hedgeTimer = hedgeTimers.get(index);
+          if (hedgeTimer) {
+            clearTimeout(hedgeTimer);
+            hedgeTimers.delete(index);
+          }
+          finished.add(index);
+          if (settled) return;
+
+          if (result.ok) {
+            console.log(
+              `  - ✅ Overpass query successful via ${result.endpoint} in ` +
+                `${(result.elapsedMs / 1000).toFixed(1)}s. ` +
+                `Found ${result.data.elements.length} elements.`
+            );
+            finish(result.data);
+            return;
+          }
+
+          if (result.reason !== 'aborted') {
+            console.log(
+              `  - Overpass ${endpoint} failed (${result.reason}); ` +
+                `hedging next mirror if needed...`
+            );
+            // Fail-fast: launch the next mirror immediately.
+            launch(index + 1);
+          }
+          maybeExhausted();
+        })
+        .catch(() => {
+          clearTimeout(timeoutId);
+          finished.add(index);
+          if (!settled) {
+            launch(index + 1);
+            maybeExhausted();
+          }
+        });
+    };
+
+    launch(0);
+  });
+}
+
 class OsmClient {
   async fetchRoadData(startCoords: Coordinates, endCoords: Coordinates): Promise<OsmData | null> {
-    let corridor;
+    let corridor: CorridorPolygon;
     try {
       corridor = buildRotatedCorridorPolygon(startCoords, endCoords);
     } catch (error) {
@@ -133,107 +401,222 @@ class OsmClient {
       return memHit.data;
     }
 
+    // Exact corridor IndexedDB hit (same Start→End).
     const idbHit = await readOsmCorridorCache(startCoords, endCoords);
     if (idbHit && Array.isArray(idbHit.elements) && idbHit.elements.length > 0) {
       console.log(
-        `  - ✅ Overpass IndexedDB cache hit (${idbHit.elements.length} elements).`
+        `  - ✅ Overpass IndexedDB corridor cache hit (${idbHit.elements.length} elements).`
       );
       const data = idbHit as OsmData;
       rememberMemoryCache(key, data);
       return data;
     }
 
-    console.log(
-      `  - Corridor half-width ${(corridor.halfWidthMeters / 1000).toFixed(1)} km ` +
-        `(chord ${(corridor.chordMeters / 1000).toFixed(1)} km); ` +
-        `poly=${corridor.overpassPolyFilter.slice(0, 60)}…`
-    );
+    const coverage = tilesCoveringRing(corridor.ring);
+    const cachedLocalStart = await readOsmLocalCache(startCoords);
+    const cachedLocalEnd = await readOsmLocalCache(endCoords);
+    const needLocalStart = !(cachedLocalStart && cachedLocalStart.elements.length > 0);
+    const needLocalEnd = !(cachedLocalEnd && cachedLocalEnd.elements.length > 0);
 
-    const overpassQuery = buildScenicOverpassQuery(startCoords, endCoords, corridor);
-    console.log('  - Executing Overpass query (rotated corridor + scoped residential)...');
-
-    const data = await this.executeQuery(overpassQuery);
-    if (data) {
-      rememberMemoryCache(key, data);
-      void writeOsmCorridorCache(startCoords, endCoords, data);
-    }
-    return data;
-  }
-
-  private async executeQuery(query: string): Promise<OsmData | null> {
-    const body = `data=${encodeURIComponent(query)}`;
-
-    for (let i = 0; i < OVERPASS_ENDPOINTS.length; i++) {
-      const endpoint = OVERPASS_ENDPOINTS[i];
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), OVERPASS_ATTEMPT_TIMEOUT_MS);
-      const started = Date.now();
-
-      try {
-        // Overpass expects the query in a form-encoded `data` parameter;
-        // posting the raw query body is rejected with 406 by newer versions.
-        // The User-Agent identifies the app per Overpass usage policy (it is
-        // a forbidden header in browsers and silently ignored there).
-        const response = await fetch(endpoint, {
-          method: 'POST',
-          body,
-          headers: {
-            'Content-Type': 'application/x-www-form-urlencoded',
-            'User-Agent': 'CanyonTour/1.0 (scenic route planner)',
-          },
-          signal: controller.signal,
-        });
-
-        if (isRetryableStatus(response.status)) {
-          console.log(
-            `  - Overpass ${endpoint} returned ${response.status}; ` +
-              `trying next mirror (${i + 1}/${OVERPASS_ENDPOINTS.length})...`
-          );
-          continue;
-        }
-
-        if (!response.ok) {
-          console.log(`  - Overpass ${endpoint} failed with HTTP ${response.status}`);
-          continue;
-        }
-
-        const data = (await response.json()) as OsmData;
-        const elementCount = data.elements?.length || 0;
-        // Some mirrors return HTTP 200 with an empty / stub planet extract.
-        // Treat that as a soft failure so we fail over to a populated host.
-        if (elementCount === 0) {
-          console.log(
-            `  - Overpass ${endpoint} returned 0 elements; trying next mirror...`
-          );
-          continue;
-        }
-
-        const elapsedMs = Date.now() - started;
+    // Region coverage: a prior corridor AABB that fully contains this one.
+    const coveringRegion = await findCoveringOsmRegion(coverage.bbox);
+    if (coveringRegion && !needLocalStart && !needLocalEnd) {
+      const mergedElements = mergeOsmElements(
+        coveringRegion.elements,
+        cachedLocalStart?.elements,
+        cachedLocalEnd?.elements
+      );
+      if (mergedElements.length > 0) {
         console.log(
-          `  - ✅ Overpass query successful via ${endpoint} in ${(elapsedMs / 1000).toFixed(1)}s. ` +
-            `Found ${elementCount} elements.`
+          `  - ✅ Overpass region cache hit (${mergedElements.length} elements, 0 network).`
         );
+        const data: OsmData = { elements: mergedElements };
+        rememberMemoryCache(key, data);
+        void writeOsmCorridorCacheWithBBox(startCoords, endCoords, data, coverage.bbox);
         return data;
-      } catch (error) {
-        const name = error instanceof Error ? error.name : '';
-        const message = error instanceof Error ? error.message : String(error);
-        if (name === 'AbortError' || controller.signal.aborted) {
-          console.log(
-            `  - Overpass ${endpoint} timed out after ${OVERPASS_ATTEMPT_TIMEOUT_MS}ms; ` +
-              `trying next mirror...`
-          );
-        } else {
-          console.log(
-            `  - Overpass ${endpoint} error (${message}); trying next mirror...`
-          );
-        }
-      } finally {
-        clearTimeout(timeoutId);
       }
     }
 
-    console.log('  - Failed to get response from all Overpass mirrors');
-    return null;
+    // Region hit but missing endpoint locals — only fetch the tiny around:* clauses.
+    if (coveringRegion && (needLocalStart || needLocalEnd)) {
+      const partialQuery = buildPartialOverpassQuery({
+        missingTileKeys: [],
+        fetchLocalStart: needLocalStart,
+        fetchLocalEnd: needLocalEnd,
+        startCoords,
+        endCoords,
+      });
+      if (partialQuery) {
+        console.log('  - Region cache hit; fetching endpoint locals only...');
+        const localsFetched = await executeHedgedOverpassQuery(partialQuery);
+        if (localsFetched) {
+          await this.persistFetchedPieces({
+            fetched: localsFetched,
+            tileKeysToFill: [],
+            startCoords,
+            endCoords,
+            writeLocalStart: needLocalStart,
+            writeLocalEnd: needLocalEnd,
+            tilesComplete: true,
+          });
+        }
+        const freshLocals = extractLocalElements(localsFetched?.elements ?? []);
+        const mergedElements = mergeOsmElements(
+          coveringRegion.elements,
+          cachedLocalStart?.elements,
+          cachedLocalEnd?.elements,
+          freshLocals.elements
+        );
+        if (mergedElements.length > 0) {
+          const data: OsmData = { elements: mergedElements };
+          rememberMemoryCache(key, data);
+          void writeOsmCorridorCacheWithBBox(startCoords, endCoords, data, coverage.bbox);
+          return data;
+        }
+      }
+    }
+
+    const { hits: tileHits, missing: missingTileKeys } = await readOsmTiles(coverage.tileKeys);
+
+    if (missingTileKeys.length === 0 && !needLocalStart && !needLocalEnd) {
+      const mergedElements = mergeOsmElements(
+        ...[...tileHits.values()].map(t => t.elements),
+        cachedLocalStart?.elements,
+        cachedLocalEnd?.elements
+      );
+      if (mergedElements.length > 0) {
+        console.log(
+          `  - ✅ Overpass tile cache hit (${coverage.tileKeys.length} tiles, ` +
+            `${mergedElements.length} elements, 0 network).`
+        );
+        const data: OsmData = { elements: mergedElements };
+        rememberMemoryCache(key, data);
+        void writeOsmCorridorCacheWithBBox(startCoords, endCoords, data, coverage.bbox);
+        return data;
+      }
+    }
+
+    console.log(
+      `  - Corridor half-width ${(corridor.halfWidthMeters / 1000).toFixed(1)} km ` +
+        `(chord ${(corridor.chordMeters / 1000).toFixed(1)} km); ` +
+        `tiles=${coverage.tileKeys.length} cached=${tileHits.size} missing=${missingTileKeys.length}; ` +
+        `poly=${corridor.overpassPolyFilter.slice(0, 60)}…`
+    );
+
+    // Prefer a single rotated-corridor query on true cold starts (no tiles yet):
+    // the polygon payload is much smaller than the AABB tile union. Tile reuse
+    // still works for later searches via bbox backfill of only the missing tiles.
+    const coldStart =
+      tileHits.size === 0 && missingTileKeys.length === coverage.tileKeys.length;
+
+    let fetched: OsmData | null;
+    if (coldStart) {
+      const overpassQuery = buildScenicOverpassQuery(startCoords, endCoords, corridor);
+      console.log(
+        '  - Executing Overpass query (rotated corridor + scoped residential/unclassified)...'
+      );
+      fetched = await executeHedgedOverpassQuery(overpassQuery);
+    } else {
+      const partialQuery = buildPartialOverpassQuery({
+        missingTileKeys,
+        fetchLocalStart: needLocalStart,
+        fetchLocalEnd: needLocalEnd,
+        startCoords,
+        endCoords,
+      });
+      if (!partialQuery) {
+        // Nothing to fetch but earlier merge failed — should not happen.
+        return null;
+      }
+      console.log(
+        `  - Executing partial Overpass query ` +
+          `(${missingTileKeys.length} missing tiles` +
+          `${needLocalStart || needLocalEnd ? ' + endpoint locals' : ''})...`
+      );
+      fetched = await executeHedgedOverpassQuery(partialQuery);
+    }
+
+    if (!isValidOsmPayload(fetched)) {
+      // Partial network failure: still return whatever cached tiles we have.
+      if (tileHits.size > 0) {
+        const fallback = mergeOsmElements(
+          ...[...tileHits.values()].map(t => t.elements),
+          cachedLocalStart?.elements,
+          cachedLocalEnd?.elements
+        );
+        if (fallback.length > 0) {
+          const data: OsmData = { elements: fallback };
+          rememberMemoryCache(key, data);
+          return data;
+        }
+      }
+      return null;
+    }
+
+    await this.persistFetchedPieces({
+      fetched,
+      tileKeysToFill: coldStart ? coverage.tileKeys : missingTileKeys,
+      startCoords,
+      endCoords,
+      writeLocalStart: coldStart || needLocalStart,
+      writeLocalEnd: coldStart || needLocalEnd,
+      // Polygon cold fills are incomplete; bbox backfills are complete.
+      tilesComplete: !coldStart,
+    });
+
+    // Assemble the response from cache hits + the fresh fetch (works with or
+    // without IndexedDB — Node benchmarks / private browsing get the raw fetch).
+    const partitionedFresh =
+      (coldStart ? coverage.tileKeys : missingTileKeys).length > 0
+        ? partitionArterialsIntoTiles(
+            fetched.elements,
+            coldStart ? coverage.tileKeys : missingTileKeys
+          )
+        : new Map<string, OsmCacheData>();
+
+    const freshLocals = extractLocalElements(fetched.elements);
+    const mergedElements = mergeOsmElements(
+      coveringRegion?.elements,
+      ...[...tileHits.values()].map(t => t.elements),
+      ...[...partitionedFresh.values()].map(t => t.elements),
+      cachedLocalStart?.elements,
+      cachedLocalEnd?.elements,
+      coldStart || needLocalStart || needLocalEnd ? freshLocals.elements : null,
+      // Absolute fallback: never drop a successful Overpass payload in Node.
+      fetched.elements
+    );
+
+    const data: OsmData = { elements: mergedElements };
+    rememberMemoryCache(key, data);
+    void writeOsmCorridorCacheWithBBox(startCoords, endCoords, data, coverage.bbox);
+    return data;
+  }
+
+  private async persistFetchedPieces(options: {
+    fetched: OsmData;
+    tileKeysToFill: string[];
+    startCoords: Coordinates;
+    endCoords: Coordinates;
+    writeLocalStart: boolean;
+    writeLocalEnd: boolean;
+    tilesComplete: boolean;
+  }): Promise<void> {
+    if (options.tileKeysToFill.length > 0) {
+      const partitioned = partitionArterialsIntoTiles(
+        options.fetched.elements,
+        options.tileKeysToFill
+      );
+      await writeOsmTiles(partitioned, Date.now(), options.tilesComplete);
+    }
+
+    const locals = extractLocalElements(options.fetched.elements);
+    if (locals.elements.length === 0) return;
+    if (options.writeLocalStart) {
+      await writeOsmLocalCache(options.startCoords, locals);
+    }
+    if (options.writeLocalEnd) {
+      await writeOsmLocalCache(options.endCoords, locals);
+    }
   }
 }
 

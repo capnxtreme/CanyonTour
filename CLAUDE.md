@@ -81,9 +81,15 @@ The app's main feature is a topology-based routing engine over OSM data:
 Custom OpenStreetMap data fetching:
 
 - **`osmClient.ts`** - Overpass API client: arterials inside a rotated
- corridor polygon along start→end, residential only near start/end (~2.5 km),
- slim `out body; >; out skel qt;`, 60s AbortController + multi-mirror failover,
- in-memory + IndexedDB corridor cache (OSM metadata only — no street-name filters)
+ corridor polygon along start→end (no `unclassified` in the wide corridor),
+ residential + unclassified only near start/end (~2.5 km), slim
+ `out body; >; out skel qt;`, 60s AbortController + **hedged** multi-mirror
+ race (~7s header hedge; first valid JSON wins / abort siblings), in-memory +
+ IndexedDB corridor / 0.5° tile / endpoint-local cache (OSM metadata only —
+ no street-name filters)
+- **`osmCache.ts`** - IndexedDB persistence: exact corridors, reusable 0.5°
+ geographic tiles (complete bbox fills), endpoint local buffers, and region
+ AABB coverage so nearby Start→End searches can merge with 0 network calls
 - **`corridorPolygon.ts`** - Rotated corridor `poly:"…"` math + point-in-polygon
 - **`routingWorker.ts` / `runScenicRouting.ts`** - Off-main-thread graph build +
  scenic options with staged progress; main-thread fallback in tests/Node

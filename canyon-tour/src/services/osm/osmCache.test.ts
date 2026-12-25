@@ -1,20 +1,116 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   clearOsmCorridorIdbCache,
+  extractLocalElements,
+  findCoveringOsmRegion,
+  mergeOsmElements,
   OSM_CACHE_MAX_ENTRIES,
   OSM_CACHE_TTL_MS,
+  OSM_TILE_SIZE_DEG,
+  osmLocalCacheKey,
+  osmTileBBox,
+  osmTileKey,
+  partitionArterialsIntoTiles,
   readOsmCorridorCache,
+  readOsmLocalCache,
+  readOsmTileCache,
+  readOsmTiles,
+  tilesCoveringBBox,
+  tilesCoveringRing,
   writeOsmCorridorCache,
+  writeOsmCorridorCacheWithBBox,
+  writeOsmLocalCache,
+  writeOsmTileCache,
+  writeOsmTiles,
 } from './osmCache';
 
 const START = { lat: 32.7435, lon: -116.9355 };
 const END = { lat: 33.0985, lon: -116.6445 };
 
+describe('osmCache geographic helpers', () => {
+  it('builds stable 0.5° tile keys', () => {
+    expect(OSM_TILE_SIZE_DEG).toBe(0.5);
+    expect(osmTileKey(32.7435, -116.9355)).toBe('tile:32.5,-117.0');
+    expect(osmTileKey(33.0, -116.5)).toBe('tile:33.0,-116.5');
+    expect(osmTileBBox('tile:32.5,-117.0')).toEqual({
+      south: 32.5,
+      west: -117,
+      north: 33,
+      east: -116.5,
+    });
+  });
+
+  it('lists tiles covering a bbox without gaps or duplicates', () => {
+    const keys = tilesCoveringBBox(32.6, -117.1, 33.1, -116.4);
+    expect(keys).toContain('tile:32.5,-117.5');
+    expect(keys).toContain('tile:32.5,-117.0');
+    expect(keys).toContain('tile:33.0,-116.5');
+    expect(new Set(keys).size).toBe(keys.length);
+  });
+
+  it('covers a corridor ring AABB', () => {
+    const coverage = tilesCoveringRing([
+      { lat: 32.7, lon: -116.9 },
+      { lat: 33.1, lon: -116.6 },
+      { lat: 33.1, lon: -116.9 },
+      { lat: 32.7, lon: -116.6 },
+      { lat: 32.7, lon: -116.9 },
+    ]);
+    expect(coverage.tileKeys.length).toBeGreaterThan(0);
+    expect(coverage.bbox.south).toBeCloseTo(32.7);
+    expect(coverage.bbox.north).toBeCloseTo(33.1);
+  });
+
+  it('merges elements deduped by type+id', () => {
+    const merged = mergeOsmElements(
+      [{ type: 'way', id: 1 }, { type: 'node', id: 2 }],
+      [{ type: 'way', id: 1 }, { type: 'way', id: 3 }]
+    );
+    expect(merged).toEqual([
+      { type: 'way', id: 1 },
+      { type: 'node', id: 2 },
+      { type: 'way', id: 3 },
+    ]);
+  });
+
+  it('partitions arterial ways into tiles and extracts local ways', () => {
+    const elements = [
+      {
+        type: 'way',
+        id: 1,
+        tags: { highway: 'secondary' },
+        nodes: [10, 11],
+      },
+      {
+        type: 'way',
+        id: 2,
+        tags: { highway: 'residential' },
+        nodes: [12],
+      },
+      { type: 'node', id: 10, lat: 32.6, lon: -116.9 },
+      { type: 'node', id: 11, lat: 32.7, lon: -116.8 },
+      { type: 'node', id: 12, lat: 32.74, lon: -116.93 },
+    ];
+    const tile = osmTileKey(32.6, -116.9);
+    const partitioned = partitionArterialsIntoTiles(elements, [tile]);
+    const tileEls = partitioned.get(tile)?.elements ?? [];
+    expect(tileEls.some((e: any) => e.id === 1)).toBe(true);
+    expect(tileEls.some((e: any) => e.id === 2)).toBe(false);
+
+    const locals = extractLocalElements(elements);
+    expect(locals.elements.some((e: any) => e.id === 2)).toBe(true);
+    expect(locals.elements.some((e: any) => e.id === 1)).toBe(false);
+  });
+
+  it('builds local cache keys from rounded coords', () => {
+    expect(osmLocalCacheKey(START)).toBe('local:32.74,-116.94');
+  });
+});
+
 describe('osmCache (no IndexedDB)', () => {
   const original = globalThis.indexedDB;
 
   beforeEach(() => {
-    // Simulate Node / private-browsing: indexedDB missing.
     Object.defineProperty(globalThis, 'indexedDB', {
       configurable: true,
       writable: true,
@@ -32,21 +128,42 @@ describe('osmCache (no IndexedDB)', () => {
 
   it('read returns null when indexedDB is unavailable', async () => {
     expect(await readOsmCorridorCache(START, END)).toBeNull();
+    expect(await readOsmTileCache('tile:32.5,-117.0')).toBeNull();
+    expect(await readOsmLocalCache(START)).toBeNull();
   });
 
   it('write no-ops when indexedDB is unavailable', async () => {
     await expect(
       writeOsmCorridorCache(START, END, { elements: [{ id: 1 }] })
     ).resolves.toBeUndefined();
+    await expect(
+      writeOsmTileCache('tile:32.5,-117.0', { elements: [{ id: 1 }] })
+    ).resolves.toBeUndefined();
+    await expect(
+      writeOsmLocalCache(START, { elements: [{ id: 1 }] })
+    ).resolves.toBeUndefined();
   });
 });
 
 describe('osmCache (fake IndexedDB)', () => {
-  type Entry = { key: string; data: { elements: unknown[] }; fetchedAt: number };
-  let store: Map<string, Entry>;
+  type Entry = {
+    key: string;
+    data: { elements: unknown[] };
+    fetchedAt: number;
+    complete?: boolean;
+    south?: number;
+    west?: number;
+    north?: number;
+    east?: number;
+  };
+  let stores: Record<string, Map<string, Entry>>;
 
   function installFakeIdb() {
-    store = new Map();
+    stores = {
+      corridors: new Map(),
+      tiles: new Map(),
+      locals: new Map(),
+    };
 
     const makeRequest = <T>(result: T, error: Error | null = null): IDBRequest<T> => {
       const request = {
@@ -62,59 +179,63 @@ describe('osmCache (fake IndexedDB)', () => {
       return request as unknown as IDBRequest<T>;
     };
 
-    const objectStore = {
-      get: (key: string) => makeRequest(store.get(key)),
-      put: (entry: Entry) => {
-        store.set(entry.key, entry);
-        return makeRequest(entry.key);
-      },
-      delete: (key: string) => {
-        store.delete(key);
-        return makeRequest(undefined);
-      },
-      clear: () => {
-        store.clear();
-        return makeRequest(undefined);
-      },
-      getAll: () => makeRequest([...store.values()]),
-    };
-
-    const transaction = () => {
-      const tx = {
-        objectStore: () => objectStore,
-        oncomplete: null as ((ev: Event) => void) | null,
-        onerror: null as ((ev: Event) => void) | null,
-        onabort: null as ((ev: Event) => void) | null,
+    const objectStoreFor = (name: string) => {
+      const store = stores[name] ?? new Map();
+      stores[name] = store;
+      return {
+        get: (key: string) => makeRequest(store.get(key)),
+        put: (entry: Entry) => {
+          store.set(entry.key, entry);
+          return makeRequest(entry.key);
+        },
+        delete: (key: string) => {
+          store.delete(key);
+          return makeRequest(undefined);
+        },
+        clear: () => {
+          store.clear();
+          return makeRequest(undefined);
+        },
+        getAll: () => makeRequest([...store.values()]),
       };
-      queueMicrotask(() => tx.oncomplete?.(new Event('complete')));
-      return tx;
     };
 
     const db = {
-      objectStoreNames: { contains: () => true },
-      transaction,
-      close: () => undefined,
-    };
-
-    const fakeIdb = {
-      open: () => {
-        const request = {
-          result: db,
-          error: null,
-          onsuccess: null as ((ev: Event) => void) | null,
-          onerror: null as ((ev: Event) => void) | null,
-          onblocked: null as ((ev: Event) => void) | null,
-          onupgradeneeded: null as ((ev: Event) => void) | null,
-        };
-        queueMicrotask(() => request.onsuccess?.(new Event('success')));
-        return request;
+      objectStoreNames: {
+        contains: (name: string) =>
+          name === 'corridors' || name === 'tiles' || name === 'locals',
       },
+      transaction: (name: string | string[]) => {
+        const storeName = Array.isArray(name) ? name[0] : name;
+        const tx = {
+          objectStore: () => objectStoreFor(storeName),
+          oncomplete: null as ((ev: Event) => void) | null,
+          onerror: null as ((ev: Event) => void) | null,
+          onabort: null as ((ev: Event) => void) | null,
+        };
+        queueMicrotask(() => tx.oncomplete?.(new Event('complete')));
+        return tx;
+      },
+      close: () => undefined,
     };
 
     Object.defineProperty(globalThis, 'indexedDB', {
       configurable: true,
       writable: true,
-      value: fakeIdb,
+      value: {
+        open: () => {
+          const request = {
+            result: db,
+            error: null,
+            onsuccess: null as ((ev: Event) => void) | null,
+            onerror: null as ((ev: Event) => void) | null,
+            onblocked: null as ((ev: Event) => void) | null,
+            onupgradeneeded: null as ((ev: Event) => void) | null,
+          };
+          queueMicrotask(() => request.onsuccess?.(new Event('success')));
+          return request;
+        },
+      },
     });
   }
 
@@ -145,14 +266,13 @@ describe('osmCache (fake IndexedDB)', () => {
     expect(await readOsmCorridorCache(START, END, now + OSM_CACHE_TTL_MS + 1)).toBeNull();
   });
 
-  it('evicts oldest entries when over the max cap', async () => {
+  it('evicts oldest corridor entries when over the max cap', async () => {
     const base = 1_700_000_000_000;
     for (let i = 0; i < OSM_CACHE_MAX_ENTRIES + 3; i++) {
       const start = { lat: START.lat + i * 0.01, lon: START.lon };
       await writeOsmCorridorCache(start, END, { elements: [{ id: i }] }, base + i);
     }
 
-    // Oldest three should be gone; newest should remain.
     const oldestStart = { lat: START.lat, lon: START.lon };
     const newestStart = {
       lat: START.lat + (OSM_CACHE_MAX_ENTRIES + 2) * 0.01,
@@ -162,6 +282,67 @@ describe('osmCache (fake IndexedDB)', () => {
     expect(await readOsmCorridorCache(newestStart, END, base + 100)).toEqual({
       elements: [{ id: OSM_CACHE_MAX_ENTRIES + 2 }],
     });
-    expect(store.size).toBe(OSM_CACHE_MAX_ENTRIES);
+    expect(stores.corridors.size).toBe(OSM_CACHE_MAX_ENTRIES);
+  });
+
+  it('round-trips complete tiles and ignores incomplete ones', async () => {
+    const key = 'tile:32.5,-117.0';
+    await writeOsmTileCache(key, { elements: [{ type: 'way', id: 1 }] }, Date.now(), true);
+    expect(await readOsmTileCache(key)).toEqual({ elements: [{ type: 'way', id: 1 }] });
+
+    await writeOsmTileCache(
+      'tile:33.0,-116.5',
+      { elements: [{ type: 'way', id: 2 }] },
+      Date.now(),
+      false
+    );
+    expect(await readOsmTileCache('tile:33.0,-116.5')).toBeNull();
+  });
+
+  it('reports missing tiles for partial coverage', async () => {
+    await writeOsmTiles(
+      new Map([
+        ['tile:32.5,-117.0', { elements: [{ id: 1 }] }],
+      ]),
+      Date.now(),
+      true
+    );
+    const { hits, missing } = await readOsmTiles([
+      'tile:32.5,-117.0',
+      'tile:33.0,-116.5',
+    ]);
+    expect(hits.size).toBe(1);
+    expect(missing).toEqual(['tile:33.0,-116.5']);
+  });
+
+  it('finds a covering region for a nested corridor bbox', async () => {
+    await writeOsmCorridorCacheWithBBox(
+      START,
+      END,
+      { elements: [{ type: 'way', id: 99 }] },
+      { south: 32.5, west: -117.2, north: 33.3, east: -116.4 }
+    );
+
+    const hit = await findCoveringOsmRegion({
+      south: 32.7,
+      west: -117.0,
+      north: 33.1,
+      east: -116.6,
+    });
+    expect(hit).toEqual({ elements: [{ type: 'way', id: 99 }] });
+
+    const miss = await findCoveringOsmRegion({
+      south: 32.0,
+      west: -117.0,
+      north: 33.1,
+      east: -116.6,
+    });
+    expect(miss).toBeNull();
+  });
+
+  it('round-trips endpoint local buffers', async () => {
+    const payload = { elements: [{ type: 'way', id: 5, tags: { highway: 'unclassified' } }] };
+    await writeOsmLocalCache(START, payload);
+    expect(await readOsmLocalCache(START)).toEqual(payload);
   });
 });

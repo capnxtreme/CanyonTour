@@ -38,6 +38,13 @@ import {
   buildAvoidRoadPenalties,
   mergeEdgePenalties,
 } from './avoidRoads';
+import {
+  buildRouteLegLinks,
+  mapsPlaceOrCoord,
+  shouldSplitIntoGoogleMapsLegs,
+  splitGraphPathNearMidpoint,
+  MAX_GOOGLE_MAPS_WAYPOINTS,
+} from './googleMapsLegs';
 
 /**
  * Graph-based route generation:
@@ -347,6 +354,16 @@ export interface ScenicRoutingOptions extends DirectionsOptions {
    * Legs use the same unified scenic algorithm; vias become protected Maps pins.
    */
   viaLocations?: ViaLocation[];
+  /**
+   * Readable start place name for Google Maps URLs (and 2-leg Leg 1 origin).
+   * When omitted, leg URLs fall back to `lat,lng`.
+   */
+  originName?: string;
+  /**
+   * Readable end place name for Google Maps URLs (and 2-leg Leg 2 destination).
+   * When omitted, leg URLs fall back to `lat,lng`.
+   */
+  destinationName?: string;
 }
 
 export async function generateScenicRouteOptions(
@@ -360,6 +377,8 @@ export async function generateScenicRouteOptions(
     skipDirections = false,
     avoidRoads,
     viaLocations,
+    originName,
+    destinationName,
     ...dirOpts
   } = directionsOptions;
 
@@ -475,12 +494,31 @@ export async function generateScenicRouteOptions(
         (roadSummary ? ` along ${roadSummary}` : '') +
         `, average twistiness ${path.averageTwistiness.toFixed(1)}.`,
       waypoints,
+      start,
+      end,
       totalTwistiness: path.averageTwistiness,
       freewayPct,
       pathGeometry: pathToPolyline(path).map(({ point }) => point),
       avoidHighways,
       prominentRoads,
     };
+
+    // Auto 2-leg Google Maps split when 9 pins are saturated with a large
+    // remaining unpinned scenic stretch (long canyon drives). Short / clean
+    // ≤9-pin routes stay a single link — no extra UI.
+    const googleMapsLegs = buildGoogleMapsLegsForPath({
+      path,
+      graph,
+      profile,
+      waypoints,
+      destinationSpur,
+      viaNodeIds,
+      originName: mapsPlaceOrCoord(originName, start),
+      destinationName: mapsPlaceOrCoord(destinationName, end),
+    });
+    if (googleMapsLegs) {
+      option.googleMapsLegs = googleMapsLegs;
+    }
 
     if (directions) {
       option.directions = directions;
@@ -506,6 +544,82 @@ export async function generateScenicRouteOptions(
 
   // Preserve discovery order: option 1 = optimal scenic, then diverse alts.
   return options;
+}
+
+/**
+ * When single-link pins saturate the Google Maps 9-pin cap with a large
+ * remaining unpinned scenic stretch, split the GraphPath near 50% distance
+ * and select up to 9 pins independently per leg (≤18 total).
+ */
+export function buildGoogleMapsLegsForPath(params: {
+  path: GraphPath;
+  graph: RoadGraph;
+  profile: RouteProfile;
+  waypoints: SuggestedWaypoint[];
+  destinationSpur?: ScenicSpur | null;
+  viaNodeIds?: number[];
+  originName: string;
+  destinationName: string;
+}): RouteOption['googleMapsLegs'] {
+  const {
+    path,
+    graph,
+    profile,
+    waypoints,
+    destinationSpur = null,
+    viaNodeIds = [],
+    originName,
+    destinationName,
+  } = params;
+
+  if (!shouldSplitIntoGoogleMapsLegs(path, graph, waypoints)) {
+    return undefined;
+  }
+
+  const split = splitGraphPathNearMidpoint(path, graph);
+  if (!split) return undefined;
+
+  const { leg1Path, leg2Path, midpoint, midpointName, pinGraph } = split;
+
+  const leg1Vias = viaNodeIds.filter(id => leg1Path.nodeIds.slice(1).includes(id));
+  const handoffId = leg1Path.nodeIds[leg1Path.nodeIds.length - 1];
+  const leg2Vias = viaNodeIds.filter(
+    id =>
+      leg2Path.nodeIds.slice(0, -1).includes(id) ||
+      (id === handoffId && !leg1Vias.includes(id))
+  );
+
+  const leg1Waypoints = pathToWaypoints(leg1Path, profile, pinGraph, null, [], leg1Vias).slice(
+    0,
+    MAX_GOOGLE_MAPS_WAYPOINTS
+  );
+
+  const leg2Spur =
+    destinationSpur &&
+    destinationSpur.entranceNodeId !== handoffId &&
+    leg2Path.nodeIds.includes(destinationSpur.entranceNodeId)
+      ? destinationSpur
+      : null;
+
+  const leg2Waypoints = pathToWaypoints(
+    leg2Path,
+    profile,
+    pinGraph,
+    leg2Spur,
+    [],
+    leg2Vias
+  ).slice(0, MAX_GOOGLE_MAPS_WAYPOINTS);
+
+  return buildRouteLegLinks({
+    leg1Path,
+    leg2Path,
+    midpoint,
+    midpointName,
+    leg1Waypoints,
+    leg2Waypoints,
+    originName,
+    destinationName,
+  });
 }
 
 /**

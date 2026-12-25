@@ -95,6 +95,8 @@ async function runInWorker(
       avoidTolls: dirOpts.avoidTolls,
       avoidRoads: dirOpts.avoidRoads,
       viaLocations: dirOpts.viaLocations,
+      originName: dirOpts.originName,
+      destinationName: dirOpts.destinationName,
     };
     worker.postMessage(request);
   });

@@ -51,6 +51,29 @@ export interface Coordinates {
     avoidTolls: boolean;
   }
   
+  /**
+   * One Google Maps Directions leg when a long route is auto-split into 2
+   * share URLs (each with up to 9 intermediate pins). Leg 1 ends at the same
+   * midpoint coordinate where Leg 2 begins.
+   */
+  export interface RouteLegLink {
+    /** 1-based leg number. */
+    legIndex: number;
+    /** Short UI label, e.g. `Leg 1`. */
+    label: string;
+    distanceKm: number;
+    distanceMiles: number;
+    /** Named road (or highway class) near the handoff midpoint. */
+    midpointName: string;
+    /** Shared handoff coordinate (Leg 1 destination === Leg 2 origin). */
+    midpoint: Coordinates;
+    /** Intermediate pins for this leg only (≤9). */
+    waypoints: SuggestedWaypoint[];
+    avoidHighways: boolean;
+    /** Ready-to-open Google Maps Universal Directions URL for this leg. */
+    googleMapsUrl: string;
+  }
+
   export interface RouteOption {
     name: string;
     waypoints: SuggestedWaypoint[];
@@ -80,4 +103,10 @@ export interface Coordinates {
      * Labels only — never used for routing decisions.
      */
     prominentRoads?: string[];
+    /**
+     * When the single-link 9-pin budget is saturated with a large remaining
+     * unpinned scenic stretch, two Google Maps legs (up to 18 pins total).
+     * Short / clean routes leave this undefined — UI stays a single link.
+     */
+    googleMapsLegs?: RouteLegLink[];
   } 

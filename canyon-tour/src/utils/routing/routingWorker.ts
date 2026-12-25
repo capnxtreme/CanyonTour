@@ -17,6 +17,8 @@ export type RoutingWorkerRequest = {
   avoidTolls?: boolean;
   avoidRoads?: string[];
   viaLocations?: ViaLocation[];
+  originName?: string;
+  destinationName?: string;
 };
 
 export type RoutingWorkerProgress = {
@@ -57,6 +59,8 @@ ctx.onmessage = async (event: MessageEvent<RoutingWorkerRequest>) => {
     avoidTolls,
     avoidRoads,
     viaLocations,
+    originName,
+    destinationName,
   } = msg;
 
   try {
@@ -69,6 +73,8 @@ ctx.onmessage = async (event: MessageEvent<RoutingWorkerRequest>) => {
         avoidTolls,
         avoidRoads,
         viaLocations,
+        originName,
+        destinationName,
         skipDirections: true,
         onProgress: stage => {
           const progress: RoutingWorkerProgress = { type: 'progress', requestId, stage };

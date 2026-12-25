@@ -12,7 +12,12 @@ import {
   optimizePinAllocation,
   pathToPolyline,
   startClearanceMetersForSkip,
+  buildGoogleMapsLegsForPath,
 } from './graphRouteGenerator';
+import {
+  shouldSplitIntoGoogleMapsLegs,
+  MAX_GOOGLE_MAPS_WAYPOINTS,
+} from './googleMapsLegs';
 import { buildRoadGraph, GraphEdge } from './roadGraph';
 import {
   findBestPath,
@@ -2200,5 +2205,36 @@ describe('anti-suburban zig-zag + start clearance', () => {
     expect(startClearanceMetersForSkip(3499)).toBe(4000);
     expect(startClearanceMetersForSkip(3500)).toBe(2000);
     expect(startClearanceMetersForSkip(8000)).toBe(2000);
+  });
+});
+
+describe('auto 2-leg Google Maps split', () => {
+  test('generateScenicRouteOptions does not split clean ≤9-pin routes', async () => {
+    const options = await generateScenicRouteOptions(buildSyntheticNetwork(), start, end, {
+      skipDirections: true,
+      originName: 'Hooleys, El Cajon, CA',
+      destinationName: 'Farmhouse 78, Santa Ysabel, CA',
+    });
+    expect(options.length).toBeGreaterThan(0);
+    expect(options[0].waypoints.length).toBeLessThanOrEqual(MAX_GOOGLE_MAPS_WAYPOINTS);
+    expect(options[0].googleMapsLegs).toBeUndefined();
+    expect(shouldSplitIntoGoogleMapsLegs).toBeTypeOf('function');
+  });
+
+  test('buildGoogleMapsLegsForPath returns undefined when pins are not saturated', () => {
+    const graph = buildRoadGraph(buildSyntheticNetwork());
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
+    const waypoints = pathToWaypoints(path, CORE_SCENIC_PROFILE, graph);
+    expect(waypoints.length).toBeLessThan(MAX_GOOGLE_MAPS_WAYPOINTS);
+    expect(
+      buildGoogleMapsLegsForPath({
+        path,
+        graph,
+        profile: CORE_SCENIC_PROFILE,
+        waypoints,
+        originName: 'Start',
+        destinationName: 'End',
+      })
+    ).toBeUndefined();
   });
 });

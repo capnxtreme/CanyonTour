@@ -7,10 +7,11 @@ import {
 } from '../locationSearch';
 
 describe('locationSearch helpers', () => {
-  test('Nominatim URL always includes countrycodes=us', () => {
+  test('Nominatim URL always includes countrycodes=us and addressdetails=1', () => {
     const url = buildNominatimSearchUrl("Hooley's");
     expect(url).toContain('nominatim.openstreetmap.org/search');
     expect(url).toContain('countrycodes=us');
+    expect(url).toContain('addressdetails=1');
     expect(url).toMatch(/q=Hooley/);
     expect(url).not.toContain('viewbox=');
   });
@@ -112,6 +113,39 @@ describe('searchLocations', () => {
     expect((fetch as ReturnType<typeof vi.fn>).mock.calls[0][0] as string).toContain(
       'nominatim.openstreetmap.org'
     );
+  });
+
+  test('keeps street/neighborhood in Nominatim POI labels for branch disambiguation', async () => {
+    (fetch as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      ok: true,
+      json: async () => [
+        {
+          display_name:
+            'Bird Rock Coffee Roasters, La Jolla Boulevard, Bird Rock, La Jolla, San Diego, San Diego County, California, 92037, United States',
+          name: 'Bird Rock Coffee Roasters',
+          lat: '32.813',
+          lon: '-117.268',
+          address: {
+            amenity: 'Bird Rock Coffee Roasters',
+            road: 'La Jolla Boulevard',
+            suburb: 'Bird Rock',
+            city: 'San Diego',
+            state: 'California',
+            postcode: '92037',
+            country: 'United States',
+          },
+        },
+      ],
+    });
+
+    const results = await searchLocations('Bird Rock Coffee');
+    expect(results).toHaveLength(1);
+    // Human-readable, not raw coordinates — street keeps the La Jolla branch.
+    expect(results[0].label).toBe(
+      'Bird Rock Coffee Roasters, La Jolla Boulevard, San Diego, CA'
+    );
+    expect(results[0].lat).toBeCloseTo(32.813);
+    expect(results[0].lon).toBeCloseTo(-117.268);
   });
 });
 

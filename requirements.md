@@ -79,9 +79,12 @@ A web application that helps users plan and share scenic canyon drives with frie
    Start/End; other options render as clickable ghost polylines. Zoom
    control is top-right so it does not cover the route-title pill.
 2. **Autocomplete**: suggestions dropdown anchors under the input (not the
-   label). Labels are compact (`Hooleys, El Cajon, CA`), not full postal dumps.
-   Selecting a suggestion closes the list and blocks re-search until the
-   user edits the text.
+   label). Labels are compact and human-readable (never raw coordinates in
+   Google Maps `origin`/`destination`). Multi-location POIs keep a street or
+   neighborhood disambiguator (`Bird Rock Coffee Roasters, La Jolla Boulevard,
+   San Diego, CA`) so Google resolves the correct branch; simple places stay
+   short (`Hooleys, El Cajon, CA`). Selecting a suggestion closes the list and
+   blocks re-search until the user edits the text.
 3. **Sidebar**: stacked Start/End with swap; full-width Find Scenic Routes.
    No duplicate Generate button, no dead Avoid highways/tolls checkboxes, no
    non-functional Add Custom Waypoint UI.
@@ -218,11 +221,14 @@ Requirements that drive the graph router and share-URL pins:
    **and** no substantial twisty canyon corridor needs a protected lock.
 4b. **Realistic travel-time model for pin divergence**: `findFastestPath`
    estimates Google-like drive time with (a) OSM maxspeed / class defaults
-   and (b) a **twistiness speed factor** that slows high-curve canyon roads
-   (twistiness ≫ 1.2 → effective ~25–30 mph) relative to straight arterials.
-   `avoidHighways` skips only limited-access `motorway` / `motorway_link`
-   (matching Google Maps) — **not** surface `trunk` / `trunk_link` state
-   highways like CA-67 / CA-78 — so divergence sees those arterial peels.
+   and (b) a **class-aware twistiness speed factor**: high-curve secondary /
+   tertiary / unclassified canyons slow toward ~0.40× free-flow (~20–28 mph
+   from a 45 mph tag) while flowing primary / trunk / motorway arterials
+   keep a milder floor (~0.75×). This contrast makes PCH / CA-76 / CA-78 /
+   Old Hwy 395 peels visible to divergence so Couser / Mulholland / Wynola-
+   class canyons get pins. `avoidHighways` skips only limited-access
+   `motorway` / `motorway_link` (matching Google Maps) — **not** surface
+   `trunk` / `trunk_link` state highways like CA-67 / CA-78.
 4c. **Protected canyon corridor locks**: after via / far-entrance / divergence
    (and unique-corridor on Options 2–3), remaining slots may lock high-twist
    sub-runs of secondary/tertiary/unclassified (≥~8 km, length-weighted
@@ -304,7 +310,10 @@ Requirements that drive the graph router and share-URL pins:
    entrance does **not** count as the entrance lock (that still allows a
    near-side / west-side U-turn, e.g. Wynola). Same rule applies when the
    destination sits slightly past the spur end on a primary (Farmhouse 78
-   past Wynola on CA-79).
+   past Wynola on CA-79). When the spur itself is twisty and ≥~5 km and
+   spare pins remain (or a faster parallel skips the spur), also place a
+   mid-spur coverage pin so Google drives the scenic final leg (Wynola)
+   instead of peeling onto the parallel primary.
 6e. **Unique-corridor lock for alternative options**: Options 2+ compare
    edge IDs against earlier kept paths and find the longest contiguous
    unique corridor stretch (≥3 km of secondary/tertiary/unclassified/primary).
@@ -314,12 +323,30 @@ Requirements that drive the graph router and share-URL pins:
    bare. Never stack a canyon-lock on the same contiguous unique run.
    Name-free: edge-set comparison only. These pins are protected from
    backward pruning.
-6f. **Large-gap coverage**: after divergence / unique / canyon locks, if any
-   consecutive pin gap (including start→first and last→end) is ≥~45 km,
-   place a protected coverage pin near the midpoint even when local
-   fastest already agrees — Google still peels onto arterials our model
-   keeps. Prevents 80+ km unpinned loops on long Options 2–3 where densify
-   is skipped.
+6f. **Large-gap coverage (twistiness-weighted)**: after divergence / unique /
+   canyon locks, if any consecutive pin gap (including start→first and
+   last→end) has raw length ≥~23 km **or** a high twistiness-weighted score,
+   place a coverage pin on the twistiest canyon-class sub-run inside the gap
+   even when local fastest already agrees. Spare pins prefer Couser /
+   Mulholland / West-Potrero–class holes (~21–41 km) over straight arterials.
+   A unique-corridor pin at the *end* of a long canyon-class run must not
+   blank the whole run (mid-run holes stay eligible ≥~9 km from that pin).
+   Long twisty canyons (Lyons Valley–class) keep **2–3 well-spaced** pins;
+   non-via pins on the same contiguous high-twist run widen to ≥~9 km apart
+   when other large twisty gaps still exist (never cap same-run pins to 1),
+   and same-run rebalance **never** drops a pin whose removal would open a
+   skipped scenic stretch ≥~5 km (Highland Valley load-bearing guard).
+6g. **Final global pin reallocation**: after prune, score every consecutive
+   anchor interval by
+   `max(skippedScenicMeters, twistyGapMeters × 0.45)`. While a worst gap
+   remains large (skipped ≥~4 km or twisty gap ≥~18 km), either (a) place a
+   junction-safe pin when spare slots remain (<9), or (b) at 9/9 **swap**
+   the weakest evictable pin (`divergence` / `unique-corridor` / `canyon-lock`
+   — never `force-via` / `far-entrance`) when
+   `bestGap.score > removalCost × 1.35`. Bounded (≤10 iterations) with
+   hysteresis so allocation converges without oscillation. Fixes Couser /
+   Mulholland skips that OSM already detected but rigid pass order starved,
+   and West-Potrero–class 40 km holes where local fastest agreed.
 7. **No retracing / contiguous routes**: Dijkstra never revisits a node within
    a single search. Across concatenated corridor-completion legs, out-and-back
    spurs are stripped using *travelled* direction from `nodeIds` (not stored

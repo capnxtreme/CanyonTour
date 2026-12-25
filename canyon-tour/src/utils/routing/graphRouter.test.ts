@@ -164,8 +164,10 @@ describe('twistinessSpeedFactor / edgeTravelTimeSeconds', () => {
   test('high-twistiness roads have slower effective speed than straight roads of the same class', () => {
     expect(twistinessSpeedFactor(0.5)).toBe(1);
     expect(twistinessSpeedFactor(1.2)).toBe(1);
-    expect(twistinessSpeedFactor(3.5)).toBeLessThan(0.75);
-    expect(twistinessSpeedFactor(3.5)).toBeGreaterThan(0.5);
+    // Canyon-class slowdown is stronger than the old ~0.55 floor.
+    expect(twistinessSpeedFactor(3.5, 'secondary')).toBeLessThan(0.6);
+    expect(twistinessSpeedFactor(3.5, 'secondary')).toBeGreaterThan(0.35);
+    expect(twistinessSpeedFactor(4, 'tertiary')).toBeCloseTo(0.4, 1);
 
     const straight = makeEdge({
       twistiness: 0.2,
@@ -180,8 +182,34 @@ describe('twistinessSpeedFactor / edgeTravelTimeSeconds', () => {
       tags: { highway: 'secondary', lanes: '2', surface: 'asphalt', maxspeed: '45 mph' },
     });
 
-    // Same tagged speed + length → twisty canyon takes longer (Google ~25–30 mph).
-    expect(edgeTravelTimeSeconds(twisty)).toBeGreaterThan(edgeTravelTimeSeconds(straight) * 1.25);
+    // Same tagged speed + length → twisty canyon takes longer (Google ~20–28 mph).
+    expect(edgeTravelTimeSeconds(twisty)).toBeGreaterThan(edgeTravelTimeSeconds(straight) * 1.5);
+  });
+
+  test('flowing primary/trunk arterials stay faster than high-twist canyon secondaries', () => {
+    // Models PCH / CA-76 / CA-78 vs Couser / Mulholland / Wynola: Google's
+    // arterial preference must show up in findFastestPath travel times.
+    const arterial = makeEdge({
+      twistiness: 0.4,
+      lengthMeters: 10000,
+      highway: 'primary',
+      tags: { highway: 'primary', lanes: '2', surface: 'asphalt', maxspeed: '55 mph' },
+    });
+    const canyon = makeEdge({
+      twistiness: 3.5,
+      lengthMeters: 10000,
+      highway: 'secondary',
+      tags: { highway: 'secondary', lanes: '2', surface: 'asphalt', maxspeed: '45 mph' },
+    });
+
+    expect(twistinessSpeedFactor(3.5, 'primary')).toBeGreaterThan(
+      twistinessSpeedFactor(3.5, 'secondary')
+    );
+    // Equal length: canyon takes substantially longer than the arterial
+    // (enough for divergence to notice Google will peel onto the primary).
+    expect(edgeTravelTimeSeconds(canyon)).toBeGreaterThan(
+      edgeTravelTimeSeconds(arterial) * 1.8
+    );
   });
 });
 

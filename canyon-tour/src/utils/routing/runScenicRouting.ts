@@ -46,7 +46,7 @@ async function runInWorker(
   osmData: { elements: any[] },
   start: Coordinates,
   end: Coordinates,
-  dirOpts: { avoidHighways?: boolean; avoidTolls?: boolean },
+  dirOpts: ScenicRoutingOptions,
   onProgress?: (stage: ScenicRoutingProgressStage) => void
 ): Promise<RouteOption[]> {
   const requestId = nextRequestId++;
@@ -93,6 +93,8 @@ async function runInWorker(
       end,
       avoidHighways: dirOpts.avoidHighways,
       avoidTolls: dirOpts.avoidTolls,
+      avoidRoads: dirOpts.avoidRoads,
+      viaLocations: dirOpts.viaLocations,
     };
     worker.postMessage(request);
   });

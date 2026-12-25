@@ -3,6 +3,7 @@ import './App.css';
 import InteractiveMap from './InteractiveMap';
 import RouteForm from './components/RouteForm';
 import RouteOptionsPanel from './components/RouteOptionsPanel';
+import RoadOverridesBar from './components/RoadOverridesBar';
 import SharePanel, { WazeSegment } from './components/SharePanel';
 import SavedRoutesPanel from './components/SavedRoutesPanel';
 import { Route, RouteOption, Coordinates } from './types';
@@ -13,10 +14,23 @@ import { Logger } from './utils/logger';
 import { buildGoogleMapsDirUrl } from './utils/googleMapsUrl';
 import { SavedRoute, getSavedRoutes, saveRoute, deleteSavedRoute, renameSavedRoute } from './utils/savedRoutes';
 import type { LocationSuggestion } from './components/LocationAutocomplete';
+import { normalizeAvoidRoadKey } from './utils/routing/avoidRoads';
+import type { ViaLocation } from './utils/routing/graphRouteGenerator';
 
 interface StatusMessage {
   type: 'error' | 'info' | 'success';
   text: string;
+}
+
+interface ViaStop {
+  id: string;
+  label: string;
+  coordinates: Coordinates;
+}
+
+function shortPlaceLabel(value: string): string {
+  const primary = value.split(',')[0]?.trim();
+  return primary || value;
 }
 
 function App() {
@@ -36,9 +50,20 @@ function App() {
   const [endCoords, setEndCoords] = useState<Coordinates | null>(null);
   const [statusMessage, setStatusMessage] = useState<StatusMessage | null>(null);
   const [savedRoutes, setSavedRoutes] = useState<SavedRoute[]>(() => getSavedRoutes());
+  const [avoidRoads, setAvoidRoads] = useState<string[]>([]);
+  const [viaStops, setViaStops] = useState<ViaStop[]>([]);
+  const [showViaForm, setShowViaForm] = useState(false);
+  const [viaDraft, setViaDraft] = useState('');
+  const [formCollapsed, setFormCollapsed] = useState(false);
+  const osmCacheRef = useRef<{
+    start: Coordinates;
+    end: Coordinates;
+    data: { elements: unknown[] };
+  } | null>(null);
   const mapRef = useRef<google.maps.Map | null>(null);
   const directionsRendererRef = useRef<google.maps.DirectionsRenderer | null>(null);
   const markersRef = useRef<google.maps.Marker[]>([]);
+  const searchGenRef = useRef(0);
 
   const onMapLoad = useCallback((map: google.maps.Map) => {
     mapRef.current = map;
@@ -47,6 +72,15 @@ function App() {
       suppressMarkers: true,
     });
   }, []);
+
+  const viaLocations: ViaLocation[] = useMemo(
+    () =>
+      viaStops.map(stop => ({
+        coordinates: stop.coordinates,
+        label: stop.label,
+      })),
+    [viaStops]
+  );
 
   const buildOptionUrl = useCallback((option: RouteOption | null | undefined) => {
     if (!route.start || !route.end || !option) return '';
@@ -69,10 +103,59 @@ function App() {
     [routeOptions, buildOptionUrl]
   );
 
-  const handleSearch = async () => {
-    if (!route.start || !route.end || isLoadingSuggestions) {
+  const runRouting = useCallback(async (
+    resolvedStart: Coordinates,
+    resolvedEnd: Coordinates,
+    roadData: { elements: unknown[] },
+    roadsToAvoid: string[],
+    vias: ViaLocation[],
+    generation: number
+  ) => {
+    const options = await runScenicRouting(
+      roadData as { elements: any[] },
+      resolvedStart,
+      resolvedEnd,
+      {
+        avoidHighways: true,
+        avoidTolls: true,
+        avoidRoads: roadsToAvoid,
+        viaLocations: vias,
+        onProgress: stage => {
+          if (generation === searchGenRef.current) {
+            setLoadingStatus(stage);
+          }
+        },
+      }
+    );
+    if (generation !== searchGenRef.current) return;
+    Logger.success(`Generated ${options.length} route options`);
+    if (options.length === 0) {
+      setStatusMessage({
+        type: 'error',
+        text: 'No suitable scenic roads found between these locations. Try locations that are closer together or in a less urban area.',
+      });
+      setRouteOptions([]);
+      setSelectedRouteIndex(null);
+    } else {
+      setRouteOptions(options);
+      setSelectedRouteIndex(0);
+      setFormCollapsed(true);
+    }
+  }, []);
+
+  const handleSearch = async (overrideAvoid?: string[], overrideVias?: ViaLocation[]) => {
+    if (!route.start || !route.end) {
       return;
     }
+    // Block duplicate primary searches; allow avoid/via overrides to preempt.
+    const isOverride = overrideAvoid !== undefined || overrideVias !== undefined;
+    if (isLoadingSuggestions && !isOverride) {
+      return;
+    }
+
+    const generation = ++searchGenRef.current;
+    const roadsToAvoid = overrideAvoid ?? avoidRoads;
+    const vias = overrideVias ?? viaLocations;
 
     setIsLoadingSuggestions(true);
     setLoadingStatus('Geocoding…');
@@ -104,35 +187,60 @@ function App() {
         return;
       }
 
+      if (generation !== searchGenRef.current) return;
+
       setStartCoords(resolvedStart);
       setEndCoords(resolvedEnd);
 
-      setLoadingStatus('Fetching road network…');
-      const roadData = await fetchOsmRoadData(resolvedStart, resolvedEnd);
+      // Reuse cached OSM when the corridor endpoints are unchanged (avoid/via re-route).
+      const cached = osmCacheRef.current;
+      const cacheHit =
+        cached &&
+        Math.abs(cached.start.lat - resolvedStart.lat) < 1e-7 &&
+        Math.abs(cached.start.lon - resolvedStart.lon) < 1e-7 &&
+        Math.abs(cached.end.lat - resolvedEnd.lat) < 1e-7 &&
+        Math.abs(cached.end.lon - resolvedEnd.lon) < 1e-7;
+
+      let roadData = cacheHit ? cached!.data : null;
+      if (!roadData) {
+        setLoadingStatus('Fetching road network…');
+        roadData = await fetchOsmRoadData(resolvedStart, resolvedEnd);
+        if (roadData) {
+          osmCacheRef.current = {
+            start: resolvedStart,
+            end: resolvedEnd,
+            data: roadData,
+          };
+        }
+      } else {
+        setLoadingStatus('Re-routing with overrides…');
+      }
+
+      if (generation !== searchGenRef.current) return;
 
       if (!roadData) {
         setStatusMessage({ type: 'error', text: 'Could not load road data for this area. The OpenStreetMap service may be busy — try again in a minute.' });
       } else {
-        const options = await runScenicRouting(roadData, resolvedStart, resolvedEnd, {
-          avoidHighways: true,
-          avoidTolls: true,
-          onProgress: stage => setLoadingStatus(stage),
-        });
-        Logger.success(`Generated ${options.length} route options`);
-        if (options.length === 0) {
-          setStatusMessage({ type: 'error', text: 'No suitable scenic roads found between these locations. Try locations that are closer together or in a less urban area.' });
-        } else {
-          setRouteOptions(options);
-          setSelectedRouteIndex(0);
-        }
+        await runRouting(
+          resolvedStart,
+          resolvedEnd,
+          roadData,
+          roadsToAvoid,
+          vias,
+          generation
+        );
       }
     } catch (error) {
-      Logger.error('Route discovery failed', error);
-      setStatusMessage({ type: 'error', text: 'Something went wrong during route discovery. Check the browser console for details.' });
+      if (generation === searchGenRef.current) {
+        Logger.error('Route discovery failed', error);
+        setStatusMessage({ type: 'error', text: 'Something went wrong during route discovery. Check the browser console for details.' });
+      }
     } finally {
-      Logger.timeEnd('Route Discovery');
-      setIsLoadingSuggestions(false);
-      setLoadingStatus(null);
+      if (generation === searchGenRef.current) {
+        Logger.timeEnd('Route Discovery');
+        setIsLoadingSuggestions(false);
+        setLoadingStatus(null);
+      }
     }
   };
 
@@ -200,7 +308,7 @@ function App() {
         return {
           ...option,
           waypoints: option.waypoints.map(wp =>
-            wp.id === id ? { ...wp, checked: !wp.checked } : wp
+            wp.id === id && wp.type !== 'via_stop' ? { ...wp, checked: !wp.checked } : wp
           ),
         };
       })
@@ -248,6 +356,10 @@ function App() {
     setEndCoords(null);
     setRouteOptions([]);
     setSelectedRouteIndex(null);
+    setAvoidRoads([]);
+    setViaStops([]);
+    setFormCollapsed(false);
+    osmCacheRef.current = null;
     setSavedShare({ routeUrl: saved.routeUrl, wazeUrl: saved.wazeUrl });
     setStatusMessage({ type: 'info', text: `Loaded "${saved.name}". Scan the QR code or press "Find Scenic Routes" to regenerate options.` });
   };
@@ -255,21 +367,25 @@ function App() {
   const handleStartChange = (start: string) => {
     setRoute(prev => ({ ...prev, start }));
     setStartCoords(null);
+    osmCacheRef.current = null;
   };
 
   const handleEndChange = (end: string) => {
     setRoute(prev => ({ ...prev, end }));
     setEndCoords(null);
+    osmCacheRef.current = null;
   };
 
   const handleStartSelect = (suggestion: LocationSuggestion) => {
     setRoute(prev => ({ ...prev, start: suggestion.label }));
     setStartCoords({ lat: suggestion.lat, lon: suggestion.lon });
+    osmCacheRef.current = null;
   };
 
   const handleEndSelect = (suggestion: LocationSuggestion) => {
     setRoute(prev => ({ ...prev, end: suggestion.label }));
     setEndCoords({ lat: suggestion.lat, lon: suggestion.lon });
+    osmCacheRef.current = null;
   };
 
   const handleSwap = () => {
@@ -279,6 +395,53 @@ function App() {
     setRouteOptions([]);
     setSelectedRouteIndex(null);
     setSavedShare(null);
+    osmCacheRef.current = null;
+    setFormCollapsed(false);
+  };
+
+  const handleAvoidRoad = (road: string) => {
+    const key = normalizeAvoidRoadKey(road);
+    if (avoidRoads.some(r => normalizeAvoidRoadKey(r) === key)) return;
+    const next = [...avoidRoads, road];
+    setAvoidRoads(next);
+    void handleSearch(next, viaLocations);
+  };
+
+  const handleRemoveAvoidRoad = (road: string) => {
+    const key = normalizeAvoidRoadKey(road);
+    const next = avoidRoads.filter(r => normalizeAvoidRoadKey(r) !== key);
+    setAvoidRoads(next);
+    void handleSearch(next, viaLocations);
+  };
+
+  const handleClearAvoidRoads = () => {
+    setAvoidRoads([]);
+    void handleSearch([], viaLocations);
+  };
+
+  const handleViaSelect = (suggestion: LocationSuggestion) => {
+    const stop: ViaStop = {
+      id: `via-${Date.now()}`,
+      label: suggestion.label,
+      coordinates: { lat: suggestion.lat, lon: suggestion.lon },
+    };
+    const next = [...viaStops, stop];
+    setViaStops(next);
+    setViaDraft('');
+    setShowViaForm(false);
+    const vias = next.map(s => ({ coordinates: s.coordinates, label: s.label }));
+    if (routeOptions.length > 0 || (route.start && route.end)) {
+      void handleSearch(avoidRoads, vias);
+    }
+  };
+
+  const handleRemoveVia = (id: string) => {
+    const next = viaStops.filter(s => s.id !== id);
+    setViaStops(next);
+    const vias = next.map(s => ({ coordinates: s.coordinates, label: s.label }));
+    if (routeOptions.length > 0) {
+      void handleSearch(avoidRoads, vias);
+    }
   };
 
   const handleDeleteSavedRoute = (id: string) => {
@@ -289,68 +452,76 @@ function App() {
     setSavedRoutes(renameSavedRoute(id, name));
   };
 
+  const hasRoutes = routeOptions.length > 0;
+  const showCollapsedSummary = formCollapsed && hasRoutes && !isLoadingSuggestions;
+
   return (
     <div className="app-container">
-      <div className="controls-container">
-        <div className="sidebar-inner">
-          <header className="sidebar-header">
-            <h1 className="sidebar-brand">Canyon Tour</h1>
+      <div className="app-top">
+        <header className="sidebar-header">
+          <h1 className="sidebar-brand">Canyon Tour</h1>
+          {!showCollapsedSummary && (
             <p className="sidebar-tagline">
               Twisty canyon drives, ready for Google Maps
             </p>
-          </header>
+          )}
+        </header>
 
-          <section className="panel">
-            {statusMessage && (
-              <div
-                role="alert"
-                className={`status-banner status-${statusMessage.type}`}
+        <section className="panel form-panel">
+          {statusMessage && (
+            <div
+              role="alert"
+              className={`status-banner status-${statusMessage.type}`}
+            >
+              {statusMessage.text}
+            </div>
+          )}
+
+          {showCollapsedSummary ? (
+            <div className="route-summary-chip">
+              <span className="route-summary-text">
+                {shortPlaceLabel(route.start)} → {shortPlaceLabel(route.end)}
+                {viaStops.length > 0 ? ` · ${viaStops.length} via` : ''}
+              </span>
+              <button
+                type="button"
+                className="route-summary-edit"
+                onClick={() => setFormCollapsed(false)}
               >
-                {statusMessage.text}
-              </div>
-            )}
-
+                Edit
+              </button>
+            </div>
+          ) : (
             <RouteForm
               start={route.start}
               end={route.end}
               isLoading={isLoadingSuggestions}
               loadingStatus={loadingStatus}
               endBiasPoint={startCoords}
+              viaStops={viaStops}
+              showViaForm={showViaForm}
+              viaDraft={viaDraft}
               onStartChange={handleStartChange}
               onEndChange={handleEndChange}
               onStartSelect={handleStartSelect}
               onEndSelect={handleEndSelect}
               onSwap={handleSwap}
-              onSearch={handleSearch}
+              onSearch={() => void handleSearch()}
+              onToggleViaForm={() => setShowViaForm(v => !v)}
+              onViaDraftChange={setViaDraft}
+              onViaSelect={handleViaSelect}
+              onRemoveVia={handleRemoveVia}
             />
+          )}
 
-            <RouteOptionsPanel
-              routeOptions={routeOptions}
-              selectedRouteIndex={selectedRouteIndex}
-              isLoading={isLoadingSuggestions}
-              loadingStatus={loadingStatus}
-              routeUrls={routeUrls}
-              onSelectRoute={setSelectedRouteIndex}
-              onToggleWaypoint={toggleSuggestedWaypoint}
-            />
-          </section>
-
-          <SharePanel
-            routeUrl={routeUrl}
-            wazeUrl={wazeUrl}
-            wazeSegments={wazeSegments}
-            selectedRoute={selectedRoute}
-            onSave={handleSaveRoute}
+          <RoadOverridesBar
+            avoidRoads={avoidRoads}
+            onRemove={handleRemoveAvoidRoad}
+            onClear={handleClearAvoidRoads}
           />
-
-          <SavedRoutesPanel
-            savedRoutes={savedRoutes}
-            onLoad={handleLoadSavedRoute}
-            onRename={handleRenameSavedRoute}
-            onDelete={handleDeleteSavedRoute}
-          />
-        </div>
+        </section>
       </div>
+
       <div className="map-container">
         <InteractiveMap
           onLoad={onMapLoad}
@@ -360,6 +531,35 @@ function App() {
           startCoords={startCoords}
           endCoords={endCoords}
           onSelectRoute={setSelectedRouteIndex}
+        />
+      </div>
+
+      <div className="app-bottom">
+        <RouteOptionsPanel
+          routeOptions={routeOptions}
+          selectedRouteIndex={selectedRouteIndex}
+          isLoading={isLoadingSuggestions}
+          loadingStatus={loadingStatus}
+          routeUrls={routeUrls}
+          avoidRoads={avoidRoads}
+          onSelectRoute={setSelectedRouteIndex}
+          onToggleWaypoint={toggleSuggestedWaypoint}
+          onAvoidRoad={handleAvoidRoad}
+        />
+
+        <SharePanel
+          routeUrl={routeUrl}
+          wazeUrl={wazeUrl}
+          wazeSegments={wazeSegments}
+          selectedRoute={selectedRoute}
+          onSave={handleSaveRoute}
+        />
+
+        <SavedRoutesPanel
+          savedRoutes={savedRoutes}
+          onLoad={handleLoadSavedRoute}
+          onRename={handleRenameSavedRoute}
+          onDelete={handleDeleteSavedRoute}
         />
       </div>
     </div>

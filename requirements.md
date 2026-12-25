@@ -93,6 +93,29 @@ A web application that helps users plan and share scenic canyon drives with frie
    designations (`Route 79` / `CA 79` / `CA-79` / `State Route 79`) so cards
    never show redundant pairs.
 
+## UX Phase 3 — Mobile layout + manual road overrides
+
+1. **Mobile-first layout (`<768px`)**: compact header + Start/End at top
+   (collapses to a summary chip `Hooleys → Farmhouse 78 · Edit` once routes
+   load); interactive map directly below (~40–45vh) with zoom top-right and
+   no overlapping pills; route cards scroll underneath with thumb-friendly
+   Open / Copy / QR actions. Desktop keeps the split sidebar + full-height map.
+2. **Avoid road (`avoidRoads: string[]`)**: selected route card shows top
+   ~4–5 named roads as avoid chips; active avoids appear above options as
+   removable chips + Clear all. Matching OSM `name`/`ref` edges get a ~100×
+   soft cost penalty (detour when possible; still routable if unavoidable).
+   Re-routing reuses the cached OSM corridor (in-memory / IndexedDB) — no
+   re-download. Soft-banned frontages that force a motorway bridge flip
+   `avoid=highways` off for that option.
+3. **Force via (`viaLocations`)**: “+ Add stop / via” under End reuses
+   LocationAutocomplete (US + proximity bias). With 1+ vias, scenic routing
+   runs Start → Via… → End (concatenated legs, no retracing) and emits
+   protected via pins in the Google Maps Universal URL.
+4. **Leaner Options 2–3 pins**: protected canyon / unique-corridor locks use
+   ≥~4.5 km separation so alternatives land ~5–7 pins (not a packed 9) while
+   still locking Lyons Valley, Sunrise, Dehesa/Japatul, and Banner Grade /
+   east-to-west Wynola — without Steele Canyon / west-Wynola U-turns.
+
 ## Scenic Routing & Google Maps Share Links (current)
 
 Gold-standard San Diego corridor used for tuning: Hooley's Public House

@@ -2,6 +2,11 @@ import React from 'react';
 import LocationAutocomplete, { LocationSuggestion } from './LocationAutocomplete';
 import type { LocationBias } from '../services/locationSearch';
 
+export interface ViaStopInput {
+  id: string;
+  label: string;
+}
+
 interface RouteFormProps {
   start: string;
   end: string;
@@ -9,12 +14,19 @@ interface RouteFormProps {
   loadingStatus?: string | null;
   /** When start is already resolved, bias end-location search toward it. */
   endBiasPoint?: LocationBias | null;
+  viaStops?: ViaStopInput[];
+  showViaForm?: boolean;
+  viaDraft?: string;
   onStartChange: (value: string) => void;
   onEndChange: (value: string) => void;
   onStartSelect?: (suggestion: LocationSuggestion) => void;
   onEndSelect?: (suggestion: LocationSuggestion) => void;
   onSwap?: () => void;
   onSearch: () => void;
+  onToggleViaForm?: () => void;
+  onViaDraftChange?: (value: string) => void;
+  onViaSelect?: (suggestion: LocationSuggestion) => void;
+  onRemoveVia?: (id: string) => void;
 }
 
 const RouteForm: React.FC<RouteFormProps> = ({
@@ -23,12 +35,19 @@ const RouteForm: React.FC<RouteFormProps> = ({
   isLoading,
   loadingStatus,
   endBiasPoint = null,
+  viaStops = [],
+  showViaForm = false,
+  viaDraft = '',
   onStartChange,
   onEndChange,
   onStartSelect,
   onEndSelect,
   onSwap,
   onSearch,
+  onToggleViaForm,
+  onViaDraftChange,
+  onViaSelect,
+  onRemoveVia,
 }) => (
   <div className="location-controls">
     <LocationAutocomplete
@@ -72,6 +91,59 @@ const RouteForm: React.FC<RouteFormProps> = ({
       onSelect={onEndSelect}
       placeholder="Destination"
     />
+
+    {viaStops.length > 0 && (
+      <ul className="via-stop-list" aria-label="Via stops">
+        {viaStops.map((stop, index) => (
+          <li key={stop.id} className="via-stop-chip">
+            <span className="via-stop-label">
+              Via {index + 1}: {stop.label.split(',')[0]}
+            </span>
+            <button
+              type="button"
+              className="via-stop-remove"
+              onClick={() => onRemoveVia?.(stop.id)}
+              disabled={isLoading}
+              aria-label={`Remove via ${stop.label}`}
+            >
+              ×
+            </button>
+          </li>
+        ))}
+      </ul>
+    )}
+
+    {showViaForm ? (
+      <div className="via-form">
+        <LocationAutocomplete
+          id="via-location"
+          label="Add stop / via"
+          value={viaDraft}
+          disabled={isLoading}
+          biasPoint={endBiasPoint}
+          onChange={value => onViaDraftChange?.(value)}
+          onSelect={onViaSelect}
+          placeholder="Town, pass, or place to force through"
+        />
+        <button
+          type="button"
+          className="via-cancel"
+          onClick={onToggleViaForm}
+          disabled={isLoading}
+        >
+          Cancel
+        </button>
+      </div>
+    ) : (
+      <button
+        type="button"
+        className="via-add-toggle"
+        onClick={onToggleViaForm}
+        disabled={isLoading}
+      >
+        + Add stop / via
+      </button>
+    )}
 
     <button
       type="button"

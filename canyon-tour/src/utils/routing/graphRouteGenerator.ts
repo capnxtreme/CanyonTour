@@ -1,5 +1,11 @@
 import { Coordinates, RouteOption, SuggestedWaypoint } from '../../types';
-import { buildRoadGraph, snapEndpointsToSharedComponent, RoadGraph, GraphEdge } from './roadGraph';
+import {
+  buildRoadGraph,
+  findNearestNode,
+  snapEndpointsToSharedComponent,
+  RoadGraph,
+  GraphEdge,
+} from './roadGraph';
 import {
   findBestPath,
   findFastestPath,
@@ -15,13 +21,18 @@ import { calculateDistance, getStrategicRoutingDescription } from './geoUtils';
 import { getDirections, DirectionsOptions } from '../../services/googleMapsService';
 import { analyzeRouteForOutAndBack, calculateRouteContinuity } from './routeAnalysis';
 import {
+  concatenatePaths,
   findDestinationScenicSpur,
   findScenicPathWithCorridorCompletion,
   ScenicSpur,
 } from './scenicSpur';
-import { hasUndirectedRetrace } from './pathContiguity';
+import { hasUndirectedRetrace, stripOutAndBackSpurs } from './pathContiguity';
 import { normalizeRoadLabel, roadLabelDedupeKey } from '../roadNameNormalize';
 import { formatMiles } from '../formatRouteCopy';
+import {
+  buildAvoidRoadPenalties,
+  mergeEdgePenalties,
+} from './avoidRoads';
 
 /**
  * Graph-based route generation:
@@ -61,6 +72,14 @@ function tooCloseToEndpoints(distanceAlong: number, totalLength: number): boolea
 }
 /** Minimum spacing between pins so Google doesn't collapse neighboring stops. */
 const MIN_PIN_SEPARATION_METERS = 1600;
+/**
+ * Protected canyon / unique-corridor locks on Options 2–3 must stay this far
+ * apart (and not stack on top of each other) so lean 5–7 pin sets stay
+ * contiguous without redundant Dehesa / Old Hwy 80 doubles.
+ */
+const MIN_PROTECTED_CORRIDOR_SEPARATION_METERS = 4500;
+/** Unique stretch must exceed this before placing a second unique-corridor lock. */
+const LONG_UNIQUE_SECOND_LOCK_METERS = 28000;
 /**
  * Stop adding divergence pins once the largest remaining skipped scenic stretch
  * is below this twistiness-weighted length (meters * (1 + twistiness)).
@@ -187,6 +206,13 @@ export type ScenicRoutingProgressStage =
   | 'Finding canyon routes…'
   | 'Locking Google Maps pins…';
 
+/** Optional force-via stop (geocoded place the scenic path must visit). */
+export interface ViaLocation {
+  coordinates: Coordinates;
+  /** Display label for the stop (UI / Maps URL); optional for pure routing. */
+  label?: string;
+}
+
 export interface ScenicRoutingOptions extends DirectionsOptions {
   /** Fired as CPU-heavy stages begin (UI spinner copy). */
   onProgress?: (stage: ScenicRoutingProgressStage) => void;
@@ -195,6 +221,17 @@ export interface ScenicRoutingOptions extends DirectionsOptions {
    * graph distance/duration estimates and pathGeometry for the keyless map.
    */
   skipDirections?: boolean;
+  /**
+   * Soft-ban roads by OSM `name` / `ref` (normalized). Matching edges get a
+   * ~100× cost penalty so the router detours when an alternate exists
+   * (e.g. avoid Old Highway 80 → I-8 → Sunrise). Reuses cached OSM data.
+   */
+  avoidRoads?: string[];
+  /**
+   * Force the scenic path through these places in order (Start → vias → End).
+   * Legs use the same unified scenic algorithm; vias become protected Maps pins.
+   */
+  viaLocations?: ViaLocation[];
 }
 
 export async function generateScenicRouteOptions(
@@ -203,7 +240,13 @@ export async function generateScenicRouteOptions(
   end: Coordinates,
   directionsOptions: ScenicRoutingOptions = {}
 ): Promise<RouteOption[]> {
-  const { onProgress, skipDirections = false, ...dirOpts } = directionsOptions;
+  const {
+    onProgress,
+    skipDirections = false,
+    avoidRoads,
+    viaLocations,
+    ...dirOpts
+  } = directionsOptions;
 
   onProgress?.('Building road graph…');
   const graph = buildRoadGraph(osmData);
@@ -225,18 +268,30 @@ export async function generateScenicRouteOptions(
     return [];
   }
 
+  const viaNodeIds = snapViaLocations(graph, viaLocations ?? [], startNode.id);
+  const avoidPenalties = buildAvoidRoadPenalties(graph, avoidRoads);
+
   onProgress?.('Finding canyon routes…');
   const profile = CORE_SCENIC_PROFILE;
   const destinationSpur = findDestinationScenicSpur(graph, endNode);
 
   const primary =
-    findScenicPathWithCorridorCompletion(
+    findScenicPathThroughVias(
       graph,
       startNode.id,
       endNode.id,
       profile,
-      destinationSpur
-    ) ?? findBestPath(graph, startNode.id, endNode.id, profile);
+      destinationSpur,
+      viaNodeIds,
+      avoidPenalties.size > 0 ? avoidPenalties : undefined
+    ) ??
+    findBestPath(
+      graph,
+      startNode.id,
+      endNode.id,
+      profile,
+      avoidPenalties.size > 0 ? avoidPenalties : undefined
+    );
 
   if (!primary) {
     console.warn('No path found between start and end in the road graph.');
@@ -249,7 +304,11 @@ export async function generateScenicRouteOptions(
     endNode.id,
     profile,
     destinationSpur,
-    primary
+    primary,
+    {
+      viaNodeIds,
+      basePenalties: avoidPenalties.size > 0 ? avoidPenalties : undefined,
+    }
   );
 
   onProgress?.('Locking Google Maps pins…');
@@ -267,7 +326,8 @@ export async function generateScenicRouteOptions(
       profile,
       graph,
       destinationSpur,
-      keptPaths.slice(0, i)
+      keptPaths.slice(0, i),
+      viaNodeIds
     );
     const waypointCoords = waypoints.map(wp => wp.coordinates!);
     const directions = skipDirections
@@ -277,7 +337,8 @@ export async function generateScenicRouteOptions(
           avoidHighways,
         });
     const title = titles[i] ?? `Scenic option ${i + 1}`;
-    const roadSummary = summarizeProminentRoads(path, 3).join(', ');
+    const prominentRoads = summarizeProminentRoads(path, 5);
+    const roadSummary = prominentRoads.slice(0, 3).join(', ');
     const distanceKm = path.totalLengthMeters / 1000;
     const milesLabel = formatMiles(distanceKm) ?? `${distanceKm.toFixed(0)} mi`;
 
@@ -292,6 +353,7 @@ export async function generateScenicRouteOptions(
       totalTwistiness: path.averageTwistiness,
       pathGeometry: pathToPolyline(path).map(({ point }) => point),
       avoidHighways,
+      prominentRoads,
     };
 
     if (directions) {
@@ -321,6 +383,78 @@ export async function generateScenicRouteOptions(
 }
 
 /**
+ * Snap user via locations onto the road graph, skipping vias outside the
+ * snap radius. Uses nearest-node (same component preference is enforced later
+ * by Dijkstra failing disconnected vias).
+ */
+export function snapViaLocations(
+  graph: RoadGraph,
+  vias: ViaLocation[],
+  startNodeId: number
+): number[] {
+  const nodeIds: number[] = [];
+  for (const via of vias) {
+    const nearest = findNearestNode(graph, via.coordinates);
+    if (!nearest) continue;
+    const dist = calculateDistance(via.coordinates, {
+      lat: nearest.lat,
+      lon: nearest.lon,
+    });
+    if (dist > MAX_SNAP_DISTANCE_METERS) continue;
+    if (nearest.id === startNodeId) continue;
+    if (nodeIds[nodeIds.length - 1] === nearest.id) continue;
+    nodeIds.push(nearest.id);
+  }
+  return nodeIds;
+}
+
+/**
+ * Scenic path Start → optional vias → End. Each leg uses corridor completion;
+ * destination-spur logic applies only on the final leg. Soft penalties
+ * (avoid-roads / diversity) apply on every leg.
+ */
+export function findScenicPathThroughVias(
+  graph: RoadGraph,
+  startNodeId: number,
+  endNodeId: number,
+  profile: RouteProfile,
+  destinationSpur: ScenicSpur | null,
+  viaNodeIds: number[] = [],
+  edgePenalties?: Map<string, number>
+): GraphPath | null {
+  const stops = [startNodeId, ...viaNodeIds.filter(id => id !== startNodeId && id !== endNodeId), endNodeId];
+  // Drop consecutive duplicates after filtering.
+  const uniqueStops = stops.filter((id, i) => i === 0 || id !== stops[i - 1]);
+  if (uniqueStops.length < 2) return null;
+
+  let combined: GraphPath | null = null;
+  for (let i = 0; i < uniqueStops.length - 1; i++) {
+    const from = uniqueStops[i];
+    const to = uniqueStops[i + 1];
+    const isLast = i === uniqueStops.length - 2;
+    const leg =
+      findScenicPathWithCorridorCompletion(
+        graph,
+        from,
+        to,
+        profile,
+        isLast ? destinationSpur : null,
+        edgePenalties
+      ) ?? findBestPath(graph, from, to, profile, edgePenalties);
+    if (!leg) return null;
+    combined = combined ? concatenatePaths(combined, leg) : leg;
+  }
+  return combined ? stripOutAndBackSpurs(combined) : null;
+}
+
+export interface CorridorDiversityOptions {
+  /** User force-via graph nodes (Start → vias → End on every candidate). */
+  viaNodeIds?: number[];
+  /** Soft penalties always applied (e.g. avoidRoads ×100). */
+  basePenalties?: Map<string, number>;
+}
+
+/**
  * Option 1 is `primary`. Options 2–3 come from soft-penalizing interior
  * corridor edges (full interior, half-corridor slices, and major named
  * segments) and re-running the same core scenic algorithm.
@@ -331,8 +465,12 @@ export function selectCorridorDiversePaths(
   endNodeId: number,
   profile: RouteProfile,
   destinationSpur: ScenicSpur | null,
-  primary: GraphPath
+  primary: GraphPath,
+  diversityOptions: CorridorDiversityOptions = {}
 ): GraphPath[] {
+  const viaNodeIds = diversityOptions.viaNodeIds ?? [];
+  const basePenalties = diversityOptions.basePenalties;
+
   const fastestAvoidHw = findFastestPath(graph, startNodeId, endNodeId, {
     avoidHighways: true,
   });
@@ -342,6 +480,17 @@ export function selectCorridorDiversePaths(
     destinationSpur,
     fastestAvoidHw
   );
+
+  const routeWith = (penalties?: Map<string, number>): GraphPath | null =>
+    findScenicPathThroughVias(
+      graph,
+      startNodeId,
+      endNodeId,
+      profile,
+      destinationSpur,
+      viaNodeIds,
+      mergeEdgePenalties(basePenalties, penalties)
+    );
 
   // Evaluate every diversity strategy, then greedily keep the best distinct
   // candidates (prefers partial-corridor swaps that retain scenic mileage
@@ -360,16 +509,7 @@ export function selectCorridorDiversePaths(
   };
 
   for (const penalties of penaltyMaps) {
-    consider(
-      findScenicPathWithCorridorCompletion(
-        graph,
-        startNodeId,
-        endNodeId,
-        profile,
-        destinationSpur,
-        penalties
-      )
-    );
+    consider(routeWith(penalties));
   }
 
   // Rank: high twist, meaningful uniqueness vs primary, but reward sharing
@@ -401,14 +541,7 @@ export function selectCorridorDiversePaths(
       arterialSoftPenalties(fastestAvoidHw, kept),
       mildDetourSoftPenalties(graph, kept),
     ]);
-    const extra = findScenicPathWithCorridorCompletion(
-      graph,
-      startNodeId,
-      endNodeId,
-      profile,
-      destinationSpur,
-      stacked
-    );
+    const extra = routeWith(stacked);
     if (
       extra &&
       passesScenicQualityBar(extra, primary) &&
@@ -742,7 +875,7 @@ export function pathToPolyline(path: GraphPath): { point: Coordinates; edgeIndex
   return polyline;
 }
 
-type PinProtectReason = 'spur_entrance' | 'canyon' | 'unique_corridor';
+type PinProtectReason = 'spur_entrance' | 'canyon' | 'unique_corridor' | 'via';
 
 interface DivergencePin {
   /** Index into path.edges for the edge we pinned mid-segment. */
@@ -805,7 +938,8 @@ export function pathToWaypoints(
   profile: RouteProfile,
   graph: RoadGraph,
   destinationSpur: ScenicSpur | null = null,
-  priorPaths: GraphPath[] = []
+  priorPaths: GraphPath[] = [],
+  viaNodeIds: number[] = []
 ): SuggestedWaypoint[] {
   if (path.edges.length === 0 || path.nodeIds.length < 2) return [];
 
@@ -826,6 +960,7 @@ export function pathToWaypoints(
   // open freeways in the divergence check so Google is not forced onto a
   // rough frontage that parallels a short I-8 hop.
   const avoidHighways = scenicPathAvoidsHighways(path);
+  const isAlternative = priorPaths.length > 0;
 
   const edgeRanges = buildEdgeDistanceRanges(path, polyline, cumulative);
   const junctions = collectJunctionCoordinates(graph);
@@ -882,12 +1017,15 @@ export function pathToWaypoints(
     pins,
     totalLength,
     junctions,
-    destinationSpur ? 1 : 0
+    destinationSpur ? 1 : 0,
+    isAlternative
   );
 
   // Coverage densify: extra mid-canyon pins (unprotected) so a primary
   // arterial can't peel off between sparse locks; prune may thin these.
-  if (pins.length > 0) {
+  // Skip densify on Options 2–3 — unique + canyon locks already hold the
+  // distinguishing corridor and densify was packing them back up to 9.
+  if (pins.length > 0 && !isAlternative) {
     ensureCanyonCoveragePins(
       path,
       polyline,
@@ -895,14 +1033,15 @@ export function pathToWaypoints(
       edgeRanges,
       pins,
       totalLength,
-      junctions
+      junctions,
+      CANYON_COVERAGE_SPACING_METERS
     );
   }
 
   // Alternative options: Google can ignore our OSM travel-time model and
   // snap back to an earlier option's faster corridor unless the unique
   // distinguishing stretch has a protected pin.
-  if (priorPaths.length > 0) {
+  if (isAlternative) {
     ensureUniqueCorridorLocks(
       path,
       priorPaths,
@@ -913,6 +1052,11 @@ export function pathToWaypoints(
       totalLength,
       junctions
     );
+  }
+
+  // Force-via stops: protected pins so Google Maps visits each via.
+  if (viaNodeIds.length > 0) {
+    ensureViaNodePins(path, viaNodeIds, polyline, cumulative, pins, totalLength);
   }
 
   // Backward prune: drop redundant mid-corridor pins whose neighboring pins
@@ -928,18 +1072,24 @@ export function pathToWaypoints(
     const roadName =
       typeof edge.tags.name === 'string' && edge.tags.name.length > 0
         ? edge.tags.name
-        : `${edge.highway} road`;
+        : pin.protectReason === 'via'
+          ? 'Via stop'
+          : `${edge.highway} road`;
 
     return {
       id: `graph-${profile.name}-${i + 1}`,
       location: roadName,
-      description: getStrategicRoutingDescription(edge.tags),
+      description:
+        pin.protectReason === 'via'
+          ? 'Forced via stop'
+          : getStrategicRoutingDescription(edge.tags),
       checked: true,
-      type: 'strategic_routing',
+      type: pin.protectReason === 'via' ? 'via_stop' : 'strategic_routing',
       coordinates: { lat: point.lat, lon: point.lon },
       roadType: edge.highway,
       twistiness: edge.twistiness,
       strategicValue: stretchScore(edge),
+      routingPurpose: pin.protectReason === 'via' ? 'canyon_access' : undefined,
       tags: edge.tags,
     };
   });
@@ -1088,9 +1238,13 @@ function ensureProtectedCanyonLocks(
   pins: DivergencePin[],
   totalLength: number,
   junctions: Coordinates[],
-  reservedSlots: number = 0
+  reservedSlots: number = 0,
+  leanSeparation: boolean = false
 ): void {
   const pinBudget = Math.max(1, MAX_WAYPOINTS - reservedSlots);
+  const minSep = leanSeparation
+    ? MIN_PROTECTED_CORRIDOR_SEPARATION_METERS
+    : MIN_PIN_SEPARATION_METERS;
   for (const run of findCanyonClassRuns(path)) {
     const length = runLengthMeters(path, run);
     if (length < MIN_PROTECTED_CANYON_METERS) continue;
@@ -1118,7 +1272,8 @@ function ensureProtectedCanyonLocks(
         totalLength,
         junctions,
         'canyon',
-        pinBudget
+        pinBudget,
+        minSep
       );
     }
   }
@@ -1138,22 +1293,23 @@ function ensureCanyonCoveragePins(
   edgeRanges: EdgeDistanceRange[],
   pins: DivergencePin[],
   totalLength: number,
-  junctions: Coordinates[]
+  junctions: Coordinates[],
+  coverageSpacingMeters: number = CANYON_COVERAGE_SPACING_METERS
 ): void {
   for (const run of findCanyonClassRuns(path)) {
     if (pins.length >= MAX_WAYPOINTS) break;
     const runStart = edgeRanges[run[0]]?.startDistance ?? 0;
     const runEnd = edgeRanges[run[run.length - 1]]?.endDistance ?? 0;
     const runLength = runEnd - runStart;
-    if (runLength < CANYON_COVERAGE_SPACING_METERS) continue;
+    if (runLength < coverageSpacingMeters) continue;
 
     // Target distances along the polyline at even spacing inside the run,
     // staying clear of endpoints so we don't fight junction ambiguity.
     const targets: number[] = [];
     for (
-      let d = runStart + CANYON_COVERAGE_SPACING_METERS / 2;
-      d < runEnd - CANYON_COVERAGE_SPACING_METERS / 4;
-      d += CANYON_COVERAGE_SPACING_METERS
+      let d = runStart + coverageSpacingMeters / 2;
+      d < runEnd - coverageSpacingMeters / 4;
+      d += coverageSpacingMeters
     ) {
       targets.push(d);
     }
@@ -1271,7 +1427,14 @@ function ensureUniqueCorridorLocks(
     return;
   }
 
-  const fractions = length > LONG_UNIQUE_CORRIDOR_METERS ? [0.25, 0.5, 0.75] : [0.5];
+  // Lean unique locks: midpoint only unless the stretch is very long
+  // (avoids stacking 3 unique pins + canyon locks on Options 2–3).
+  const fractions =
+    length > LONG_UNIQUE_SECOND_LOCK_METERS
+      ? [0.33, 0.67]
+      : length > LONG_UNIQUE_CORRIDOR_METERS
+        ? [0.5]
+        : [0.5];
   for (const fraction of fractions) {
     const targetDistance = startDist + (endDist - startDist) * fraction;
     placeProtectedUniqueLockPin(
@@ -1284,7 +1447,9 @@ function ensureUniqueCorridorLocks(
       pins,
       totalLength,
       junctions,
-      'unique_corridor'
+      'unique_corridor',
+      MAX_WAYPOINTS,
+      MIN_PROTECTED_CORRIDOR_SEPARATION_METERS
     );
   }
 }
@@ -1300,20 +1465,57 @@ function placeProtectedUniqueLockPin(
   totalLength: number,
   junctions: Coordinates[],
   protectReason: PinProtectReason = 'unique_corridor',
-  pinBudget: number = MAX_WAYPOINTS
+  pinBudget: number = MAX_WAYPOINTS,
+  minSeparationMeters: number = MIN_PIN_SEPARATION_METERS
 ): void {
   const already = pins.find(
     p =>
       candidateEdgeIndices.includes(p.edgeIndex) &&
-      Math.abs(p.distanceAlong - targetDistance) < MIN_PIN_SEPARATION_METERS
+      Math.abs(p.distanceAlong - targetDistance) < minSeparationMeters
   );
   if (already) {
     already.protected = true;
-    // Never demote a higher-priority spur entrance to a canyon lock.
-    if (already.protectReason !== 'spur_entrance') {
+    // Never demote a higher-priority spur entrance / via to a canyon lock.
+    if (already.protectReason !== 'spur_entrance' && already.protectReason !== 'via') {
       already.protectReason = protectReason;
     }
     return;
+  }
+
+  // Options 2–3 only: avoid stacking a unique-corridor lock on top of an
+  // existing canyon lock within ~4.5 km. Option 1 keeps denser canyon locks
+  // (Lyons Valley–class ~2 pins / 28 km) under the normal 1.6 km separation.
+  if (
+    protectReason === 'unique_corridor' ||
+    minSeparationMeters >= MIN_PROTECTED_CORRIDOR_SEPARATION_METERS
+  ) {
+    const nearbyProtected = pins.find(
+      p =>
+        p.protected &&
+        (p.protectReason === 'canyon' ||
+          p.protectReason === 'unique_corridor' ||
+          p.protectReason === 'spur_entrance' ||
+          p.protectReason === 'via') &&
+        Math.abs(p.distanceAlong - targetDistance) < MIN_PROTECTED_CORRIDOR_SEPARATION_METERS
+    );
+    if (nearbyProtected) {
+      nearbyProtected.protected = true;
+      if (
+        nearbyProtected.protectReason !== 'spur_entrance' &&
+        nearbyProtected.protectReason !== 'via' &&
+        protectReason === 'unique_corridor'
+      ) {
+        // Keep canyon lock in place; unique coverage is already satisfied nearby.
+        return;
+      }
+      if (
+        nearbyProtected.protectReason !== 'spur_entrance' &&
+        nearbyProtected.protectReason !== 'via'
+      ) {
+        nearbyProtected.protectReason = protectReason;
+      }
+      return;
+    }
   }
 
   const pin =
@@ -1343,11 +1545,11 @@ function placeProtectedUniqueLockPin(
   if (!pin) return;
 
   const nearby = pins.find(
-    p => Math.abs(p.distanceAlong - pin!.distanceAlong) < MIN_PIN_SEPARATION_METERS
+    p => Math.abs(p.distanceAlong - pin!.distanceAlong) < minSeparationMeters
   );
   if (nearby) {
     nearby.protected = true;
-    if (nearby.protectReason !== 'spur_entrance') {
+    if (nearby.protectReason !== 'spur_entrance' && nearby.protectReason !== 'via') {
       nearby.protectReason = protectReason;
     }
     return;
@@ -1361,6 +1563,84 @@ function placeProtectedUniqueLockPin(
   pin.protectReason = protectReason;
   pins.push(pin);
   pins.sort((a, b) => a.distanceAlong - b.distanceAlong);
+}
+
+/**
+ * Place protected pins at user force-via nodes so Google Maps visits each stop.
+ */
+function ensureViaNodePins(
+  path: GraphPath,
+  viaNodeIds: number[],
+  polyline: { point: Coordinates; edgeIndex: number }[],
+  cumulative: number[],
+  pins: DivergencePin[],
+  totalLength: number
+): void {
+  for (const viaId of viaNodeIds) {
+    const nodeIndex = path.nodeIds.indexOf(viaId);
+    if (nodeIndex < 0) continue;
+
+    // Prefer the edge leading into the via (or the outbound edge at start).
+    const edgeIndex =
+      nodeIndex > 0
+        ? Math.min(nodeIndex - 1, path.edges.length - 1)
+        : 0;
+    if (edgeIndex < 0 || edgeIndex >= path.edges.length) continue;
+
+    // Locate the via node on the polyline by matching the node geometry.
+    const viaNodePoint = (() => {
+      if (nodeIndex === 0) return polyline[0]?.point;
+      const edge = path.edges[nodeIndex - 1];
+      if (!edge) return null;
+      const entry = path.nodeIds[nodeIndex - 1];
+      const oriented = edge.from === entry ? edge.geometry : [...edge.geometry].reverse();
+      return oriented[oriented.length - 1] ?? null;
+    })();
+    if (!viaNodePoint) continue;
+
+    let bestIdx = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < polyline.length; i++) {
+      const d = calculateDistance(polyline[i].point, viaNodePoint);
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+    const distanceAlong = cumulative[bestIdx];
+    if (tooCloseToEndpoints(distanceAlong, totalLength)) {
+      // Still force vias near endpoints — Google needs the stop. Soften clearance.
+      if (
+        distanceAlong < START_ENDPOINT_CLEARANCE_METERS * 0.25 ||
+        totalLength - distanceAlong < END_ENDPOINT_CLEARANCE_METERS * 0.25
+      ) {
+        continue;
+      }
+    }
+
+    const existing = pins.find(
+      p => Math.abs(p.distanceAlong - distanceAlong) < MIN_PIN_SEPARATION_METERS
+    );
+    if (existing) {
+      existing.protected = true;
+      existing.protectReason = 'via';
+      continue;
+    }
+
+    if (pins.length >= MAX_WAYPOINTS) {
+      if (!dropPinForCap(pins, 'via')) continue;
+    }
+
+    pins.push({
+      edgeIndex: polyline[bestIdx]?.edgeIndex ?? edgeIndex,
+      distanceAlong,
+      polylineIndex: bestIdx,
+      anchorNodeId: viaId,
+      protected: true,
+      protectReason: 'via',
+    });
+    pins.sort((a, b) => a.distanceAlong - b.distanceAlong);
+  }
 }
 
 /**
@@ -1382,7 +1662,7 @@ function dropPinForCap(
     pins.splice(i, 1);
     return true;
   }
-  if (forReason === 'spur_entrance') {
+  if (forReason === 'spur_entrance' || forReason === 'via') {
     for (let i = pins.length - 1; i >= 0; i--) {
       if (pins[i].protectReason === 'canyon') {
         pins.splice(i, 1);

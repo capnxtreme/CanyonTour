@@ -3,6 +3,7 @@ import { QRCodeSVG } from 'qrcode.react';
 import { RouteOption } from '../types';
 import { formatRouteStats } from '../utils/formatRouteCopy';
 import { copyTextToClipboard } from '../utils/clipboard';
+import { normalizeAvoidRoadKey } from '../utils/routing/avoidRoads';
 
 interface RouteOptionsPanelProps {
   routeOptions: RouteOption[];
@@ -11,8 +12,10 @@ interface RouteOptionsPanelProps {
   loadingStatus?: string | null;
   /** Precomputed Google Maps Universal URLs, one per option. */
   routeUrls?: string[];
+  avoidRoads?: string[];
   onSelectRoute: (index: number) => void;
   onToggleWaypoint: (id: string) => void;
+  onAvoidRoad?: (road: string) => void;
 }
 
 const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
@@ -21,8 +24,10 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
   isLoading,
   loadingStatus,
   routeUrls = [],
+  avoidRoads = [],
   onSelectRoute,
   onToggleWaypoint,
+  onAvoidRoad,
 }) => {
   const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
   const [qrIndex, setQrIndex] = useState<number | null>(null);
@@ -32,6 +37,7 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
   }
 
   const selectedRoute = selectedRouteIndex !== null ? routeOptions[selectedRouteIndex] : null;
+  const avoidedKeys = new Set(avoidRoads.map(normalizeAvoidRoadKey));
 
   const handleCopy = async (index: number, url: string, event: React.MouseEvent) => {
     event.stopPropagation();
@@ -43,7 +49,7 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
   };
 
   return (
-    <div className="rounded-lg border border-sky-200 bg-sky-50/80 p-4">
+    <div className="route-options-panel rounded-lg border border-sky-200 bg-sky-50/80 p-4">
       <h3 className="mb-3 text-lg font-semibold text-sky-900">Scenic route options</h3>
 
       {isLoading ? (
@@ -58,6 +64,7 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
           {routeOptions.map((option, index) => {
             const url = routeUrls[index] || '';
             const selected = selectedRouteIndex === index;
+            const roads = (option.prominentRoads || []).slice(0, 5);
             return (
               <div
                 key={`${option.name}-${index}`}
@@ -85,20 +92,20 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
                 )}
 
                 {url && (
-                  <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <div className="mt-3 flex flex-wrap items-center gap-2 route-card-actions">
                     <a
                       href={url}
                       target="_blank"
                       rel="noopener noreferrer"
                       onClick={(e) => e.stopPropagation()}
-                      className="inline-flex items-center rounded-md bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700"
+                      className="route-action-btn route-action-primary"
                     >
                       Open in Google Maps
                     </a>
                     <button
                       type="button"
                       onClick={(e) => handleCopy(index, url, e)}
-                      className="inline-flex items-center rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                      className="route-action-btn"
                     >
                       {copiedIndex === index ? 'Copied!' : 'Copy Link'}
                     </button>
@@ -108,7 +115,7 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
                         e.stopPropagation();
                         setQrIndex((current) => (current === index ? null : index));
                       }}
-                      className="inline-flex items-center rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                      className="route-action-btn"
                     >
                       {qrIndex === index ? 'Hide QR' : 'QR Code'}
                     </button>
@@ -126,6 +133,34 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
                     <p className="text-xs text-slate-600">
                       Scan to open this corridor in Google Maps on your phone.
                     </p>
+                  </div>
+                )}
+
+                {selected && roads.length > 0 && onAvoidRoad && (
+                  <div
+                    className="road-avoid-row"
+                    onClick={(e) => e.stopPropagation()}
+                    aria-label="Avoid roads on this route"
+                  >
+                    <span className="road-avoid-hint">Tap to avoid:</span>
+                    <div className="road-avoid-chips">
+                      {roads.map(road => {
+                        const already = avoidedKeys.has(normalizeAvoidRoadKey(road));
+                        return (
+                          <button
+                            key={road}
+                            type="button"
+                            className={`road-avoid-chip ${already ? 'is-avoided' : ''}`}
+                            disabled={already}
+                            onClick={() => onAvoidRoad(road)}
+                            title={already ? `Already avoiding ${road}` : `Avoid ${road}`}
+                          >
+                            {road}
+                            {!already && <span aria-hidden="true"> ×</span>}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
                 )}
               </div>
@@ -150,6 +185,7 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
                     onClick={(e) => e.stopPropagation()}
                     className="waypoint-checkbox"
                     aria-label={`Include waypoint ${suggestion.location}`}
+                    disabled={suggestion.type === 'via_stop'}
                   />
                 </div>
               ))}

@@ -171,7 +171,13 @@ const RoutePreview: React.FC<RoutePreviewProps> = ({
         .forEach((wp, i) => {
           const { lat, lon } = wp.coordinates!;
           bounds.extend([lat, lon]);
-          L.marker([lat, lon], { icon: waypointIcon(i + 1), title: wp.location }).addTo(layers);
+          const tipParts = [`#${i + 1}`];
+          if (wp.pinReason) tipParts.push(wp.pinReason);
+          if (wp.location) tipParts.push(wp.location);
+          const tip = tipParts.join(' · ');
+          L.marker([lat, lon], { icon: waypointIcon(i + 1), title: tip })
+            .bindTooltip(tip, { direction: 'top', offset: [0, -10] })
+            .addTo(layers);
         });
     }
 

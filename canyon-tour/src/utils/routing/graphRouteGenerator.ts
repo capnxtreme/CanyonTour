@@ -1,4 +1,9 @@
-import { Coordinates, RouteOption, SuggestedWaypoint } from '../../types';
+import {
+  Coordinates,
+  PinPlacementReason,
+  RouteOption,
+  SuggestedWaypoint,
+} from '../../types';
 import {
   buildRoadGraph,
   findNearestNode,
@@ -344,6 +349,13 @@ export async function generateScenicRouteOptions(
     const roadSummary = prominentRoads.slice(0, 3).join(', ');
     const distanceKm = path.totalLengthMeters / 1000;
     const milesLabel = formatMiles(distanceKm) ?? `${distanceKm.toFixed(0)} mi`;
+    const freewayMeters = path.edges
+      .filter(e => e.highway === 'motorway' || e.highway === 'motorway_link')
+      .reduce((sum, e) => sum + e.lengthMeters, 0);
+    const freewayPct =
+      path.totalLengthMeters > 0
+        ? Math.round((freewayMeters / path.totalLengthMeters) * 1000) / 10
+        : 0;
 
     const option: RouteOption = {
       name: title,
@@ -354,6 +366,7 @@ export async function generateScenicRouteOptions(
         `, average twistiness ${path.averageTwistiness.toFixed(1)}.`,
       waypoints,
       totalTwistiness: path.averageTwistiness,
+      freewayPct,
       pathGeometry: pathToPolyline(path).map(({ point }) => point),
       avoidHighways,
       prominentRoads,
@@ -888,6 +901,41 @@ export function pathToPolyline(path: GraphPath): { point: Coordinates; edgeIndex
 
 type PinProtectReason = 'spur_entrance' | 'canyon' | 'unique_corridor' | 'via';
 
+/** Internal placement tag before mapping onto SuggestedWaypoint.pinReason. */
+type PinPlacementTag =
+  | 'divergence'
+  | 'densify'
+  | 'canyon'
+  | 'spur_entrance'
+  | 'unique_corridor'
+  | 'via'
+  | 'fallback';
+
+function toPinPlacementReason(tag: PinPlacementTag | undefined): PinPlacementReason {
+  switch (tag) {
+    case 'canyon':
+      return 'canyon-lock';
+    case 'spur_entrance':
+      return 'far-entrance';
+    case 'unique_corridor':
+      return 'unique-corridor';
+    case 'via':
+      return 'force-via';
+    case 'densify':
+      return 'densify';
+    case 'divergence':
+      return 'divergence';
+    case 'fallback':
+      return 'fallback';
+    default:
+      return 'fallback';
+  }
+}
+
+function protectReasonToPlacement(reason: PinProtectReason): PinPlacementTag {
+  return reason;
+}
+
 interface DivergencePin {
   /** Index into path.edges for the edge we pinned mid-segment. */
   edgeIndex: number;
@@ -907,6 +955,8 @@ interface DivergencePin {
    * when freeing a Google Maps pin slot under the 9-pin cap.
    */
   protectReason?: PinProtectReason;
+  /** Why this pin was originally placed (propagated to SuggestedWaypoint.pinReason). */
+  placementReason?: PinPlacementTag;
 }
 
 interface SkippedStretch {
@@ -994,6 +1044,7 @@ export function pathToWaypoints(
       junctions
     );
     if (!pin) break;
+    pin.placementReason = pin.placementReason ?? 'divergence';
     pins.push(pin);
     pins.sort((a, b) => a.distanceAlong - b.distanceAlong);
   }
@@ -1086,6 +1137,9 @@ export function pathToWaypoints(
         : pin.protectReason === 'via'
           ? 'Via stop'
           : `${edge.highway} road`;
+    const placementTag: PinPlacementTag =
+      pin.placementReason ??
+      (pin.protectReason ? protectReasonToPlacement(pin.protectReason) : 'divergence');
 
     return {
       id: `graph-${profile.name}-${i + 1}`,
@@ -1101,6 +1155,7 @@ export function pathToWaypoints(
       twistiness: edge.twistiness,
       strategicValue: stretchScore(edge),
       routingPurpose: pin.protectReason === 'via' ? 'canyon_access' : undefined,
+      pinReason: toPinPlacementReason(placementTag),
       tags: edge.tags,
     };
   });
@@ -1339,6 +1394,7 @@ function ensureCanyonCoveragePins(
         junctions
       );
       if (pin && !isDuplicatePin(pin, pins, polyline)) {
+        pin.placementReason = pin.placementReason ?? 'densify';
         pins.push(pin);
         pins.sort((a, b) => a.distanceAlong - b.distanceAlong);
       }
@@ -1489,6 +1545,7 @@ function placeProtectedUniqueLockPin(
     // Never demote a higher-priority spur entrance / via to a canyon lock.
     if (already.protectReason !== 'spur_entrance' && already.protectReason !== 'via') {
       already.protectReason = protectReason;
+      already.placementReason = protectReasonToPlacement(protectReason);
     }
     return;
   }
@@ -1524,6 +1581,7 @@ function placeProtectedUniqueLockPin(
         nearbyProtected.protectReason !== 'via'
       ) {
         nearbyProtected.protectReason = protectReason;
+        nearbyProtected.placementReason = protectReasonToPlacement(protectReason);
       }
       return;
     }
@@ -1562,6 +1620,7 @@ function placeProtectedUniqueLockPin(
     nearby.protected = true;
     if (nearby.protectReason !== 'spur_entrance' && nearby.protectReason !== 'via') {
       nearby.protectReason = protectReason;
+      nearby.placementReason = protectReasonToPlacement(protectReason);
     }
     return;
   }
@@ -1572,6 +1631,7 @@ function placeProtectedUniqueLockPin(
 
   pin.protected = true;
   pin.protectReason = protectReason;
+  pin.placementReason = protectReasonToPlacement(protectReason);
   pins.push(pin);
   pins.sort((a, b) => a.distanceAlong - b.distanceAlong);
 }
@@ -1635,6 +1695,7 @@ function ensureViaNodePins(
     if (existing) {
       existing.protected = true;
       existing.protectReason = 'via';
+      existing.placementReason = 'via';
       continue;
     }
 
@@ -1649,6 +1710,7 @@ function ensureViaNodePins(
       anchorNodeId: viaId,
       protected: true,
       protectReason: 'via',
+      placementReason: 'via',
     });
     pins.sort((a, b) => a.distanceAlong - b.distanceAlong);
   }
@@ -1767,6 +1829,7 @@ function ensureDestinationSpurEntranceLock(
       if (isSpurEntranceApproachLock(p, path, spur, entranceNodeIndex, entranceDistance)) {
         p.protected = true;
         p.protectReason = 'spur_entrance';
+        p.placementReason = 'spur_entrance';
       }
     }
     return;
@@ -1861,6 +1924,7 @@ function ensureDestinationSpurEntranceLock(
     if (candidate) {
       candidate.protected = true;
       candidate.protectReason = 'spur_entrance';
+      candidate.placementReason = 'spur_entrance';
     }
     return;
   }
@@ -1872,6 +1936,7 @@ function ensureDestinationSpurEntranceLock(
   if (nearby) {
     nearby.protected = true;
     nearby.protectReason = 'spur_entrance';
+    nearby.placementReason = 'spur_entrance';
     return;
   }
 
@@ -1882,6 +1947,7 @@ function ensureDestinationSpurEntranceLock(
 
   pin.protected = true;
   pin.protectReason = 'spur_entrance';
+  pin.placementReason = 'spur_entrance';
   pins.push(pin);
   pins.sort((a, b) => a.distanceAlong - b.distanceAlong);
 }

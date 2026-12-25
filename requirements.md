@@ -86,12 +86,47 @@ A web application that helps users plan and share scenic canyon drives with frie
    No duplicate Generate button, no dead Avoid highways/tolls checkboxes, no
    non-functional Add Custom Waypoint UI.
 4. **1-click share on every route card**: Open in Google Maps, Copy Link
-   (with Copied! feedback), and QR toggle — no extra Generate step.
+   (with Copied! feedback), QR toggle, and **Copy Debug** (self-contained
+   `#route=CT1....` replay URL) — no extra Generate step.
 5. **US miles by default** on cards/map overlays (`57.1 mi · 1h 36m`), with
    singular/plural waypoint copy.
 6. **Road-name dedupe for titles/descriptions**: normalize equivalent OSM
    designations (`Route 79` / `CA 79` / `CA-79` / `State Route 79`) so cards
    never show redundant pairs.
+
+## Copy Debug / Instant Route Replay
+
+Self-contained troubleshooting for when Google Maps diverges from CanyonTour's
+intended OSM path. A Google Maps share URL only carries origin, destination,
+and 5–9 waypoints — it cannot show the intended polyline, pin reasons, or
+build metadata.
+
+1. **Compact versioned encoding (`canyon-tour/src/utils/routeDebugEncoding.ts`)**:
+   - Google Encoded Polyline encode/decode (precision 1e5, pure TypeScript).
+   - Payload `v: 1` with short git `sha` (Vite `define` → `__APP_GIT_SHA__`,
+     fallback `'dev'`), origin/destination names + coords, option summary
+     (title, km/mi, twistiness, freeway %, `avoidHighways`), Douglas-Peucker
+     simplified (~20 m) intended OSM polyline, ordered pins with optional
+     `pinReason` / road name, prominent roads, active avoids / force-via stops,
+     and reconstructible Google Maps avoid flags (not the full Maps URL — keep
+     the hash under ~6 KB).
+   - Token: `CT1.<base64url(JSON)>`. Helpers: `encodeRouteDebugPayload`,
+     `decodeRouteDebugPayload`, `buildDebugShareUrl`, `parseDebugFromUrlHash`
+     (supports `#route=CT1....` or a raw pasted token).
+2. **Copy Debug on every route card**: copies
+   `<origin><pathname>#route=CT1....` with brief "Copied!" feedback. Existing
+   Google Maps Open / Copy Link / QR actions stay unchanged (readable place
+   names in Maps URLs).
+3. **Zero-Overpass hash replay**: on load / `hashchange` with `#route=CT1....`,
+   decode and render Start/End, intended polyline, numbered pins with
+   `#index · reason · road` tooltips, road chips, and Maps link — no Overpass
+   fetch. Banner: `Viewing shared debug route (build <sha>)` + **Recalculate
+   live** (clears hash, runs a fresh live search). Malformed hashes show a
+   non-crashing error notice.
+4. **Pin reasons**: `SuggestedWaypoint.pinReason` is set by
+   `graphRouteGenerator` (`divergence`, `canyon-lock`, `far-entrance`,
+   `unique-corridor`, `densify`, `force-via`, `fallback`) — optional so older
+   callers/tests stay compatible.
 
 ## UX Phase 3 — Mobile layout + manual road overrides
 

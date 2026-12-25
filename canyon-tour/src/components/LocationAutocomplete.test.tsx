@@ -84,7 +84,17 @@ describe('LocationAutocomplete', () => {
     const onChange = vi.fn();
     const bias = { lat: 32.79, lon: -116.96 };
 
-    render(
+    const { rerender } = render(
+      <LocationAutocomplete
+        id="end"
+        label="End"
+        value=""
+        biasPoint={bias}
+        onChange={onChange}
+      />
+    );
+    // Typing (empty → text) triggers search; pre-filled remounts stay closed.
+    rerender(
       <LocationAutocomplete
         id="end"
         label="End"
@@ -105,6 +115,34 @@ describe('LocationAutocomplete', () => {
     expect(requestedUrl).toContain('countrycodes=us');
     expect(requestedUrl).toContain('viewbox=');
     expect(requestedUrl).toContain('bounded=0');
+  });
+
+  test('does not reopen suggestions when remounted with an existing value', async () => {
+    const { unmount } = render(
+      <LocationAutocomplete
+        id="start"
+        label="Start"
+        value="Hooleys, El Cajon, CA"
+        onChange={vi.fn()}
+      />
+    );
+
+    await new Promise(resolve => setTimeout(resolve, 500));
+    expect(fetch).not.toHaveBeenCalled();
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+    unmount();
+
+    render(
+      <LocationAutocomplete
+        id="start"
+        label="Start"
+        value="Hooleys, El Cajon, CA"
+        onChange={vi.fn()}
+      />
+    );
+    await new Promise(resolve => setTimeout(resolve, 500));
+    expect(fetch).not.toHaveBeenCalled();
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
   });
 
   test('falls back to Photon US results when Nominatim returns nothing', async () => {
@@ -131,7 +169,16 @@ describe('LocationAutocomplete', () => {
         }),
       });
 
-    render(
+    const { rerender } = render(
+      <LocationAutocomplete
+        id="start"
+        label="Start"
+        value=""
+        biasPoint={{ lat: 32.79, lon: -116.96 }}
+        onChange={vi.fn()}
+      />
+    );
+    rerender(
       <LocationAutocomplete
         id="start"
         label="Start"
@@ -182,7 +229,10 @@ describe('LocationAutocomplete', () => {
       geolocation: { getCurrentPosition, watchPosition: vi.fn(), clearWatch: vi.fn() },
     });
 
-    render(
+    const { rerender } = render(
+      <LocationAutocomplete id="start" label="Start" value="" onChange={vi.fn()} />
+    );
+    rerender(
       <LocationAutocomplete id="start" label="Start" value="Julian" onChange={vi.fn()} />
     );
 
@@ -210,13 +260,12 @@ describe('LocationAutocomplete', () => {
       <LocationAutocomplete
         id="start"
         label="Start"
-        value="Jamul"
+        value=""
         onChange={onChange}
         onSelect={onSelect}
       />
     );
 
-    // Re-render to ensure effect sees value (same as mount with value).
     rerender(
       <LocationAutocomplete
         id="start"
@@ -249,6 +298,14 @@ describe('LocationAutocomplete', () => {
     const onChange = vi.fn();
 
     const { rerender } = render(
+      <LocationAutocomplete
+        id="start"
+        label="Start"
+        value=""
+        onChange={onChange}
+      />
+    );
+    rerender(
       <LocationAutocomplete
         id="start"
         label="Start"

@@ -57,4 +57,9 @@ export interface Coordinates {
      * edges; true when the path stays on non-freeway canyon roads.
      */
     avoidHighways?: boolean;
+    /**
+     * Top named / ref'd roads on this option (display + Avoid-road chips).
+     * Labels only — never used for routing decisions.
+     */
+    prominentRoads?: string[];
   } 

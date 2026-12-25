@@ -5,7 +5,7 @@
  */
 import { generateScenicRouteOptions } from './graphRouteGenerator';
 import type { Coordinates, RouteOption } from '../../types';
-import type { ScenicRoutingProgressStage } from './graphRouteGenerator';
+import type { ScenicRoutingProgressStage, ViaLocation } from './graphRouteGenerator';
 
 export type RoutingWorkerRequest = {
   type: 'generate';
@@ -15,6 +15,8 @@ export type RoutingWorkerRequest = {
   end: Coordinates;
   avoidHighways?: boolean;
   avoidTolls?: boolean;
+  avoidRoads?: string[];
+  viaLocations?: ViaLocation[];
 };
 
 export type RoutingWorkerProgress = {
@@ -46,7 +48,16 @@ ctx.onmessage = async (event: MessageEvent<RoutingWorkerRequest>) => {
   const msg = event.data;
   if (!msg || msg.type !== 'generate') return;
 
-  const { requestId, osmData, start, end, avoidHighways, avoidTolls } = msg;
+  const {
+    requestId,
+    osmData,
+    start,
+    end,
+    avoidHighways,
+    avoidTolls,
+    avoidRoads,
+    viaLocations,
+  } = msg;
 
   try {
     const options = await generateScenicRouteOptions(
@@ -56,6 +67,8 @@ ctx.onmessage = async (event: MessageEvent<RoutingWorkerRequest>) => {
       {
         avoidHighways,
         avoidTolls,
+        avoidRoads,
+        viaLocations,
         skipDirections: true,
         onProgress: stage => {
           const progress: RoutingWorkerProgress = { type: 'progress', requestId, stage };

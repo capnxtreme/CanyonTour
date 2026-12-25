@@ -217,8 +217,8 @@ const RoutePreview: React.FC<RoutePreviewProps> = ({
       )}
 
       {activeRoute && (
-        <div className="absolute top-3 left-3 z-[500] max-w-sm rounded-md border border-slate-200 bg-white/95 px-3 py-2 shadow-sm backdrop-blur-sm">
-          <div className="text-sm font-semibold text-slate-800">{activeRoute.name}</div>
+        <div className="route-map-pill absolute top-3 left-3 z-[500] max-w-[min(18rem,calc(100%-5.5rem))] rounded-md border border-slate-200 bg-white/95 px-3 py-2 shadow-sm backdrop-blur-sm">
+          <div className="text-sm font-semibold text-slate-800 truncate">{activeRoute.name}</div>
           <div className="mt-0.5 text-xs text-slate-500">
             {formatRouteStats({
               waypointCount: activeRoute.waypoints.filter((wp) => wp.checked).length,

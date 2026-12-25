@@ -277,16 +277,22 @@ Requirements that drive the graph router and share-URL pins:
    2–3 most distinctive OSM `name`/`ref` roads (`via A & B`) — never
    Balanced / Twisty / Direct personality names.
 5c. **Anti-suburban zig-zag (continuity + junction friction)**: scenic
-   `findBestPath` is state-augmented on corridor continuity. Hopping from
-   one named/ref road onto a differently named **short** segment accrues a
-   fixed soft cost (full below ~800 m next-edge, tapering to zero by ~2 km
-   so sustained canyon mouth / junction handoffs stay free). Short edges
+   `findBestPath` charges corridor-continuity and junction friction on
+   expansion while still settling each node once (avoids undirected
+   retraces). Hopping from one named/ref road onto a differently named
+   **short** segment accrues a moderate soft cost (full below ~800 m
+   next-edge, tapering to zero by ~2 km; further scaled down on high-twist
+   edges so canyon approaches stay reachable for diversity). Short edges
    into high-degree junctions also accrue intersection-density friction
-   (stronger on ≤35 mph collectors). No hardcoded street names or regions —
-   only OSM label equality for continuity, plus geometry / degree / class /
-   maxspeed. Goal: long drives stay on flowing arterials and real canyons
-   instead of chaining El Mirlo–class suburban peels that starve the 9-pin
-   budget.
+   (stronger on ≤35 mph / low-twist collectors). Spur-join paths that
+   re-walk the same undirected segments are cleaned by
+   `stripRepeatedUndirectedEdges` so quality filtering does not collapse
+   multi-option corridors. No hardcoded street names or regions — only OSM
+   label equality for continuity, plus geometry / degree / class / maxspeed
+   / twistiness. Goal: long drives stay on flowing arterials and real
+   canyons instead of chaining El Mirlo–class suburban peels that starve
+   the 9-pin budget, while Bird Rock–class corridors still surface 2–3
+   distinct canyon options.
 5d. **Start-endpoint pin clearance**: default ~4 km from Start (Google
    handles approach; avoids U-turn pins on short spurs). When a skipped
    scenic stretch is itself ≥~3.5 km, divergence may pin down to ~2 km from

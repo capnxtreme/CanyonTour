@@ -332,8 +332,13 @@ export function continuityToken(edge: GraphEdge): string {
  * switches outweigh a mild primary-vs-secondary class gap. Transfers onto
  * sustained corridors (long next edge) are free — canyon mouth / junction
  * handoffs like Shared→South Mesa or Lyons→CA-79 must stay cheap.
+ *
+ * Kept moderate so diversity can still reach alternate canyons (Couser /
+ * San Pasqual) via imperfect approach connectors when Option 1's interior is
+ * soft-penalized — overly aggressive values collapsed Bird Rock→Palomar to
+ * a single option.
  */
-export const ROAD_CONTINUITY_SWITCH_METERS = 1100;
+export const ROAD_CONTINUITY_SWITCH_METERS = 650;
 
 /**
  * Next-edge length at/above which a name switch is treated as a natural
@@ -349,9 +354,22 @@ const SHORT_EDGE_JUNCTION_METERS = 1000;
 
 /**
  * Base meters of friction per excess junction degree on a short edge. Scaled by
- * shortness and low-speed / collector hints so rural long-edge canyons stay free.
+ * shortness, low-speed / collector hints, and twistiness so rural / canyon
+ * connectors stay reachable for corridor-diverse alternatives.
  */
-const JUNCTION_FRICTION_METERS = 220;
+const JUNCTION_FRICTION_METERS = 120;
+
+/**
+ * Scale continuity / junction friction down on high-twist edges so scenic
+ * canyon fragments and approaches are not treated like suburban peels.
+ * Mild/low-twist collectors keep full friction.
+ */
+export function scenicFrictionScale(twistiness: number): number {
+  if (twistiness >= 2.5) return 0.2;
+  if (twistiness >= 2.0) return 0.35;
+  if (twistiness >= 1.5) return 0.55;
+  return 1;
+}
 
 /**
  * Switch penalty only when *both* sides carry a name/ref label and they differ.
@@ -386,13 +404,16 @@ function continuitySwitchCost(
 
   // Sustained next edge = corridor handoff, not a suburban zig-zag hop.
   if (nextEdge.lengthMeters >= CONTINUITY_SWITCH_LONG_EDGE_METERS) return 0;
-  if (nextEdge.lengthMeters <= CONTINUITY_SWITCH_SHORT_EDGE_METERS) return base;
+  let lengthScale = 1;
+  if (nextEdge.lengthMeters > CONTINUITY_SWITCH_SHORT_EDGE_METERS) {
+    const span =
+      CONTINUITY_SWITCH_LONG_EDGE_METERS - CONTINUITY_SWITCH_SHORT_EDGE_METERS;
+    lengthScale =
+      (CONTINUITY_SWITCH_LONG_EDGE_METERS - nextEdge.lengthMeters) / span;
+    lengthScale = Math.min(1, Math.max(0, lengthScale));
+  }
 
-  const span =
-    CONTINUITY_SWITCH_LONG_EDGE_METERS - CONTINUITY_SWITCH_SHORT_EDGE_METERS;
-  const t =
-    (CONTINUITY_SWITCH_LONG_EDGE_METERS - nextEdge.lengthMeters) / span;
-  return base * Math.min(1, Math.max(0, t));
+  return base * lengthScale * scenicFrictionScale(nextEdge.twistiness);
 }
 
 /**
@@ -428,7 +449,13 @@ export function junctionDensityPenaltyMeters(
     urbanHint *= 1.35;
   }
 
-  return JUNCTION_FRICTION_METERS * density * shortness * urbanHint;
+  return (
+    JUNCTION_FRICTION_METERS *
+    density *
+    shortness *
+    urbanHint *
+    scenicFrictionScale(edge.twistiness)
+  );
 }
 
 function reconstructPath(
@@ -466,57 +493,15 @@ function reconstructPath(
   };
 }
 
-function reconstructPathFromState(
-  graph: RoadGraph,
-  startNodeId: number,
-  endStateKey: string,
-  previous: Map<string, { prevStateKey: string | null; nodeId: number; edgeId: string }>
-): GraphPath | null {
-  const edges: GraphEdge[] = [];
-  const endNodeId = Number(endStateKey.split('\0')[0]);
-  if (!Number.isFinite(endNodeId)) return null;
-
-  const nodeIds: number[] = [endNodeId];
-  let cursor: string | null = endStateKey;
-
-  while (cursor !== null) {
-    const step = previous.get(cursor);
-    if (!step) break;
-    const edge = graph.edges.get(step.edgeId);
-    if (!edge) return null;
-    edges.unshift(edge);
-    nodeIds.unshift(step.nodeId);
-    cursor = step.prevStateKey;
-  }
-
-  if (nodeIds[0] !== startNodeId) return null;
-
-  const totalLengthMeters = edges.reduce((sum, edge) => sum + edge.lengthMeters, 0);
-  const weightedTwistiness = edges.reduce(
-    (sum, edge) => sum + edge.twistiness * edge.lengthMeters,
-    0
-  );
-
-  return {
-    edges,
-    nodeIds,
-    totalLengthMeters,
-    averageTwistiness: totalLengthMeters > 0 ? weightedTwistiness / totalLengthMeters : 0,
-  };
-}
-
-function stateKey(nodeId: number, continuityTokenValue: string | null): string {
-  return `${nodeId}\0${continuityTokenValue ?? ''}`;
-}
-
 /**
  * Dijkstra shortest-cost path between two graph nodes under a profile.
  * Returns null when start and end are not connected.
  *
- * Scenic search is state-augmented on corridor continuity so hopping across
- * differently named roads and short dense junctions accrues soft friction —
- * suburban zig-zags lose to flowing arterials while long rural canyons (sparse
- * junctions, one sustained name/ref) stay cheap.
+ * Continuity / junction friction is charged on expansion from the incoming
+ * corridor token, but each *node* is still settled once (first cheapest
+ * arrival wins). Full (node, token) state search can revisit nodes and create
+ * undirected edge retraces that diversity / quality filters reject — collapsing
+ * corridors like San Jose→Santa Cruz to a single option.
  *
  * @param edgePenalties optional per-edge multipliers (>1) used to push
  *   alternative routes away from edges already used by earlier routes.
@@ -538,38 +523,25 @@ export function findBestPath(
   }
 
   const useContinuity = profile.twistinessWeight > 0;
-  const distances = new Map<string, number>();
-  const previous = new Map<
-    string,
-    { prevStateKey: string | null; nodeId: number; edgeId: string }
-  >();
-  const settled = new Set<string>();
+  const distances = new Map<number, number>();
+  const previous = new Map<number, { nodeId: number; edgeId: string }>();
+  const settled = new Set<number>();
   const heap = new MinHeap();
 
-  const startState = stateKey(startNodeId, null);
-  distances.set(startState, 0);
+  distances.set(startNodeId, 0);
   heap.push({ nodeId: startNodeId, cost: 0, continuityToken: null });
-
-  let endState: string | null = null;
 
   while (heap.size > 0) {
     const current = heap.pop()!;
-    const currentState = stateKey(current.nodeId, current.continuityToken ?? null);
-    if (settled.has(currentState)) continue;
-    settled.add(currentState);
+    if (settled.has(current.nodeId)) continue;
+    settled.add(current.nodeId);
 
-    if (current.nodeId === endNodeId) {
-      endState = currentState;
-      break;
-    }
+    if (current.nodeId === endNodeId) break;
 
     const neighbors = graph.adjacency.get(current.nodeId) || [];
     for (const { edgeId, neighbor } of neighbors) {
+      if (settled.has(neighbor)) continue;
       const edge = graph.edges.get(edgeId)!;
-      const nextToken = useContinuity ? continuityToken(edge) : null;
-      const nextState = stateKey(neighbor, nextToken);
-      if (settled.has(nextState)) continue;
-
       const step =
         edgeCost(edge, profile, edgePenalties) +
         (useContinuity
@@ -577,24 +549,19 @@ export function findBestPath(
             junctionDensityPenaltyMeters(graph, edge, neighbor)
           : 0);
       const cost = current.cost + step;
-      if (cost < (distances.get(nextState) ?? Infinity)) {
-        distances.set(nextState, cost);
-        previous.set(nextState, {
-          prevStateKey: currentState,
-          nodeId: current.nodeId,
-          edgeId,
-        });
+      if (cost < (distances.get(neighbor) ?? Infinity)) {
+        distances.set(neighbor, cost);
+        previous.set(neighbor, { nodeId: current.nodeId, edgeId });
         heap.push({
           nodeId: neighbor,
           cost,
-          continuityToken: nextToken,
+          continuityToken: useContinuity ? continuityToken(edge) : null,
         });
       }
     }
   }
 
-  if (!endState) return null;
-  return reconstructPathFromState(graph, startNodeId, endState, previous);
+  return reconstructPath(graph, startNodeId, endNodeId, previous);
 }
 
 /**

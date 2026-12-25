@@ -49,12 +49,16 @@ function isTravelledReverse(
  * Remove out-and-back spurs by collapsing immediate travelled-edge reversals
  * off a stack. A→B→C→B→D becomes A→B→D. Nested / multi-edge reversals are
  * handled iteratively. Direction comes from `nodeIds`, not OSM from/to.
+ *
+ * A second pass drops non-consecutive undirected edge repeats (spur-join
+ * loops that re-walk the same Mount Hermon–class segments after a side hop).
+ * Those are not immediate A→B→A reversals but still fail diversity quality.
  */
 export function stripOutAndBackSpurs(path: GraphPath): GraphPath {
   if (path.edges.length === 0) return path;
   if (path.nodeIds.length !== path.edges.length + 1) {
     // Malformed path — fall back to edge-struct comparison for safety.
-    return stripByStoredOrientation(path);
+    return stripRepeatedUndirectedEdges(stripByStoredOrientation(path));
   }
 
   const edges: GraphEdge[] = [];
@@ -76,6 +80,45 @@ export function stripOutAndBackSpurs(path: GraphPath): GraphPath {
       }
     }
 
+    edges.push(edge);
+    nodeIds.push(toNode);
+  }
+
+  return stripRepeatedUndirectedEdges(rebuildPathMetrics(edges, nodeIds));
+}
+
+/**
+ * When the same undirected edge appears twice (non-consecutive spur-join
+ * loops), keep the first occurrence and drop the intervening cycle plus the
+ * duplicate. Safe for diversity / quality filters that reject any undirected
+ * retrace; intentional same-edge scenic loops are already disallowed there.
+ */
+export function stripRepeatedUndirectedEdges(path: GraphPath): GraphPath {
+  if (path.edges.length === 0) return path;
+  if (path.nodeIds.length !== path.edges.length + 1) return path;
+
+  const edges: GraphEdge[] = [];
+  const nodeIds: number[] = [path.nodeIds[0]];
+  const keyIndex = new Map<string, number>();
+
+  for (let i = 0; i < path.edges.length; i++) {
+    const edge = path.edges[i];
+    const toNode = path.nodeIds[i + 1];
+    const key = undirectedEdgeKey(edge);
+    const prior = keyIndex.get(key);
+
+    if (prior !== undefined) {
+      // Drop edges after the first occurrence through this duplicate.
+      while (edges.length > prior + 1) {
+        const removed = edges.pop()!;
+        keyIndex.delete(undirectedEdgeKey(removed));
+        nodeIds.pop();
+      }
+      // Already at the node after the first occurrence — skip the duplicate.
+      continue;
+    }
+
+    keyIndex.set(key, edges.length);
     edges.push(edge);
     nodeIds.push(toNode);
   }

@@ -277,7 +277,13 @@ const MAX_OVERLAP_FRACTION = 0.75;
  */
 const ENDPOINT_PROTECT_METERS = 4000;
 /** Soft multiplier applied to interior edges of prior options. */
-const FULL_INTERIOR_PENALTY = 2.8;
+/**
+ * Soft-penalize Option 1's full interior when searching for a completely
+ * different canyon. Slightly stronger than segment penalties' floor so
+ * long corridors (Bird Rock→Palomar) can escape Highland Valley onto
+ * Couser / San Pasqual despite approach friction.
+ */
+const FULL_INTERIOR_PENALTY = 3.6;
 /** Slightly stronger when selectively knocking out half / major segments. */
 const SEGMENT_INTERIOR_PENALTY = 3.5;
 /** Escalate when stacking penalties from multiple kept options. */

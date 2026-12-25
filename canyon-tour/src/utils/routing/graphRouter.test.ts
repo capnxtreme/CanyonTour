@@ -9,6 +9,7 @@ import {
   scenicPathAvoidsHighways,
   roadContinuityKey,
   continuitySwitchPenaltyMeters,
+  scenicFrictionScale,
 } from './graphRouter';
 import { buildRoadGraph, GraphEdge } from './roadGraph';
 import {
@@ -376,6 +377,13 @@ describe('anti-suburban zig-zag (continuity + junction friction)', () => {
     expect(continuitySwitchPenaltyMeters(null, 'n:A')).toBe(0);
     expect(continuitySwitchPenaltyMeters('n:A', null)).toBe(0);
     expect(continuitySwitchPenaltyMeters(null, null)).toBe(0);
+  });
+
+  test('scenicFrictionScale is full on mild roads and reduced on high-twist canyons', () => {
+    expect(scenicFrictionScale(0.5)).toBe(1);
+    expect(scenicFrictionScale(1.5)).toBeLessThan(1);
+    expect(scenicFrictionScale(2.5)).toBeLessThan(scenicFrictionScale(1.5));
+    expect(scenicFrictionScale(3.5)).toBe(scenicFrictionScale(2.5));
   });
 });
 

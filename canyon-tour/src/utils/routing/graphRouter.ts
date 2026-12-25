@@ -211,18 +211,41 @@ export const DEFAULT_SPEED_KMH: Record<string, number> = {
 };
 
 /**
- * Scale free-flow speed down on curvy roads. Google Maps (and real driving)
- * averages ~25–30 mph on high-twist canyon secondaries even when OSM tags
- * 40–45 mph, while straight primaries/trunks hold closer to their posted
- * limit. Without this, findFastestPath falsely treats Lyons Valley–class
- * roads as already-"fastest" under avoid=highways and places zero pins.
- *
- * Factor is 1.0 at twistiness ≤ 1.2 and falls toward ~0.55 at twistiness ≥ 4.
+ * Highway classes where Google's flowing arterials (PCH / CA-76 / CA-78 /
+ * Old Hwy 395) stay close to posted speed even when mildly curvy. High-twist
+ * secondary / tertiary / unclassified canyons are much slower in practice.
  */
-export function twistinessSpeedFactor(twistiness: number): number {
+const FLOWING_ARTERIAL_HIGHWAYS = new Set([
+  'motorway',
+  'trunk',
+  'primary',
+  'motorway_link',
+  'trunk_link',
+  'primary_link',
+]);
+
+/**
+ * Scale free-flow speed down on curvy roads. Google Maps (and real driving)
+ * averages ~20–28 mph on high-twist canyon secondaries / tertiary /
+ * unclassified even when OSM tags 40–45 mph, while flowing primary / trunk
+ * arterials hold closer to their posted limit. Without a strong contrast,
+ * findFastestPath underestimates arterial peels (PCH, CA-76, CA-78) and
+ * leaves Couser / Mulholland / Wynola-class canyons unpinned.
+ *
+ * Canyon-class (secondary / tertiary / unclassified): 1.0 at twistiness ≤ 1.2
+ * and falls toward ~0.40 at twistiness ≥ 4 (~18–28 mph from a 45 mph tag).
+ * Flowing arterials (primary / trunk / motorway): milder curve slowdown so
+ * they stay relatively fast (~0.75 floor).
+ */
+export function twistinessSpeedFactor(
+  twistiness: number,
+  highway: string = 'secondary'
+): number {
   if (twistiness <= 1.2) return 1;
   const t = Math.min(Math.max(twistiness, 1.2), 4);
-  return 1 - 0.45 * ((t - 1.2) / (4 - 1.2));
+  const progress = (t - 1.2) / (4 - 1.2);
+  const maxSlowdown = FLOWING_ARTERIAL_HIGHWAYS.has(highway) ? 0.25 : 0.6;
+  return 1 - maxSlowdown * progress;
 }
 
 /** Estimated free-flow travel time for an edge (Google-Maps-like "fastest"). */
@@ -230,7 +253,8 @@ export function edgeTravelTimeSeconds(edge: GraphEdge): number {
   const taggedMph = parseMaxSpeedMph(edge.tags.maxspeed);
   const speedKmh =
     taggedMph !== null ? taggedMph * 1.60934 : DEFAULT_SPEED_KMH[edge.highway] ?? 55;
-  const effectiveKmh = speedKmh * twistinessSpeedFactor(edge.twistiness);
+  const effectiveKmh =
+    speedKmh * twistinessSpeedFactor(edge.twistiness, edge.highway);
   const safeKmh = Math.max(effectiveKmh, 5);
   return (edge.lengthMeters / 1000 / safeKmh) * 3600;
 }

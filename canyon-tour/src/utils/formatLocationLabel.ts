@@ -1,6 +1,8 @@
 /**
  * Compact 1–2 line place labels for autocomplete (Nominatim / Photon).
  * Example: "Hooleys, El Cajon, CA" instead of a full postal address dump.
+ * Multi-location POIs keep a street or neighborhood so Google Maps resolves
+ * the correct branch (e.g. "Bird Rock Coffee, La Jolla Blvd, San Diego, CA").
  */
 
 const US_STATE_ABBREV: Record<string, string> = {
@@ -64,6 +66,10 @@ const DROP_EXACT = new Set([
   'us',
 ]);
 
+/** Tokens that look like street names (keep as POI disambiguators). */
+const ROAD_HINT =
+  /\b(blvd|boulevard|ave|avenue|st|street|rd|road|dr|drive|hwy|highway|way|lane|ln|ct|court|cir|circle|pkwy|parkway|ter|terrace|pl|place|trail|trl)\b/i;
+
 export function abbreviateUsState(value: string | undefined | null): string | null {
   if (!value) return null;
   const trimmed = value.trim();
@@ -81,6 +87,7 @@ export interface StructuredPlaceParts {
   village?: string | null;
   hamlet?: string | null;
   suburb?: string | null;
+  neighbourhood?: string | null;
   county?: string | null;
   state?: string | null;
   postcode?: string | null;
@@ -100,6 +107,21 @@ function localityFromParts(parts: StructuredPlaceParts): string | null {
 }
 
 /**
+ * Street or neighborhood used to disambiguate multi-location POIs without
+ * dumping a full postal address.
+ */
+function disambiguatorFromParts(parts: StructuredPlaceParts, city: string | null): string | null {
+  const road = [parts.houseNumber, parts.road].filter(Boolean).join(' ').trim();
+  if (road) return road;
+
+  const neighborhood = (parts.neighbourhood || parts.suburb || '').trim();
+  if (neighborhood && neighborhood.toLowerCase() !== (city || '').toLowerCase()) {
+    return neighborhood;
+  }
+  return null;
+}
+
+/**
  * Build a short label from structured geocoder fields when available.
  */
 export function formatCompactLocationLabel(parts: StructuredPlaceParts): string {
@@ -107,6 +129,19 @@ export function formatCompactLocationLabel(parts: StructuredPlaceParts): string 
   const city = localityFromParts(parts)?.trim() || null;
   const name = parts.name?.trim() || null;
   const road = [parts.houseNumber, parts.road].filter(Boolean).join(' ').trim() || null;
+  const disambiguator = disambiguatorFromParts(parts, city);
+
+  // Named POI with street/neighborhood → keep readable disambiguation so
+  // Google Maps origin/destination resolve the correct branch.
+  if (name && disambiguator && city && state) {
+    return `${name}, ${disambiguator}, ${city}, ${state}`;
+  }
+  if (name && disambiguator && city) {
+    return `${name}, ${disambiguator}, ${city}`;
+  }
+  if (name && disambiguator && state) {
+    return `${name}, ${disambiguator}, ${state}`;
+  }
 
   const primary = name || road;
   if (primary && city && state) return `${primary}, ${city}, ${state}`;
@@ -124,6 +159,8 @@ export function formatCompactLocationLabel(parts: StructuredPlaceParts): string 
 
 /**
  * Shorten a Nominatim-style comma-separated display_name.
+ * For POIs, keep one street or neighborhood token between the name and city
+ * so chain locations stay distinguishable.
  */
 export function shortenDisplayName(displayName: string): string {
   const tokens = displayName
@@ -157,12 +194,28 @@ export function shortenDisplayName(displayName: string): string {
     kept.push(token);
   }
 
-  // Primary name + last remaining token (usually the city after roads/neighborhoods).
   const primary = kept[0];
   const city = kept.length > 1 ? kept[kept.length - 1] : null;
+  const middle = kept.slice(1, -1);
+
+  // Prefer a road-like token; else the last neighborhood before the city
+  // (e.g. "La Jolla" before "San Diego").
+  let disambiguator: string | null = null;
+  for (const token of middle) {
+    if (ROAD_HINT.test(token)) {
+      disambiguator = token;
+      break;
+    }
+  }
+  if (!disambiguator && middle.length > 0) {
+    disambiguator = middle[middle.length - 1];
+  }
 
   const parts: string[] = [];
   if (primary) parts.push(primary);
+  if (disambiguator && disambiguator !== primary && disambiguator !== city) {
+    parts.push(disambiguator);
+  }
   if (city && city !== primary) parts.push(city);
   if (state) parts.push(state);
 

@@ -50,7 +50,9 @@ export function buildNominatimSearchUrl(
   const limit = options.limit ?? 5;
   const params = new URLSearchParams({
     format: 'json',
-    addressdetails: '0',
+    // Structured address fields let POI labels keep street/neighborhood
+    // disambiguation (Bird Rock Coffee → La Jolla Blvd, not downtown SD).
+    addressdetails: '1',
     limit: String(limit),
     countrycodes: 'us',
     q: query,
@@ -88,20 +90,72 @@ function dedupeSuggestions(items: LocationSuggestion[]): LocationSuggestion[] {
   });
 }
 
+interface NominatimAddress {
+  name?: string;
+  amenity?: string;
+  shop?: string;
+  tourism?: string;
+  leisure?: string;
+  office?: string;
+  road?: string;
+  pedestrian?: string;
+  house_number?: string;
+  suburb?: string;
+  neighbourhood?: string;
+  city?: string;
+  town?: string;
+  village?: string;
+  hamlet?: string;
+  county?: string;
+  state?: string;
+  postcode?: string;
+  country?: string;
+}
+
 function mapNominatimResults(results: unknown): LocationSuggestion[] {
   if (!Array.isArray(results)) return [];
   return results
-    .map((r: { display_name?: string; lat?: string; lon?: string }) => {
-      if (!r?.display_name || r.lat == null || r.lon == null) return null;
-      const lat = parseFloat(r.lat);
-      const lon = parseFloat(r.lon);
-      if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
-      return {
-        label: formatCompactLocationLabel({ displayName: r.display_name }),
-        lat,
-        lon,
-      };
-    })
+    .map(
+      (r: {
+        display_name?: string;
+        name?: string;
+        lat?: string;
+        lon?: string;
+        address?: NominatimAddress;
+      }) => {
+        if (!r?.display_name || r.lat == null || r.lon == null) return null;
+        const lat = parseFloat(r.lat);
+        const lon = parseFloat(r.lon);
+        if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+        const addr = r.address || {};
+        const poiName =
+          r.name ||
+          addr.name ||
+          addr.amenity ||
+          addr.shop ||
+          addr.tourism ||
+          addr.leisure ||
+          addr.office ||
+          null;
+        return {
+          label: formatCompactLocationLabel({
+            name: poiName,
+            houseNumber: addr.house_number,
+            road: addr.road || addr.pedestrian,
+            city: addr.city || addr.town || addr.village || addr.hamlet,
+            suburb: addr.suburb,
+            neighbourhood: addr.neighbourhood,
+            county: addr.county,
+            state: addr.state,
+            postcode: addr.postcode,
+            country: addr.country,
+            displayName: r.display_name,
+          }),
+          lat,
+          lon,
+        };
+      }
+    )
     .filter((s): s is LocationSuggestion => s !== null);
 }
 
@@ -112,6 +166,9 @@ interface PhotonFeature {
     street?: string;
     housenumber?: string;
     city?: string;
+    district?: string;
+    locality?: string;
+    suburb?: string;
     state?: string;
     country?: string;
     countrycode?: string;
@@ -137,6 +194,7 @@ function mapPhotonResults(payload: unknown): LocationSuggestion[] {
           houseNumber: props.housenumber,
           road: props.street,
           city: props.city,
+          suburb: props.suburb || props.district || props.locality,
           state: props.state,
           postcode: props.postcode,
           country: props.country,

@@ -908,7 +908,254 @@ describe('pathToWaypoints (destination-spur far-entrance lock)', () => {
     });
     expect(stillLocked).toBe(true);
   });
+
+  test('places a mid-spur coverage pin when spare slots remain on a long twisty spur', () => {
+    // Models Wynola-class destination spurs: far-entrance lock alone is not
+    // enough — Google still skips onto the parallel primary unless a mid-spur
+    // pin forces the scenic final leg (Hooleys Opt 2 left Wynola unpinned).
+    const osm = buildLongSpurWithParallelPrimary();
+    const graph = buildRoadGraph(osm);
+    const profile = CORE_SCENIC_PROFILE;
+    const startNode = graph.nodes.get(1)!;
+    const endNode = graph.nodes.get(8)!;
+
+    const spur = findDestinationScenicSpur(graph, endNode);
+    expect(spur).not.toBeNull();
+    expect(spur!.totalLengthMeters).toBeGreaterThan(5000);
+
+    const path = findScenicPathWithCorridorCompletion(
+      graph,
+      startNode.id,
+      endNode.id,
+      profile,
+      spur
+    )!;
+    expect(path.nodeIds).toContain(spur!.entranceNodeId);
+
+    const waypoints = pathToWaypoints(path, profile, graph, spur);
+    expect(waypoints.length).toBeGreaterThan(0);
+    expect(waypoints.length).toBeLessThanOrEqual(9);
+
+    const entrance = graph.nodes.get(spur!.entranceNodeId)!;
+    const spurPins = waypoints.filter(wp => wp.location === 'Long Canyon Spur');
+    // Far-entrance may sit on Through Highway; mid-spur must land on the spur.
+    expect(spurPins.length + waypoints.filter(wp => wp.location === 'Through Highway').length).toBeGreaterThanOrEqual(1);
+
+    const midSpurPin = waypoints.find(wp => {
+      if (wp.location !== 'Long Canyon Spur') return false;
+      const dEnt = calculateDistance(wp.coordinates!, entrance);
+      const dEnd = calculateDistance(wp.coordinates!, endNode);
+      // Beyond early entrance third, closer to mid than to either tip.
+      return dEnt > spur!.totalLengthMeters * 0.25 && dEnd > spur!.totalLengthMeters * 0.15;
+    });
+    expect(midSpurPin).toBeDefined();
+  });
 });
+
+describe('pathToWaypoints (twisty gap coverage + same-run spacing)', () => {
+  test('fills ~25 km twisty unpinned gaps even when local fastest agrees', () => {
+    // Regression: Couser / Mulholland / West-Potrero holes were 21–41 km
+    // between pins — the old 45 km large-gap threshold left them bare.
+    const osm = buildTwoCanyonsWithMidTwistyGap();
+    const graph = buildRoadGraph(osm);
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
+    expect(path.totalLengthMeters).toBeGreaterThan(50000);
+    expect(path.edges.some(e => e.tags.name === 'Mid Twist Gap')).toBe(true);
+
+    // No arterial alternate on Mid Twist Gap → local fastest may agree; large
+    // gap coverage must still place a pin on the ~28 km mid stretch.
+    const waypoints = pathToWaypoints(path, CORE_SCENIC_PROFILE, graph);
+    expect(waypoints.length).toBeGreaterThan(0);
+    expect(waypoints.length).toBeLessThanOrEqual(9);
+    expect(waypoints.some(wp => wp.location === 'Mid Twist Gap')).toBe(true);
+  });
+
+  test('long canyon keeps 2+ well-spaced pins instead of a tight stack', () => {
+    // Lyons Valley needs 2–3 pins, but not two stacked ~2.4 km apart.
+    // Densify vs canyon-lock on the same high-twist run must stay ≥ ~9 km.
+    const osm = buildLongTwistySingleCanyon();
+    const graph = buildRoadGraph(osm);
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
+    expect(path.totalLengthMeters).toBeGreaterThan(20000);
+
+    const waypoints = pathToWaypoints(path, CORE_SCENIC_PROFILE, graph);
+    expect(waypoints.length).toBeGreaterThanOrEqual(2);
+    expect(waypoints.every(wp => wp.location === 'Lone Canyon')).toBe(true);
+
+    const sorted = [...waypoints].sort(
+      (a, b) => a.coordinates!.lon - b.coordinates!.lon
+    );
+    for (let i = 0; i < sorted.length - 1; i++) {
+      const gap = calculateDistance(sorted[i].coordinates!, sorted[i + 1].coordinates!);
+      // Same-run densify must not stack ~2.4 km from a canyon lock.
+      expect(gap).toBeGreaterThan(5000);
+    }
+  });
+});
+
+/**
+ * Long twisty destination spur (~9+ km) with a parallel primary from the
+ * entrance to the destination — models Wynola vs CA-78/Banner Rd skip.
+ */
+function buildLongSpurWithParallelPrimary(): { elements: any[] } {
+  const elements: any[] = [];
+  const addNode = (id: number, lat: number, lon: number) => {
+    elements.push({ type: 'node', id, lat, lon });
+  };
+
+  addNode(1, 32.70, -117.12); // start
+  addNode(5, 32.76, -116.90); // east spur entrance
+  addNode(8, 32.76, -117.02); // spur west tip = end (~11 km)
+
+  const primaryNodes = [1];
+  for (let i = 1; i <= 12; i++) {
+    const id = 10 + i;
+    addNode(id, 32.70 + (0.06 * i) / 12, -117.12 + (0.22 * i) / 12);
+    primaryNodes.push(id);
+  }
+  primaryNodes.push(5);
+  elements.push({
+    type: 'way',
+    id: 100,
+    nodes: primaryNodes,
+    tags: {
+      highway: 'primary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '55 mph',
+      name: 'Through Highway',
+    },
+  });
+
+  // Twisty spur entrance → end.
+  const spurNodes = [5];
+  for (let i = 1; i <= 14; i++) {
+    const id = 100 + i;
+    addNode(id, 32.76 + (i % 2 === 1 ? 0.014 : 0), -116.90 - (0.12 * i) / 14);
+    spurNodes.push(id);
+  }
+  spurNodes.push(8);
+  elements.push({
+    type: 'way',
+    id: 200,
+    nodes: spurNodes,
+    tags: {
+      highway: 'tertiary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '35 mph',
+      name: 'Long Canyon Spur',
+    },
+  });
+
+  // Parallel primary from entrance to end (faster skip).
+  const skipNodes = [5];
+  for (let i = 1; i <= 8; i++) {
+    const id = 300 + i;
+    addNode(id, 32.755, -116.90 - (0.12 * i) / 9);
+    skipNodes.push(id);
+  }
+  skipNodes.push(8);
+  elements.push({
+    type: 'way',
+    id: 300,
+    nodes: skipNodes,
+    tags: {
+      highway: 'primary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '55 mph',
+      name: 'Parallel Skip',
+    },
+  });
+
+  return { elements };
+}
+
+/**
+ * West canyon (~12 km) + mid high-twist gap (~28 km) + east canyon (~12 km).
+ * No arterial parallel on the mid gap so local fastest often agrees — large
+ * gap coverage must still pin the mid stretch under the ~23 km threshold.
+ */
+function buildTwoCanyonsWithMidTwistyGap(): { elements: any[] } {
+  const elements: any[] = [];
+  const addNode = (id: number, lat: number, lon: number) => {
+    elements.push({ type: 'node', id, lat, lon });
+  };
+
+  const westLon = -117.4;
+  const midWest = -117.28; // ~12 km
+  const midEast = -117.0; // ~28 km mid gap
+  const eastLon = -116.88; // ~12 km
+  const baseLat = 32.75;
+
+  addNode(NODE_A_ID, baseLat, westLon);
+  addNode(7001, baseLat, midWest);
+  addNode(7002, baseLat, midEast);
+  addNode(NODE_B_ID, baseLat, eastLon);
+
+  const westIds = [NODE_A_ID];
+  for (let i = 1; i < 10; i++) {
+    const id = 7100 + i;
+    addNode(id, baseLat + (i % 2 === 1 ? 0.012 : 0), westLon + (midWest - westLon) * (i / 10));
+    westIds.push(id);
+  }
+  westIds.push(7001);
+  elements.push({
+    type: 'way',
+    id: 7100,
+    nodes: westIds,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '40 mph',
+      name: 'West Short Canyon',
+    },
+  });
+
+  const midIds = [7001];
+  for (let i = 1; i < 24; i++) {
+    const id = 7200 + i;
+    addNode(id, baseLat + (i % 2 === 1 ? 0.015 : 0), midWest + (midEast - midWest) * (i / 24));
+    midIds.push(id);
+  }
+  midIds.push(7002);
+  elements.push({
+    type: 'way',
+    id: 7200,
+    nodes: midIds,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '40 mph',
+      name: 'Mid Twist Gap',
+    },
+  });
+
+  const eastIds = [7002];
+  for (let i = 1; i < 10; i++) {
+    const id = 7300 + i;
+    addNode(id, baseLat + (i % 2 === 1 ? 0.012 : 0), midEast + (eastLon - midEast) * (i / 10));
+    eastIds.push(id);
+  }
+  eastIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 7300,
+    nodes: eastIds,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '40 mph',
+      name: 'East Short Canyon',
+    },
+  });
+
+  return { elements };
+}
 
 /**
  * Destination spur with a near-side cross-cut. Geometry stays within the

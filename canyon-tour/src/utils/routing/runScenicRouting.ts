@@ -4,6 +4,11 @@ import {
   ScenicRoutingOptions,
   ScenicRoutingProgressStage,
 } from './graphRouteGenerator';
+import {
+  generateDiscoveredDriveOptions,
+  type DriveDiscoveryOptions,
+  type DiscoveryProgressStage,
+} from './driveDiscovery';
 import { getDirections } from '../../services/googleMapsService';
 import { analyzeRouteForOutAndBack, calculateRouteContinuity } from './routeAnalysis';
 import type {
@@ -39,7 +44,30 @@ export async function runScenicRouting(
   }
 
   const workerOptions = await runInWorker(osmData, start, end, dirOpts, onProgress);
-  return enrichWithDirections(workerOptions, start, end, dirOpts);
+  return enrichWithDirections(workerOptions, dirOpts);
+}
+
+/**
+ * Meetup-only drive discovery (blank Destination): regional graph → canyon
+ * corridors → breakfast finish or scenic loop. Runs in the routing worker
+ * when available.
+ */
+export async function runDriveDiscovery(
+  osmData: { elements: any[] },
+  start: Coordinates,
+  options: DriveDiscoveryOptions = {}
+): Promise<RouteOption[]> {
+  const { onProgress, ...discoverOpts } = options;
+
+  if (!workersAvailable()) {
+    return generateDiscoveredDriveOptions(osmData, start, {
+      ...discoverOpts,
+      onProgress,
+    });
+  }
+
+  const workerOptions = await runDiscoverInWorker(osmData, start, discoverOpts, onProgress);
+  return enrichWithDirections(workerOptions, {});
 }
 
 async function runInWorker(
@@ -66,7 +94,7 @@ async function runInWorker(
       if (!msg || msg.requestId !== requestId) return;
 
       if (msg.type === 'progress') {
-        onProgress?.(msg.stage);
+        onProgress?.(msg.stage as ScenicRoutingProgressStage);
         return;
       }
       if (msg.type === 'result') {
@@ -102,10 +130,64 @@ async function runInWorker(
   });
 }
 
+async function runDiscoverInWorker(
+  osmData: { elements: any[] },
+  start: Coordinates,
+  discoverOpts: DriveDiscoveryOptions,
+  onProgress?: (stage: DiscoveryProgressStage) => void
+): Promise<RouteOption[]> {
+  const requestId = nextRequestId++;
+  const worker = new Worker(new URL('./routingWorker.ts', import.meta.url), {
+    type: 'module',
+  });
+
+  return new Promise<RouteOption[]>((resolve, reject) => {
+    const cleanup = () => {
+      worker.onmessage = null;
+      worker.onerror = null;
+      worker.terminate();
+    };
+
+    worker.onmessage = (event: MessageEvent<RoutingWorkerResponse>) => {
+      const msg = event.data;
+      if (!msg || msg.requestId !== requestId) return;
+
+      if (msg.type === 'progress') {
+        onProgress?.(msg.stage as DiscoveryProgressStage);
+        return;
+      }
+      if (msg.type === 'result') {
+        cleanup();
+        resolve(msg.options);
+        return;
+      }
+      if (msg.type === 'error') {
+        cleanup();
+        reject(new Error(msg.message));
+      }
+    };
+
+    worker.onerror = event => {
+      cleanup();
+      reject(event.error ?? new Error(event.message || 'Discovery worker failed'));
+    };
+
+    const request: RoutingWorkerRequest = {
+      type: 'discover',
+      requestId,
+      osmData,
+      start,
+      driveLength: discoverOpts.driveLength,
+      finishMode: discoverOpts.finishMode,
+      avoidRoads: discoverOpts.avoidRoads,
+      originName: discoverOpts.originName,
+    };
+    worker.postMessage(request);
+  });
+}
+
 async function enrichWithDirections(
   options: RouteOption[],
-  start: Coordinates,
-  end: Coordinates,
   dirOpts: { avoidHighways?: boolean; avoidTolls?: boolean }
 ): Promise<RouteOption[]> {
   const hasGoogle =
@@ -117,10 +199,16 @@ async function enrichWithDirections(
 
   const enriched: RouteOption[] = [];
   for (const option of options) {
+    const origin = option.start;
+    const destination = option.end;
+    if (!origin || !destination) {
+      enriched.push(option);
+      continue;
+    }
     const waypointCoords = option.waypoints
       .filter(wp => wp.coordinates)
       .map(wp => wp.coordinates!);
-    const directions = await getDirections(start, end, waypointCoords, {
+    const directions = await getDirections(origin, destination, waypointCoords, {
       ...dirOpts,
       avoidHighways: option.avoidHighways !== false,
     });

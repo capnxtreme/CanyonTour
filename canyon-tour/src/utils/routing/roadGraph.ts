@@ -224,6 +224,56 @@ export function computeComponents(graph: RoadGraph): {
 }
 
 /**
+ * Snap a single meetup point onto the road graph for destination-optional
+ * discovery. Prefers the nearest node in a large connected component so a
+ * coastal café / suburban stub cannot trap Dijkstra on a 10-node island
+ * while the real arterial network sits a few hundred metres away.
+ */
+export function snapToRoutableComponent(
+  graph: RoadGraph,
+  target: Coordinates,
+  options?: {
+    /**
+     * Prefer components at least this large (absolute floor). Also requires
+     * ≥25% of the largest component so tiny synthetic/test graphs still skip
+     * 2-node islands next to the main network.
+     */
+    minComponentSize?: number;
+    /** Max snap distance in meters (default 30 km). */
+    maxSnapMeters?: number;
+  }
+): GraphNode | null {
+  const maxSnap = options?.maxSnapMeters ?? 30_000;
+  const { componentOf, componentSizes } = computeComponents(graph);
+  if (componentSizes.size === 0) return null;
+
+  // Score = log(component size) heavily rewarded, minus snap distance.
+  // A 60k-node arterial network a few hundred metres away always beats an
+  // 11-node residential island under the café — which is the Bird Rock case.
+  let bestNode: GraphNode | null = null;
+  let bestScore = -Infinity;
+
+  graph.adjacency.forEach((entries, nodeId) => {
+    if (entries.length === 0) return;
+    const component = componentOf.get(nodeId);
+    if (component === undefined) return;
+    const size = componentSizes.get(component) ?? 0;
+    const node = graph.nodes.get(nodeId);
+    if (!node) return;
+    const distance = calculateDistance({ lat: node.lat, lon: node.lon }, target);
+    if (distance > maxSnap) return;
+
+    const score = Math.log10(size + 1) * 2500 - distance;
+    if (score > bestScore) {
+      bestScore = score;
+      bestNode = node;
+    }
+  });
+
+  return bestNode;
+}
+
+/**
  * Snaps start and end to nodes that are guaranteed to lie in the SAME
  * connected component, choosing the component that minimizes the combined
  * snap distance. This prevents an endpoint from latching onto a tiny

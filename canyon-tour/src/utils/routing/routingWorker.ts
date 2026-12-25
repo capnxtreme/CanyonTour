@@ -1,13 +1,20 @@
 /// <reference lib="webworker" />
 /**
- * Vite module worker: runs graph build + scenic option generation off the UI
- * thread. Google Directions stay on the main thread (window.google).
+ * Vite module worker: runs graph build + scenic option generation (and
+ * meetup-only drive discovery) off the UI thread. Google Directions stay on
+ * the main thread (window.google).
  */
 import { generateScenicRouteOptions } from './graphRouteGenerator';
+import {
+  generateDiscoveredDriveOptions,
+  type DriveLengthPreset,
+  type DiscoveryFinishMode,
+  type DiscoveryProgressStage,
+} from './driveDiscovery';
 import type { Coordinates, RouteOption } from '../../types';
 import type { ScenicRoutingProgressStage, ViaLocation } from './graphRouteGenerator';
 
-export type RoutingWorkerRequest = {
+export type RoutingWorkerGenerateRequest = {
   type: 'generate';
   requestId: number;
   osmData: { elements: unknown[] };
@@ -21,10 +28,23 @@ export type RoutingWorkerRequest = {
   destinationName?: string;
 };
 
+export type RoutingWorkerDiscoverRequest = {
+  type: 'discover';
+  requestId: number;
+  osmData: { elements: unknown[] };
+  start: Coordinates;
+  driveLength?: DriveLengthPreset;
+  finishMode?: DiscoveryFinishMode;
+  avoidRoads?: string[];
+  originName?: string;
+};
+
+export type RoutingWorkerRequest = RoutingWorkerGenerateRequest | RoutingWorkerDiscoverRequest;
+
 export type RoutingWorkerProgress = {
   type: 'progress';
   requestId: number;
-  stage: ScenicRoutingProgressStage;
+  stage: ScenicRoutingProgressStage | DiscoveryProgressStage;
 };
 
 export type RoutingWorkerResult = {
@@ -48,7 +68,45 @@ const ctx: DedicatedWorkerGlobalScope = self as unknown as DedicatedWorkerGlobal
 
 ctx.onmessage = async (event: MessageEvent<RoutingWorkerRequest>) => {
   const msg = event.data;
-  if (!msg || msg.type !== 'generate') return;
+  if (!msg) return;
+
+  if (msg.type === 'discover') {
+    const {
+      requestId,
+      osmData,
+      start,
+      driveLength,
+      finishMode,
+      avoidRoads,
+      originName,
+    } = msg;
+
+    try {
+      const options = await generateDiscoveredDriveOptions(
+        osmData as { elements: any[] },
+        start,
+        {
+          driveLength,
+          finishMode,
+          avoidRoads,
+          originName,
+          onProgress: stage => {
+            const progress: RoutingWorkerProgress = { type: 'progress', requestId, stage };
+            ctx.postMessage(progress);
+          },
+        }
+      );
+      const result: RoutingWorkerResult = { type: 'result', requestId, options };
+      ctx.postMessage(result);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const err: RoutingWorkerError = { type: 'error', requestId, message };
+      ctx.postMessage(err);
+    }
+    return;
+  }
+
+  if (msg.type !== 'generate') return;
 
   const {
     requestId,

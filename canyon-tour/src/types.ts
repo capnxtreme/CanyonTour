@@ -74,6 +74,9 @@ export interface Coordinates {
     googleMapsUrl: string;
   }
 
+  /** How a meetup-only discovery option finishes (display + share URLs). */
+  export type DiscoveryFinishKind = 'breakfast' | 'overlook' | 'scenic_loop' | 'user';
+
   export interface RouteOption {
     name: string;
     waypoints: SuggestedWaypoint[];
@@ -109,4 +112,14 @@ export interface Coordinates {
      * Short / clean routes leave this undefined — UI stays a single link.
      */
     googleMapsLegs?: RouteLegLink[];
+    /**
+     * Readable destination for share URLs / GPX when discovery invents the
+     * finish (café name + town, overlook label, or loop meetup). Falls back
+     * to the form's End field when omitted.
+     */
+    destinationName?: string;
+    /** Compact card badge, e.g. `☕ Farmhouse 78 · Santa Ysabel`. */
+    destinationBadge?: string;
+    /** Meetup-only discovery finish kind (omit for classic Start→End). */
+    finishKind?: DiscoveryFinishKind;
   } 

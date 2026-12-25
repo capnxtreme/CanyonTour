@@ -1,4 +1,9 @@
-import { buildRoadGraph, findNearestNode, snapEndpointsToSharedComponent } from './roadGraph';
+import {
+  buildRoadGraph,
+  findNearestNode,
+  snapEndpointsToSharedComponent,
+  snapToRoutableComponent,
+} from './roadGraph';
 import { findBestPath, CORE_SCENIC_PROFILE } from './graphRouter';
 import lyonsValleyFixture from '../../services/osm/__fixtures__/lyons_valley.json';
 import { buildSyntheticNetwork, NODE_A_ID, NODE_B_ID } from '../../testUtils/syntheticOsm';
@@ -187,6 +192,55 @@ describe('findBestPath (synthetic network)', () => {
     const path = findBestPath(graphWithIsland, snapped!.startNode.id, snapped!.endNode.id, CORE_SCENIC_PROFILE);
     expect(path).not.toBeNull();
     expect(path!.totalLengthMeters).toBeGreaterThan(1000);
+  });
+
+  test('snapToRoutableComponent prefers a large arterial component over a café stub island', () => {
+    // Main corridor: many junction nodes (large component). Island: 2-node stub
+    // sitting on the meetup coordinates (Bird Rock–class coastal trap).
+    const elements: any[] = [];
+    const addNode = (id: number, lat: number, lon: number) => {
+      elements.push({ type: 'node', id, lat, lon });
+    };
+    addNode(1, 32.7, -116.9);
+    const mainNodes = [1];
+    for (let i = 1; i <= 20; i++) {
+      const id = 100 + i;
+      addNode(id, 32.7 + i * 0.001, -116.9 + i * 0.01);
+      mainNodes.push(id);
+      // Cross street so interior nodes become junctions (component size grows).
+      if (i % 2 === 0) {
+        const spur = 500 + i;
+        addNode(spur, 32.7 + i * 0.001 + 0.002, -116.9 + i * 0.01);
+        elements.push({
+          type: 'way',
+          id: 2000 + i,
+          nodes: [id, spur],
+          tags: { highway: 'tertiary', lanes: '2', surface: 'asphalt' },
+        });
+      }
+    }
+    elements.push({
+      type: 'way',
+      id: 1000,
+      nodes: mainNodes,
+      tags: { highway: 'secondary', lanes: '2', surface: 'asphalt', name: 'Main Canyon' },
+    });
+    addNode(950, 32.70001, -116.90001);
+    addNode(951, 32.7004, -116.9004);
+    elements.push({
+      type: 'way',
+      id: 4000,
+      nodes: [950, 951],
+      tags: { highway: 'residential', lanes: '2', surface: 'asphalt' },
+    });
+
+    const graph = buildRoadGraph({ elements });
+    const naive = findNearestNode(graph, { lat: 32.70001, lon: -116.90001 });
+    expect([950, 951]).toContain(naive!.id);
+
+    const discoverySnap = snapToRoutableComponent(graph, { lat: 32.70001, lon: -116.90001 });
+    expect(discoverySnap).not.toBeNull();
+    expect([950, 951]).not.toContain(discoverySnap!.id);
   });
 
   test('returns null for disconnected nodes', () => {

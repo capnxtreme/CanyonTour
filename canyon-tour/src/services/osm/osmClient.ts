@@ -15,6 +15,7 @@ import {
   readOsmCorridorCache,
   readOsmLocalCache,
   readOsmTiles,
+  tilesCoveringBBox,
   tilesCoveringRing,
   writeOsmCorridorCacheWithBBox,
   writeOsmLocalCache,
@@ -98,6 +99,32 @@ function arterialBBoxClause(bbox: {
   return `way["highway"~"${ARTERIAL_HIGHWAY_REGEX}"]
      ${pavedFilters}
      (${bbox.south},${bbox.west},${bbox.north},${bbox.east});`;
+}
+
+function arterialAroundClause(center: Coordinates, radiusMeters: number): string {
+  return `way["highway"~"${ARTERIAL_HIGHWAY_REGEX}"]
+     ${pavedFilters}
+     (around:${Math.round(radiusMeters)},${center.lat},${center.lon});`;
+}
+
+/**
+ * Lean regional Overpass query for meetup-only discovery cold starts:
+ * arterials within `radiusKm` of Start + local residential/unclassified near
+ * Start. Same highway filter as corridor routing (no wide unclassified bloat).
+ */
+export function buildDiscoveryAroundOverpassQuery(
+  center: Coordinates,
+  radiusKm: number
+): string {
+  const radiusMeters = Math.max(1_000, Math.round(radiusKm * 1000));
+  return `[out:json][timeout:${SERVER_TIMEOUT_SECONDS}];
+(
+  ${arterialAroundClause(center, radiusMeters)}
+  ${localAroundClause(center)}
+);
+out body;
+>;
+out skel qt;`;
 }
 
 /**
@@ -381,7 +408,152 @@ export async function executeHedgedOverpassQuery(
   });
 }
 
+/** Axis-aligned bbox around a meetup point for regional discovery fetch. */
+export function bboxAroundPoint(
+  center: Coordinates,
+  radiusKm: number
+): { south: number; west: number; north: number; east: number } {
+  const latDelta = radiusKm / 111.32;
+  const lonDelta = radiusKm / (111.32 * Math.max(0.2, Math.cos((center.lat * Math.PI) / 180)));
+  return {
+    south: center.lat - latDelta,
+    west: center.lon - lonDelta,
+    north: center.lat + latDelta,
+    east: center.lon + lonDelta,
+  };
+}
+
+export function aroundCacheKey(center: Coordinates, radiusKm: number): string {
+  return `around:${center.lat.toFixed(3)},${center.lon.toFixed(3)},r${Math.round(radiusKm)}`;
+}
+
 class OsmClient {
+  /**
+   * Regional arterial fetch around a meetup point for destination-optional
+   * drive discovery. Reuses the same 0.5° IndexedDB tile cache as corridor
+   * routing (complete bbox tiles only) plus a local residential/unclassified
+   * buffer at Start — no wide unclassified bloat.
+   */
+  async fetchRoadDataAround(
+    center: Coordinates,
+    radiusKm: number
+  ): Promise<OsmData | null> {
+    if (!(radiusKm > 0) || !Number.isFinite(radiusKm)) {
+      console.log('  - ❌ Invalid discovery radius. Aborting.');
+      return null;
+    }
+
+    const key = aroundCacheKey(center, radiusKm);
+    const memHit = roadDataCache.get(key);
+    if (memHit) {
+      console.log(
+        `  - ✅ Discovery memory cache hit (${memHit.data.elements?.length || 0} elements, ` +
+          `age ${Math.round((Date.now() - memHit.fetchedAt) / 1000)}s).`
+      );
+      return memHit.data;
+    }
+
+    const bbox = bboxAroundPoint(center, radiusKm);
+    const tileKeys = tilesCoveringBBox(bbox.south, bbox.west, bbox.north, bbox.east);
+    const { hits: tileHits, missing: missingTileKeys } = await readOsmTiles(tileKeys);
+    const cachedLocal = await readOsmLocalCache(center);
+    const needLocal = !cachedLocal;
+
+    if (missingTileKeys.length === 0 && !needLocal) {
+      const mergedElements = mergeOsmElements(
+        ...[...tileHits.values()].map(t => t.elements),
+        cachedLocal?.elements
+      );
+      if (mergedElements.length > 0) {
+        console.log(
+          `  - ✅ Discovery tile cache hit (${tileKeys.length} tiles, ` +
+            `${mergedElements.length} elements, 0 network).`
+        );
+        const data: OsmData = { elements: mergedElements };
+        rememberMemoryCache(key, data);
+        return data;
+      }
+    }
+
+    const coldStart = tileHits.size === 0 && missingTileKeys.length === tileKeys.length;
+
+    console.log(
+      `  - Discovery radius ${radiusKm.toFixed(0)} km; ` +
+        `tiles=${tileKeys.length} cached=${tileHits.size} missing=${missingTileKeys.length}` +
+        `${coldStart ? ' (cold around:)' : ''}`
+    );
+
+    let fetched: OsmData | null = null;
+    if (coldStart) {
+      // Prefer a single around: arterial query on true cold starts — much
+      // leaner than unioning every 0.5° tile AABB (coastal circles otherwise
+      // pull million-element payloads). Partition into tiles afterward so
+      // nearby Start→End searches still reuse the cache.
+      const aroundQuery = buildDiscoveryAroundOverpassQuery(center, radiusKm);
+      console.log('  - Executing discovery Overpass query (around: arterials + start locals)...');
+      fetched = await executeHedgedOverpassQuery(aroundQuery);
+    } else {
+      const partialQuery = buildPartialOverpassQuery({
+        missingTileKeys,
+        fetchLocalStart: needLocal,
+        fetchLocalEnd: false,
+        startCoords: center,
+        endCoords: center,
+      });
+      if (partialQuery) {
+        console.log(
+          `  - Executing discovery Overpass query ` +
+            `(${missingTileKeys.length} missing tiles` +
+            `${needLocal ? ' + start locals' : ''})...`
+        );
+        fetched = await executeHedgedOverpassQuery(partialQuery);
+      }
+    }
+
+    if (isValidOsmPayload(fetched)) {
+      const tilesToWrite = coldStart ? tileKeys : missingTileKeys;
+      if (tilesToWrite.length > 0) {
+        const partitioned = partitionArterialsIntoTiles(fetched.elements, tilesToWrite);
+        // around: fills are incomplete relative to each tile AABB; bbox
+        // backfills are complete and safe to reuse across corridors.
+        await writeOsmTiles(partitioned, Date.now(), !coldStart);
+      }
+      if (coldStart || needLocal) {
+        const locals = extractLocalElements(fetched.elements);
+        if (locals.elements.length > 0) {
+          await writeOsmLocalCache(center, locals);
+        }
+      }
+    } else if (tileHits.size === 0) {
+      return null;
+    }
+
+    const tilesForPartition = coldStart ? tileKeys : missingTileKeys;
+    const partitionedFresh =
+      isValidOsmPayload(fetched) && tilesForPartition.length > 0
+        ? partitionArterialsIntoTiles(fetched.elements, tilesForPartition)
+        : new Map<string, OsmCacheData>();
+
+    const freshLocals =
+      isValidOsmPayload(fetched) && (coldStart || needLocal)
+        ? extractLocalElements(fetched.elements)
+        : { elements: [] as any[] };
+
+    const mergedElements = mergeOsmElements(
+      ...[...tileHits.values()].map(t => t.elements),
+      ...[...partitionedFresh.values()].map(t => t.elements),
+      cachedLocal?.elements,
+      freshLocals.elements,
+      isValidOsmPayload(fetched) ? fetched.elements : null
+    );
+
+    if (mergedElements.length === 0) return null;
+
+    const data: OsmData = { elements: mergedElements };
+    rememberMemoryCache(key, data);
+    return data;
+  }
+
   async fetchRoadData(startCoords: Coordinates, endCoords: Coordinates): Promise<OsmData | null> {
     let corridor: CorridorPolygon;
     try {

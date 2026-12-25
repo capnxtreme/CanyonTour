@@ -22,9 +22,15 @@ interface RouteOptionsPanelProps {
   startName?: string;
   /** Readable end name for GPX filenames. */
   endName?: string;
+  /**
+   * Meetup-only discovery: how many additional distinct drives are available
+   * beyond the currently visible batch (Show 3 more).
+   */
+  discoveryRemaining?: number;
   onSelectRoute: (index: number) => void;
   onAvoidRoad?: (road: string) => void;
   onRecalculateLive?: () => void;
+  onShowMoreDiscovery?: () => void;
 }
 
 const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
@@ -38,9 +44,11 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
   debugReplayBanner = null,
   startName,
   endName,
+  discoveryRemaining = 0,
   onSelectRoute,
   onAvoidRoad,
   onRecalculateLive,
+  onShowMoreDiscovery,
 }) => {
   const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
   const [copiedDebugIndex, setCopiedDebugIndex] = useState<number | null>(null);
@@ -89,7 +97,7 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
     event.stopPropagation();
     downloadRouteGpx(option, {
       startName,
-      endName,
+      endName: option.destinationName || endName,
       optionIndex: index + 1,
     });
   };
@@ -153,12 +161,16 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
                   }
                 }}
               >
+                {option.destinationBadge && (
+                  <div className="destination-badge">{option.destinationBadge}</div>
+                )}
                 <div className="font-semibold text-base text-slate-900">{option.name}</div>
                 <div className="mt-0.5 text-sm text-slate-600">
                   {formatRouteStats({
                     waypointCount: option.waypoints.length,
                     distanceKm: option.distance,
                     durationMinutes: option.duration,
+                    twistiness: option.totalTwistiness,
                   })}
                 </div>
                 {option.description && (
@@ -344,6 +356,16 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
               </div>
             );
           })}
+
+          {discoveryRemaining > 0 && onShowMoreDiscovery && (
+            <button
+              type="button"
+              className="show-more-discovery"
+              onClick={onShowMoreDiscovery}
+            >
+              Show 3 more
+            </button>
+          )}
         </div>
       )}
     </div>

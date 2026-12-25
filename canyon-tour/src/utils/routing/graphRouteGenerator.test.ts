@@ -9,6 +9,8 @@ import {
   selectCorridorDiversePaths,
   summarizeProminentRoads,
   passesScenicQualityBar,
+  optimizePinAllocation,
+  pathToPolyline,
 } from './graphRouteGenerator';
 import { buildRoadGraph, GraphEdge } from './roadGraph';
 import {
@@ -952,6 +954,125 @@ describe('pathToWaypoints (destination-spur far-entrance lock)', () => {
   });
 });
 
+describe('pathToWaypoints (global pin reallocation)', () => {
+  test('at 9/9 pins, swaps a weak pin to cover a 25–40 km skipped canyon stretch', () => {
+    // Models Bird Rock Opt 3 / Malibu Opt 2: divergence + unique fill the
+    // budget while OSM already sees a multi-dozen-km skip; reallocation must
+    // evict a weak pin (including unique-corridor) for the mid-skip hole.
+    const osm = buildFullBudgetSkippedCanyonNetwork();
+    const graph = buildRoadGraph(osm);
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
+    expect(path.edges.some(e => e.tags.name === 'Big Skip Canyon')).toBe(true);
+
+    const priorPath = {
+      ...path,
+      edges: path.edges.filter(
+        e => e.tags.name === 'Early Peel A' || e.tags.name === 'Early Peel B'
+      ),
+    };
+    expect(priorPath.edges.length).toBeGreaterThan(0);
+
+    const waypoints = pathToWaypoints(
+      path,
+      CORE_SCENIC_PROFILE,
+      graph,
+      null,
+      [priorPath as typeof path]
+    );
+    expect(waypoints.length).toBeGreaterThan(0);
+    expect(waypoints.length).toBeLessThanOrEqual(9);
+    // The skipped mid canyon must receive at least one pin after reallocation.
+    expect(waypoints.some(wp => wp.location === 'Big Skip Canyon')).toBe(true);
+  });
+
+  test('covers a ~40 km unpinned twisty gap even when findFastestPath agrees', () => {
+    // Models Malibu Opt 1 West Potrero: local fastest agrees across a long
+    // twisty corridor, but Google still peels — reallocation must use a spare
+    // slot or swap for that twisty gap.
+    const osm = buildLongTwistyGapNoBypassNetwork();
+    const graph = buildRoadGraph(osm);
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
+    expect(path.totalLengthMeters).toBeGreaterThan(50000);
+
+    const fastest = findFastestPath(graph, NODE_A_ID, NODE_B_ID, {
+      avoidHighways: true,
+    })!;
+    // No arterial alternate → local travel-time agrees with scenic.
+    expect(fastest.edges.map(e => e.id)).toEqual(path.edges.map(e => e.id));
+
+    const waypoints = pathToWaypoints(path, CORE_SCENIC_PROFILE, graph);
+    expect(waypoints.length).toBeGreaterThan(0);
+    expect(waypoints.length).toBeLessThanOrEqual(9);
+    expect(waypoints.some(wp => wp.location === 'Long Twisty Gap')).toBe(true);
+
+    // At least one pin lands in the mid third of the long twisty stretch.
+    const midPins = waypoints.filter(wp => {
+      if (wp.location !== 'Long Twisty Gap') return false;
+      // Corridor runs ~−117.35 → −116.95; mid third ≈ −117.22 … −117.08
+      return wp.coordinates!.lon > -117.25 && wp.coordinates!.lon < -117.05;
+    });
+    expect(midPins.length).toBeGreaterThanOrEqual(1);
+  });
+
+  test('optimizePinAllocation converges without oscillating at full budget', () => {
+    const osm = buildFullBudgetSkippedCanyonNetwork();
+    const graph = buildRoadGraph(osm);
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
+    const priorPath = {
+      ...path,
+      edges: path.edges.filter(e => e.tags.name === 'Early Peel A'),
+    };
+
+    // Deterministic + hysteretic: identical inputs → identical pin sets.
+    const first = pathToWaypoints(
+      path,
+      CORE_SCENIC_PROFILE,
+      graph,
+      null,
+      [priorPath as typeof path]
+    );
+    const second = pathToWaypoints(
+      path,
+      CORE_SCENIC_PROFILE,
+      graph,
+      null,
+      [priorPath as typeof path]
+    );
+    expect(second.map(wp => `${wp.coordinates!.lat},${wp.coordinates!.lon}`)).toEqual(
+      first.map(wp => `${wp.coordinates!.lat},${wp.coordinates!.lon}`)
+    );
+    expect(first.length).toBeLessThanOrEqual(9);
+    expect(first.some(wp => wp.location === 'Big Skip Canyon')).toBe(true);
+    // Export stays reachable for direct unit calls in future harnesses.
+    expect(typeof optimizePinAllocation).toBe('function');
+    expect(typeof pathToPolyline).toBe('function');
+  });
+
+  test('same-run rebalance refuses to drop a load-bearing pin that opens a large skip', () => {
+    // Two close pins on the same canyon with an arterial peel between their
+    // outer neighbors: dropping either opens a large skip — rebalance must keep
+    // the load-bearing pin (Bird Rock Opt 1 Highland Valley regression).
+    const osm = buildLoadBearingSameRunPairNetwork();
+    const graph = buildRoadGraph(osm);
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
+    expect(path.edges.some(e => e.tags.name === 'Load Bearing Canyon')).toBe(true);
+
+    const waypoints = pathToWaypoints(path, CORE_SCENIC_PROFILE, graph);
+    const canyonPins = waypoints.filter(wp => wp.location === 'Load Bearing Canyon');
+    // Must keep enough canyon pins that the arterial peel stays blocked.
+    expect(canyonPins.length).toBeGreaterThanOrEqual(2);
+
+    // With all canyon pins removed from a copy of the path, avoid=highways
+    // would take the arterial — so retaining ≥2 pins is doing real work.
+    const fastestAvoiding = findFastestPath(graph, NODE_A_ID, NODE_B_ID, {
+      avoidHighways: true,
+    })!;
+    expect(fastestAvoiding.edges.some(e => e.tags.name === 'Arterial Peel')).toBe(
+      true
+    );
+  });
+});
+
 describe('pathToWaypoints (twisty gap coverage + same-run spacing)', () => {
   test('fills ~25 km twisty unpinned gaps even when local fastest agrees', () => {
     // Regression: Couser / Mulholland / West-Potrero holes were 21–41 km
@@ -992,6 +1113,247 @@ describe('pathToWaypoints (twisty gap coverage + same-run spacing)', () => {
     }
   });
 });
+
+/**
+ * Early short peels + ~35 km mid canyon with arterial bypass + far unique
+ * stretch. As an alternative, unique/divergence can fill 9 pins while leaving
+ * the mid skip bare — global reallocation must swap a weak pin onto it.
+ */
+function buildFullBudgetSkippedCanyonNetwork(): { elements: any[] } {
+  const elements: any[] = [];
+  const addNode = (id: number, lat: number, lon: number) => {
+    elements.push({ type: 'node', id, lat, lon });
+  };
+
+  const westLon = -117.5;
+  const afterPeels = -117.35; // ~15 km of early peels
+  const afterSkip = -117.0; // ~35 km Big Skip Canyon
+  const eastLon = -116.7; // ~30 km far unique
+  const baseLat = 32.75;
+
+  addNode(NODE_A_ID, baseLat, westLon);
+  addNode(8001, baseLat, afterPeels);
+  addNode(8002, baseLat, afterSkip);
+  addNode(NODE_B_ID, baseLat, eastLon);
+
+  // Two short early peels (unique prior shares these).
+  const peelA = [NODE_A_ID];
+  for (let i = 1; i < 6; i++) {
+    const id = 8100 + i;
+    addNode(id, baseLat + (i % 2 === 1 ? 0.012 : 0), westLon + (0.07 * i) / 6);
+    peelA.push(id);
+  }
+  const midPeel = 8110;
+  addNode(midPeel, baseLat, westLon + 0.08);
+  peelA.push(midPeel);
+  elements.push({
+    type: 'way',
+    id: 8100,
+    nodes: peelA,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '40 mph',
+      name: 'Early Peel A',
+    },
+  });
+
+  const peelB = [midPeel];
+  for (let i = 1; i < 6; i++) {
+    const id = 8200 + i;
+    addNode(id, baseLat + (i % 2 === 1 ? 0.012 : 0), westLon + 0.08 + (0.07 * i) / 6);
+    peelB.push(id);
+  }
+  peelB.push(8001);
+  elements.push({
+    type: 'way',
+    id: 8200,
+    nodes: peelB,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '40 mph',
+      name: 'Early Peel B',
+    },
+  });
+
+  // ~35 km high-twist canyon with arterial bypass (the starved skip).
+  const skipIds = [8001];
+  for (let i = 1; i < 28; i++) {
+    const id = 8300 + i;
+    addNode(
+      id,
+      baseLat + (i % 2 === 1 ? 0.015 : 0),
+      afterPeels + (afterSkip - afterPeels) * (i / 28)
+    );
+    skipIds.push(id);
+  }
+  skipIds.push(8002);
+  elements.push({
+    type: 'way',
+    id: 8300,
+    nodes: skipIds,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '40 mph',
+      name: 'Big Skip Canyon',
+    },
+  });
+
+  // Far unique corridor.
+  const farIds = [8002];
+  for (let i = 1; i < 20; i++) {
+    const id = 8400 + i;
+    addNode(
+      id,
+      baseLat + (i % 2 === 1 ? 0.014 : 0),
+      afterSkip + (eastLon - afterSkip) * (i / 20)
+    );
+    farIds.push(id);
+  }
+  farIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 8400,
+    nodes: farIds,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '40 mph',
+      name: 'Far Unique Canyon',
+    },
+  });
+
+  // Parallel primary arterial (fastest under avoid=highways for peels + skip).
+  const arterialIds = [NODE_A_ID];
+  for (let i = 1; i <= 30; i++) {
+    const id = 8500 + i;
+    addNode(id, baseLat - 0.025, westLon + (eastLon - westLon) * (i / 31));
+    arterialIds.push(id);
+  }
+  arterialIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 8500,
+    nodes: arterialIds,
+    tags: {
+      highway: 'primary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '55 mph',
+      name: 'Arterial Bypass',
+    },
+  });
+
+  return { elements };
+}
+
+/**
+ * ~55 km unbranched high-twist secondary (no arterial) — local fastest agrees,
+ * but a long twisty gap must still get mid-corridor pins via reallocation /
+ * large-gap / canyon locks (West Potrero–class).
+ */
+function buildLongTwistyGapNoBypassNetwork(): { elements: any[] } {
+  const elements: any[] = [];
+  const addNode = (id: number, lat: number, lon: number) => {
+    elements.push({ type: 'node', id, lat, lon });
+  };
+
+  const westLon = -117.35;
+  const eastLon = -116.85; // ~50+ km
+  const baseLat = 32.8;
+
+  addNode(NODE_A_ID, baseLat, westLon);
+  addNode(NODE_B_ID, baseLat, eastLon);
+
+  const ids = [NODE_A_ID];
+  for (let i = 1; i < 40; i++) {
+    const id = 9000 + i;
+    addNode(id, baseLat + (i % 2 === 1 ? 0.016 : 0), westLon + (eastLon - westLon) * (i / 40));
+    ids.push(id);
+  }
+  ids.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 9000,
+    nodes: ids,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '40 mph',
+      name: 'Long Twisty Gap',
+    },
+  });
+
+  return { elements };
+}
+
+/**
+ * Twisty canyon with arterial bypass; canyon locks / divergence place multiple
+ * pins on the canyon. Same-run rebalance must not drop a load-bearing pin that
+ * would reopen the arterial peel (Highland Valley regression).
+ */
+function buildLoadBearingSameRunPairNetwork(): { elements: any[] } {
+  const elements: any[] = [];
+  const addNode = (id: number, lat: number, lon: number) => {
+    elements.push({ type: 'node', id, lat, lon });
+  };
+
+  const westLon = -117.2;
+  const eastLon = -116.85; // ~35 km
+  const baseLat = 32.78;
+
+  addNode(NODE_A_ID, baseLat, westLon);
+  addNode(NODE_B_ID, baseLat, eastLon);
+
+  const canyonIds = [NODE_A_ID];
+  for (let i = 1; i < 28; i++) {
+    const id = 9100 + i;
+    addNode(id, baseLat + (i % 2 === 1 ? 0.015 : 0), westLon + (eastLon - westLon) * (i / 28));
+    canyonIds.push(id);
+  }
+  canyonIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 9100,
+    nodes: canyonIds,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '40 mph',
+      name: 'Load Bearing Canyon',
+    },
+  });
+
+  const arterialIds = [NODE_A_ID];
+  for (let i = 1; i <= 18; i++) {
+    const id = 9200 + i;
+    addNode(id, baseLat - 0.02, westLon + (eastLon - westLon) * (i / 19));
+    arterialIds.push(id);
+  }
+  arterialIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 9200,
+    nodes: arterialIds,
+    tags: {
+      highway: 'primary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '55 mph',
+      name: 'Arterial Peel',
+    },
+  });
+
+  return { elements };
+}
 
 /**
  * Long twisty destination spur (~9+ km) with a parallel primary from the

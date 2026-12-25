@@ -329,9 +329,24 @@ Requirements that drive the graph router and share-URL pins:
    place a coverage pin on the twistiest canyon-class sub-run inside the gap
    even when local fastest already agrees. Spare pins prefer Couser /
    Mulholland / West-Potrero–class holes (~21–41 km) over straight arterials.
+   A unique-corridor pin at the *end* of a long canyon-class run must not
+   blank the whole run (mid-run holes stay eligible ≥~9 km from that pin).
    Long twisty canyons (Lyons Valley–class) keep **2–3 well-spaced** pins;
    non-via pins on the same contiguous high-twist run widen to ≥~9 km apart
-   when other large twisty gaps still exist (never cap same-run pins to 1).
+   when other large twisty gaps still exist (never cap same-run pins to 1),
+   and same-run rebalance **never** drops a pin whose removal would open a
+   skipped scenic stretch ≥~5 km (Highland Valley load-bearing guard).
+6g. **Final global pin reallocation**: after prune, score every consecutive
+   anchor interval by
+   `max(skippedScenicMeters, twistyGapMeters × 0.45)`. While a worst gap
+   remains large (skipped ≥~4 km or twisty gap ≥~18 km), either (a) place a
+   junction-safe pin when spare slots remain (<9), or (b) at 9/9 **swap**
+   the weakest evictable pin (`divergence` / `unique-corridor` / `canyon-lock`
+   — never `force-via` / `far-entrance`) when
+   `bestGap.score > removalCost × 1.35`. Bounded (≤10 iterations) with
+   hysteresis so allocation converges without oscillation. Fixes Couser /
+   Mulholland skips that OSM already detected but rigid pass order starved,
+   and West-Potrero–class 40 km holes where local fastest agreed.
 7. **No retracing / contiguous routes**: Dijkstra never revisits a node within
    a single search. Across concatenated corridor-completion legs, out-and-back
    spurs are stripped using *travelled* direction from `nodeIds` (not stored

@@ -85,9 +85,37 @@ A web application that helps users plan and share scenic canyon drives with frie
    San Diego, CA`) so Google resolves the correct branch; simple places stay
    short (`Hooleys, El Cajon, CA`). Selecting a suggestion closes the list and
    blocks re-search until the user edits the text.
-3. **Sidebar**: stacked Start/End with swap; full-width Find Scenic Routes.
-   No duplicate Generate button, no dead Avoid highways/tolls checkboxes, no
+3. **Sidebar**: stacked Start/End with swap; primary button is
+   **Generate Scenic Routes** when Destination is set, or **Find Canyon
+   Drives** when Destination is blank (meetup-only discovery). No duplicate
+   Generate button, no dead Avoid highways/tolls checkboxes, no
    non-functional Add Custom Waypoint UI.
+3b. **Meetup-only drive discovery (Destination optional)**: leave End blank
+   to discover canyon drives from the meetup spot. Compact discovery bar
+   under the inputs: drive-length pills (`~1 hr` / `~2 hrs` default /
+   `3+ hrs`) and a two-option finish toggle (**Breakfast / Coffee** default
+   vs **Scenic loop**). Algorithm is canyons-first, food-second:
+   - Regional arterial Overpass fetch around Start (radii ~45 / 75 / 110 km)
+     reusing the 0.5° IndexedDB tile cache (same highway filter as corridor
+     routing — no wide unclassified/residential bloat).
+   - Single outbound scenic Dijkstra (`CORE_SCENIC_PROFILE`) scores canyon
+     corridor endpoints in the target distance band by cumulative twistiness,
+     sustained rural canyon mileage, and low freeway share; angular sector
+     diversity (≥40°) + path overlap &lt;0.45 yields up to 6–9 distinct
+     corridors (top 3 shown; **Show 3 more** reveals the next batch without
+     re-fetching Overpass).
+   - Breakfast finish: one batched Overpass POI query around corridor apexes
+     for named `cafe|restaurant|bakery` / `shop=bakery|coffee`, excluding
+     fast food and a general mega-chain blocklist; prefer morning/local cues
+     (`cuisine`, `opening_hours`, `website`, `addr:*`). Snap each corridor
+     to its best nearby spot (or fall back to a scenic overlook label). Route
+     Start → destination through the unified scenic pin / 2-leg / GPX /
+     Copy Debug path.
+   - Scenic loop: Start → canyon apex → different return corridor → Start
+     (soft edge-penalty diversity; zero retraces).
+   - Worker progress: `Scanning canyon corridors…` →
+     `Finding local breakfast spots…` / `Building scenic loops…` →
+     `Locking Google Maps pins…`.
 4. **1-click share on every route card**: Open in Google Maps, Copy Link
    (with Copied! feedback), QR toggle, **GPX** (GPX 1.1 full-resolution
    download), and **Copy Debug** (self-contained `#route=CT1....` replay

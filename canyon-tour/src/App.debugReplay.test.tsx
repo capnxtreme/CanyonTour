@@ -11,11 +11,27 @@ vi.mock('./services/osm', () => ({
   fetchOsmRoadData: vi.fn(() => {
     throw new Error('Overpass must not be called during debug replay');
   }),
+  fetchOsmRoadDataAround: vi.fn(() => {
+    throw new Error('Overpass must not be called during debug replay');
+  }),
 }));
 
 vi.mock('./utils/routingUtils', () => ({
   runScenicRouting: vi.fn(() => {
     throw new Error('Live routing must not run during debug replay');
+  }),
+  runDriveDiscovery: vi.fn(() => {
+    throw new Error('Discovery must not run during debug replay');
+  }),
+  DRIVE_LENGTH_SPECS: {
+    '1hr': { searchRadiusKm: 45 },
+    '2hrs': { searchRadiusKm: 75 },
+    '3plus': { searchRadiusKm: 110 },
+  },
+  DISCOVERY_PAGE_SIZE: 3,
+  revealNextDiscoveryBatch: (all: unknown[], visible: number, page = 3) => ({
+    visible: all.slice(0, Math.min(all.length, visible + page)),
+    remaining: Math.max(0, all.length - Math.min(all.length, visible + page)),
   }),
 }));
 

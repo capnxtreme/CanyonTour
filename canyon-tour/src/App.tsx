@@ -8,8 +8,15 @@ import SharePanel, { WazeSegment } from './components/SharePanel';
 import SavedRoutesPanel from './components/SavedRoutesPanel';
 import { Route, RouteOption, Coordinates } from './types';
 import { geocodeLocation } from './services/googleMapsService';
-import { fetchOsmRoadData } from './services/osm';
-import { runScenicRouting } from './utils/routingUtils';
+import { fetchOsmRoadData, fetchOsmRoadDataAround } from './services/osm';
+import {
+  runScenicRouting,
+  runDriveDiscovery,
+  DRIVE_LENGTH_SPECS,
+  DISCOVERY_PAGE_SIZE,
+  revealNextDiscoveryBatch,
+} from './utils/routingUtils';
+import type { DriveLengthPreset, DiscoveryFinishMode } from './utils/routing/driveDiscovery';
 import { Logger } from './utils/logger';
 import { buildGoogleMapsDirUrl } from './utils/googleMapsUrl';
 import { SavedRoute, getSavedRoutes, saveRoute, deleteSavedRoute, renameSavedRoute } from './utils/savedRoutes';
@@ -64,10 +71,17 @@ function App() {
   const [formCollapsed, setFormCollapsed] = useState(false);
   const [debugReplay, setDebugReplay] = useState<RouteDebugPayloadV1 | null>(null);
   const [debugHashError, setDebugHashError] = useState<string | null>(null);
+  const [driveLength, setDriveLength] = useState<DriveLengthPreset>('2hrs');
+  const [finishMode, setFinishMode] = useState<DiscoveryFinishMode>('breakfast');
+  /** Full discovery result set (≤9); UI pages with Show 3 more. */
+  const [allDiscoveryOptions, setAllDiscoveryOptions] = useState<RouteOption[]>([]);
+  const [discoveryVisibleCount, setDiscoveryVisibleCount] = useState(DISCOVERY_PAGE_SIZE);
   const osmCacheRef = useRef<{
     start: Coordinates;
-    end: Coordinates;
+    end: Coordinates | null;
     data: { elements: unknown[] };
+    mode: 'corridor' | 'discovery';
+    driveLength?: DriveLengthPreset;
   } | null>(null);
   const mapRef = useRef<google.maps.Map | null>(null);
   const directionsRendererRef = useRef<google.maps.DirectionsRenderer | null>(null);
@@ -93,13 +107,18 @@ function App() {
   );
 
   const buildOptionUrl = useCallback((option: RouteOption | null | undefined) => {
-    if (!route.start || !route.end || !option) return '';
+    if (!route.start || !option) return '';
+    const destination =
+      option.destinationName ||
+      route.end ||
+      (option.end ? `${option.end.lat},${option.end.lon}` : '');
+    if (!destination) return '';
     const waypoints = option.waypoints
       .filter(wp => wp.checked && wp.coordinates)
       .map(wp => ({ lat: wp.coordinates!.lat, lon: wp.coordinates!.lon }));
     return buildGoogleMapsDirUrl({
       origin: route.start,
-      destination: route.end,
+      destination,
       waypoints,
       travelmode: 'driving',
       // Per-option: pure / trivial-hop paths keep avoid=highways; substantial freeway legs omit it.
@@ -114,19 +133,22 @@ function App() {
   );
 
   const debugUrls = useMemo(() => {
-    if (!route.start || !route.end || !startCoords || !endCoords) {
+    if (!route.start || !startCoords) {
       return routeOptions.map(() => '');
     }
     return routeOptions.map((option, index) => {
       if (!option.pathGeometry || option.pathGeometry.length < 2) return '';
+      const destinationName = option.destinationName || route.end;
+      const destinationCoords = option.end || endCoords;
+      if (!destinationName || !destinationCoords) return '';
       try {
         const payload = buildRouteDebugPayload({
           option,
           optionIndex: index,
           originName: route.start,
           origin: startCoords,
-          destinationName: route.end,
-          destination: endCoords,
+          destinationName,
+          destination: destinationCoords,
           avoidRoads,
           viaStops: viaStops.map(s => ({
             label: s.label,
@@ -216,6 +238,42 @@ function App() {
     return () => window.removeEventListener('hashchange', consumeHash);
   }, [applyDebugPayload]);
 
+  const applyRouteOptions = useCallback((options: RouteOption[], discovery: boolean) => {
+    if (options.length === 0) {
+      setStatusMessage({
+        type: 'error',
+        text: discovery
+          ? 'No distinct canyon drives found from this meetup spot. Try a longer drive length or a less urban start.'
+          : 'No suitable scenic roads found between these locations. Try locations that are closer together or in a less urban area.',
+      });
+      setAllDiscoveryOptions([]);
+      setDiscoveryVisibleCount(DISCOVERY_PAGE_SIZE);
+      setRouteOptions([]);
+      setSelectedRouteIndex(null);
+      return;
+    }
+
+    if (discovery) {
+      setAllDiscoveryOptions(options);
+      const visibleCount = Math.min(DISCOVERY_PAGE_SIZE, options.length);
+      setDiscoveryVisibleCount(visibleCount);
+      setRouteOptions(options.slice(0, visibleCount));
+      const first = options[0];
+      if (first?.destinationName) {
+        setRoute(prev => ({ ...prev, end: first.destinationName! }));
+      }
+      if (first?.end) {
+        setEndCoords(first.end);
+      }
+    } else {
+      setAllDiscoveryOptions([]);
+      setDiscoveryVisibleCount(DISCOVERY_PAGE_SIZE);
+      setRouteOptions(options);
+    }
+    setSelectedRouteIndex(0);
+    setFormCollapsed(true);
+  }, []);
+
   const runRouting = useCallback(async (
     resolvedStart: Coordinates,
     resolvedEnd: Coordinates,
@@ -245,24 +303,39 @@ function App() {
     );
     if (generation !== searchGenRef.current) return;
     Logger.success(`Generated ${options.length} route options`);
-    if (options.length === 0) {
-      setStatusMessage({
-        type: 'error',
-        text: 'No suitable scenic roads found between these locations. Try locations that are closer together or in a less urban area.',
-      });
-      setRouteOptions([]);
-      setSelectedRouteIndex(null);
-    } else {
-      setRouteOptions(options);
-      setSelectedRouteIndex(0);
-      setFormCollapsed(true);
-    }
-  }, []);
+    applyRouteOptions(options, false);
+  }, [applyRouteOptions]);
+
+  const runDiscovery = useCallback(async (
+    resolvedStart: Coordinates,
+    roadData: { elements: unknown[] },
+    roadsToAvoid: string[],
+    generation: number,
+    lengthPreset: DriveLengthPreset,
+    finish: DiscoveryFinishMode,
+    originName: string
+  ) => {
+    const options = await runDriveDiscovery(roadData as { elements: any[] }, resolvedStart, {
+      driveLength: lengthPreset,
+      finishMode: finish,
+      avoidRoads: roadsToAvoid,
+      originName,
+      onProgress: stage => {
+        if (generation === searchGenRef.current) {
+          setLoadingStatus(stage);
+        }
+      },
+    });
+    if (generation !== searchGenRef.current) return;
+    Logger.success(`Discovered ${options.length} canyon drives`);
+    applyRouteOptions(options, true);
+  }, [applyRouteOptions]);
 
   const handleSearch = async (overrideAvoid?: string[], overrideVias?: ViaLocation[]) => {
-    if (!route.start || !route.end) {
+    if (!route.start.trim()) {
       return;
     }
+    const discoveryMode = !route.end.trim();
     // Block duplicate primary searches; allow avoid/via overrides to preempt.
     const isOverride = overrideAvoid !== undefined || overrideVias !== undefined;
     if (isLoadingSuggestions && !isOverride) {
@@ -279,10 +352,16 @@ function App() {
     setIsLoadingSuggestions(true);
     setLoadingStatus('Geocoding…');
     setRouteOptions([]);
+    setAllDiscoveryOptions([]);
+    setDiscoveryVisibleCount(DISCOVERY_PAGE_SIZE);
     setSelectedRouteIndex(null);
     setSavedShare(null);
     setStatusMessage(null);
-    Logger.info(`Finding scenic routes: "${route.start}" → "${route.end}"`);
+    Logger.info(
+      discoveryMode
+        ? `Discovering canyon drives from "${route.start}" (${driveLength}, ${finishMode})`
+        : `Finding scenic routes: "${route.start}" → "${route.end}"`
+    );
     Logger.time('Route Discovery');
 
     try {
@@ -298,57 +377,110 @@ function App() {
         return;
       }
 
-      if (!resolvedEnd) {
-        resolvedEnd = await geocodeLocation(route.end);
-      }
-      if (!resolvedEnd) {
-        setStatusMessage({ type: 'error', text: `Couldn't find "${route.end}". Try a more specific address or add a city/state.` });
-        return;
+      if (!discoveryMode) {
+        if (!resolvedEnd) {
+          resolvedEnd = await geocodeLocation(route.end);
+        }
+        if (!resolvedEnd) {
+          setStatusMessage({ type: 'error', text: `Couldn't find "${route.end}". Try a more specific address or add a city/state.` });
+          return;
+        }
       }
 
       if (generation !== searchGenRef.current) return;
 
       setStartCoords(resolvedStart);
-      setEndCoords(resolvedEnd);
-
-      // Reuse cached OSM when the corridor endpoints are unchanged (avoid/via re-route).
-      const cached = osmCacheRef.current;
-      const cacheHit =
-        cached &&
-        Math.abs(cached.start.lat - resolvedStart.lat) < 1e-7 &&
-        Math.abs(cached.start.lon - resolvedStart.lon) < 1e-7 &&
-        Math.abs(cached.end.lat - resolvedEnd.lat) < 1e-7 &&
-        Math.abs(cached.end.lon - resolvedEnd.lon) < 1e-7;
-
-      let roadData = cacheHit ? cached!.data : null;
-      if (!roadData) {
-        setLoadingStatus('Fetching road network…');
-        roadData = await fetchOsmRoadData(resolvedStart, resolvedEnd);
-        if (roadData) {
-          osmCacheRef.current = {
-            start: resolvedStart,
-            end: resolvedEnd,
-            data: roadData,
-          };
-        }
-      } else {
-        setLoadingStatus('Re-routing with overrides…');
+      if (resolvedEnd) {
+        setEndCoords(resolvedEnd);
+      } else if (discoveryMode) {
+        setEndCoords(null);
       }
 
-      if (generation !== searchGenRef.current) return;
+      const cached = osmCacheRef.current;
+      let roadData: { elements: unknown[] } | null = null;
 
-      if (!roadData) {
-        setStatusMessage({ type: 'error', text: 'Could not load road data for this area. The OpenStreetMap service may be busy — try again in a minute.' });
+      if (discoveryMode) {
+        const cacheHit =
+          cached &&
+          cached.mode === 'discovery' &&
+          cached.driveLength === driveLength &&
+          Math.abs(cached.start.lat - resolvedStart.lat) < 1e-7 &&
+          Math.abs(cached.start.lon - resolvedStart.lon) < 1e-7;
+        roadData = cacheHit ? cached!.data : null;
+        if (!roadData) {
+          setLoadingStatus('Fetching road network…');
+          const radiusKm = DRIVE_LENGTH_SPECS[driveLength].searchRadiusKm;
+          roadData = await fetchOsmRoadDataAround(resolvedStart, radiusKm);
+          if (roadData) {
+            osmCacheRef.current = {
+              start: resolvedStart,
+              end: null,
+              data: roadData,
+              mode: 'discovery',
+              driveLength,
+            };
+          }
+        } else {
+          setLoadingStatus('Re-routing with overrides…');
+        }
+
+        if (generation !== searchGenRef.current) return;
+
+        if (!roadData) {
+          setStatusMessage({ type: 'error', text: 'Could not load road data for this area. The OpenStreetMap service may be busy — try again in a minute.' });
+        } else {
+          await runDiscovery(
+            resolvedStart,
+            roadData,
+            roadsToAvoid,
+            generation,
+            driveLength,
+            finishMode,
+            route.start
+          );
+        }
       } else {
-        await runRouting(
-          resolvedStart,
-          resolvedEnd,
-          roadData,
-          roadsToAvoid,
-          vias,
-          generation,
-          { originName: route.start, destinationName: route.end }
-        );
+        // Reuse cached OSM when the corridor endpoints are unchanged (avoid/via re-route).
+        const cacheHit =
+          cached &&
+          cached.mode === 'corridor' &&
+          cached.end &&
+          Math.abs(cached.start.lat - resolvedStart.lat) < 1e-7 &&
+          Math.abs(cached.start.lon - resolvedStart.lon) < 1e-7 &&
+          Math.abs(cached.end.lat - resolvedEnd!.lat) < 1e-7 &&
+          Math.abs(cached.end.lon - resolvedEnd!.lon) < 1e-7;
+
+        roadData = cacheHit ? cached!.data : null;
+        if (!roadData) {
+          setLoadingStatus('Fetching road network…');
+          roadData = await fetchOsmRoadData(resolvedStart, resolvedEnd!);
+          if (roadData) {
+            osmCacheRef.current = {
+              start: resolvedStart,
+              end: resolvedEnd!,
+              data: roadData,
+              mode: 'corridor',
+            };
+          }
+        } else {
+          setLoadingStatus('Re-routing with overrides…');
+        }
+
+        if (generation !== searchGenRef.current) return;
+
+        if (!roadData) {
+          setStatusMessage({ type: 'error', text: 'Could not load road data for this area. The OpenStreetMap service may be busy — try again in a minute.' });
+        } else {
+          await runRouting(
+            resolvedStart,
+            resolvedEnd!,
+            roadData,
+            roadsToAvoid,
+            vias,
+            generation,
+            { originName: route.start, destinationName: route.end }
+          );
+        }
       }
     } catch (error) {
       if (generation === searchGenRef.current) {
@@ -380,8 +512,44 @@ function App() {
     [selectedRoute, buildOptionUrl]
   );
   const liveWazeUrl = useMemo(() => {
-    if (!selectedRoute || !route.end) return '';
-    return `https://waze.com/ul?q=${encodeURIComponent(route.end)}&navigate=yes`;
+    if (!selectedRoute) return '';
+    const destination = selectedRoute.destinationName || route.end;
+    if (!destination) return '';
+    return `https://waze.com/ul?q=${encodeURIComponent(destination)}&navigate=yes`;
+  }, [selectedRoute, route.end]);
+
+  const handleSelectRoute = useCallback((index: number) => {
+    setSelectedRouteIndex(index);
+    const option = routeOptions[index];
+    if (!option) return;
+    if (option.destinationName) {
+      setRoute(prev => ({ ...prev, end: option.destinationName! }));
+    }
+    if (option.end) {
+      setEndCoords(option.end);
+    }
+  }, [routeOptions]);
+
+  const handleShowMoreDiscovery = useCallback(() => {
+    const next = revealNextDiscoveryBatch(
+      allDiscoveryOptions,
+      discoveryVisibleCount,
+      DISCOVERY_PAGE_SIZE
+    );
+    setDiscoveryVisibleCount(next.visible.length);
+    setRouteOptions(next.visible);
+  }, [allDiscoveryOptions, discoveryVisibleCount]);
+
+  const discoveryRemaining = Math.max(0, allDiscoveryOptions.length - discoveryVisibleCount);
+
+  const summaryEndLabel = useMemo(() => {
+    if (selectedRoute?.destinationBadge) {
+      return selectedRoute.destinationBadge.replace(/^[^\w]+/, '').trim();
+    }
+    if (selectedRoute?.destinationName) {
+      return shortPlaceLabel(selectedRoute.destinationName);
+    }
+    return shortPlaceLabel(route.end) || 'Discover';
   }, [selectedRoute, route.end]);
 
   const routeUrl = liveRouteUrl || savedShare?.routeUrl || '';
@@ -440,21 +608,25 @@ function App() {
       });
       currentStart = waypoint;
     });
-    segments.push({
-      url: `https://waze.com/ul?q=${encodeURIComponent(route.end)}&navigate=yes`,
-      description: `${currentStart.split(',')[0]} → ${route.end.split(',')[0]}`,
-      segment: segments.length + 1
-    });
+    const endLabel = selectedRoute?.destinationName || route.end;
+    if (endLabel) {
+      segments.push({
+        url: `https://waze.com/ul?q=${encodeURIComponent(endLabel)}&navigate=yes`,
+        description: `${currentStart.split(',')[0]} → ${endLabel.split(',')[0]}`,
+        segment: segments.length + 1
+      });
+    }
     return segments;
   }, [selectedRoute, route.start, route.end]);
 
   const handleSaveRoute = () => {
     if (!routeUrl) return;
     const waypointLocations = selectedRoute?.waypoints.filter(wp => wp.checked).map(wp => wp.location) || [];
+    const endLabel = selectedRoute?.destinationName || route.end || 'Scenic drive';
     const name = selectedRoute
-      ? `${selectedRoute.name}: ${route.start.split(',')[0]} → ${route.end.split(',')[0]}`
-      : `${route.start.split(',')[0]} → ${route.end.split(',')[0]}`;
-    saveRoute({ name, start: route.start, end: route.end, waypointLocations, routeUrl, wazeUrl });
+      ? `${selectedRoute.name}: ${route.start.split(',')[0]} → ${endLabel.split(',')[0]}`
+      : `${route.start.split(',')[0]} → ${endLabel.split(',')[0]}`;
+    saveRoute({ name, start: route.start, end: endLabel, waypointLocations, routeUrl, wazeUrl });
     setSavedRoutes(getSavedRoutes());
     setStatusMessage({ type: 'success', text: `Saved "${name}".` });
   };
@@ -470,19 +642,23 @@ function App() {
     setFormCollapsed(false);
     osmCacheRef.current = null;
     setSavedShare({ routeUrl: saved.routeUrl, wazeUrl: saved.wazeUrl });
-    setStatusMessage({ type: 'info', text: `Loaded "${saved.name}". Scan the QR code or press "Find Scenic Routes" to regenerate options.` });
+    setStatusMessage({ type: 'info', text: `Loaded "${saved.name}". Scan the QR code or press "Generate Scenic Routes" to regenerate options.` });
   };
 
   const handleStartChange = (start: string) => {
     setRoute(prev => ({ ...prev, start }));
     setStartCoords(null);
     osmCacheRef.current = null;
+    setAllDiscoveryOptions([]);
+    setDiscoveryVisibleCount(DISCOVERY_PAGE_SIZE);
   };
 
   const handleEndChange = (end: string) => {
     setRoute(prev => ({ ...prev, end }));
     setEndCoords(null);
     osmCacheRef.current = null;
+    setAllDiscoveryOptions([]);
+    setDiscoveryVisibleCount(DISCOVERY_PAGE_SIZE);
   };
 
   const handleStartSelect = (suggestion: LocationSuggestion) => {
@@ -595,7 +771,7 @@ function App() {
           {showCollapsedSummary ? (
             <div className="route-summary-chip">
               <span className="route-summary-text">
-                {shortPlaceLabel(route.start)} → {shortPlaceLabel(route.end)}
+                {shortPlaceLabel(route.start)} → {summaryEndLabel}
                 {viaStops.length > 0 ? ` · ${viaStops.length} via` : ''}
               </span>
               <button
@@ -616,6 +792,8 @@ function App() {
               viaStops={viaStops}
               showViaForm={showViaForm}
               viaDraft={viaDraft}
+              driveLength={driveLength}
+              finishMode={finishMode}
               onStartChange={handleStartChange}
               onEndChange={handleEndChange}
               onStartSelect={handleStartSelect}
@@ -626,6 +804,8 @@ function App() {
               onViaDraftChange={setViaDraft}
               onViaSelect={handleViaSelect}
               onRemoveVia={handleRemoveVia}
+              onDriveLengthChange={setDriveLength}
+              onFinishModeChange={setFinishMode}
             />
           )}
 
@@ -659,13 +839,17 @@ function App() {
           debugUrls={debugUrls}
           avoidRoads={avoidRoads}
           startName={route.start}
-          endName={route.end}
+          endName={selectedRoute?.destinationName || route.end}
+          discoveryRemaining={discoveryRemaining}
           debugReplayBanner={
             debugReplay ? { sha: debugReplay.sha } : null
           }
-          onSelectRoute={setSelectedRouteIndex}
+          onSelectRoute={handleSelectRoute}
           onAvoidRoad={debugReplay ? undefined : handleAvoidRoad}
           onRecalculateLive={debugReplay ? handleRecalculateLive : undefined}
+          onShowMoreDiscovery={
+            discoveryRemaining > 0 ? handleShowMoreDiscovery : undefined
+          }
         />
 
         <SharePanel

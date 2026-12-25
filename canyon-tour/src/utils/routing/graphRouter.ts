@@ -506,6 +506,130 @@ function reconstructPath(
  * @param edgePenalties optional per-edge multipliers (>1) used to push
  *   alternative routes away from edges already used by earlier routes.
  */
+/**
+ * Path-tree metadata accumulated along the scenic-optimal Dijkstra from a
+ * meetup node. Used by meetup-only drive discovery to score canyon corridor
+ * endpoints without reconstructing every path first.
+ */
+export interface ScenicReachStats {
+  /** Scenic cost from start (same units as findBestPath). */
+  scenicCost: number;
+  /** Physical path length along the scenic-optimal tree (meters). */
+  lengthMeters: number;
+  /** Σ(twistiness × length) along the tree path. */
+  twistinessLength: number;
+  /** Length on motorway / motorway_link (meters). */
+  freewayMeters: number;
+  /**
+   * Length on secondary/tertiary/unclassified with twistiness ≥ 1.5 (meters) —
+   * a name-free proxy for sustained rural canyon mileage.
+   */
+  canyonMeters: number;
+}
+
+export interface ScenicReachTree {
+  previous: Map<number, { nodeId: number; edgeId: string }>;
+  stats: Map<number, ScenicReachStats>;
+}
+
+const CANYON_TWIST_THRESHOLD = 1.5;
+const CANYON_HIGHWAYS = new Set(['secondary', 'tertiary', 'unclassified']);
+
+function edgeIsCanyonClass(edge: GraphEdge): boolean {
+  return CANYON_HIGHWAYS.has(edge.highway) && edge.twistiness >= CANYON_TWIST_THRESHOLD;
+}
+
+function edgeIsFreeway(edge: GraphEdge): boolean {
+  return edge.highway === 'motorway' || edge.highway === 'motorway_link';
+}
+
+/**
+ * Single-source scenic Dijkstra (CORE_SCENIC_PROFILE costs + continuity) that
+ * settles every reachable node — no early exit. Returns predecessor links and
+ * cumulative canyon / freeway / twistiness stats for drive discovery.
+ */
+export function computeScenicReachTree(
+  graph: RoadGraph,
+  startNodeId: number,
+  profile: RouteProfile,
+  options?: {
+    edgePenalties?: Map<string, number>;
+    /** Stop expanding once physical path length exceeds this (meters). */
+    maxLengthMeters?: number;
+  }
+): ScenicReachTree {
+  const edgePenalties = options?.edgePenalties;
+  const maxLengthMeters = options?.maxLengthMeters;
+  const useContinuity = profile.twistinessWeight > 0;
+  const previous = new Map<number, { nodeId: number; edgeId: string }>();
+  const stats = new Map<number, ScenicReachStats>();
+  const settled = new Set<number>();
+  const heap = new MinHeap();
+
+  stats.set(startNodeId, {
+    scenicCost: 0,
+    lengthMeters: 0,
+    twistinessLength: 0,
+    freewayMeters: 0,
+    canyonMeters: 0,
+  });
+  heap.push({ nodeId: startNodeId, cost: 0, continuityToken: null });
+
+  while (heap.size > 0) {
+    const current = heap.pop()!;
+    if (settled.has(current.nodeId)) continue;
+    settled.add(current.nodeId);
+
+    const currentStats = stats.get(current.nodeId)!;
+    if (maxLengthMeters !== undefined && currentStats.lengthMeters > maxLengthMeters) {
+      continue;
+    }
+
+    const neighbors = graph.adjacency.get(current.nodeId) || [];
+    for (const { edgeId, neighbor } of neighbors) {
+      if (settled.has(neighbor)) continue;
+      const edge = graph.edges.get(edgeId)!;
+      const step =
+        edgeCost(edge, profile, edgePenalties) +
+        (useContinuity
+          ? continuitySwitchCost(current.continuityToken ?? null, edge) +
+            junctionDensityPenaltyMeters(graph, edge, neighbor)
+          : 0);
+      const cost = current.cost + step;
+      const existing = stats.get(neighbor);
+      if (cost < (existing?.scenicCost ?? Infinity)) {
+        previous.set(neighbor, { nodeId: current.nodeId, edgeId });
+        stats.set(neighbor, {
+          scenicCost: cost,
+          lengthMeters: currentStats.lengthMeters + edge.lengthMeters,
+          twistinessLength: currentStats.twistinessLength + edge.twistiness * edge.lengthMeters,
+          freewayMeters:
+            currentStats.freewayMeters + (edgeIsFreeway(edge) ? edge.lengthMeters : 0),
+          canyonMeters:
+            currentStats.canyonMeters + (edgeIsCanyonClass(edge) ? edge.lengthMeters : 0),
+        });
+        heap.push({
+          nodeId: neighbor,
+          cost,
+          continuityToken: useContinuity ? continuityToken(edge) : null,
+        });
+      }
+    }
+  }
+
+  return { previous, stats };
+}
+
+/** Reconstruct a GraphPath from a scenic reach tree (same shape as findBestPath). */
+export function pathFromReachTree(
+  graph: RoadGraph,
+  startNodeId: number,
+  endNodeId: number,
+  tree: ScenicReachTree
+): GraphPath | null {
+  return reconstructPath(graph, startNodeId, endNodeId, tree.previous);
+}
+
 export function findBestPath(
   graph: RoadGraph,
   startNodeId: number,

@@ -31,11 +31,12 @@ export function formatWaypointCount(count: number): string {
   return n === 1 ? '1 waypoint' : `${n} waypoints`;
 }
 
-/** Card subtitle: `6 waypoints · 57.1 mi · 1h 36m` (skips missing parts). */
+/** Card subtitle: `6 waypoints · 57.1 mi · 1h 36m · twist 2.4` (skips missing parts). */
 export function formatRouteStats(options: {
   waypointCount?: number;
   distanceKm?: number | null;
   durationMinutes?: number | null;
+  twistiness?: number | null;
 }): string {
   const parts: string[] = [];
   if (options.waypointCount !== undefined) {
@@ -45,5 +46,8 @@ export function formatRouteStats(options: {
   if (miles) parts.push(miles);
   const duration = formatDuration(options.durationMinutes ?? null);
   if (duration) parts.push(duration);
+  if (options.twistiness != null && Number.isFinite(options.twistiness)) {
+    parts.push(`twist ${options.twistiness.toFixed(1)}`);
+  }
   return parts.join(' · ');
 }

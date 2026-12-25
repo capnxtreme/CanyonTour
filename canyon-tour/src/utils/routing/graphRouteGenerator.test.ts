@@ -11,6 +11,7 @@ import {
   passesScenicQualityBar,
   optimizePinAllocation,
   pathToPolyline,
+  startClearanceMetersForSkip,
 } from './graphRouteGenerator';
 import { buildRoadGraph, GraphEdge } from './roadGraph';
 import {
@@ -38,6 +39,8 @@ import {
   buildScenicWithHighwayBypass,
   buildMultiCorridorSwapNetwork,
   buildTravelTimeCompetitiveAltNetwork,
+  buildArterialVsSuburbanZigZagNetwork,
+  buildRuralCanyonVsHighwayNetwork,
   NODE_A_ID,
   NODE_B_ID,
 } from '../../testUtils/syntheticOsm';
@@ -2158,3 +2161,44 @@ function buildCorridorWithSideStreetJunction(): { elements: any[] } {
 
   return { elements };
 }
+
+describe('anti-suburban zig-zag + start clearance', () => {
+  test('generateScenicRouteOptions stays on flowing arterial, not suburb peels', async () => {
+    const osm = buildArterialVsSuburbanZigZagNetwork();
+    const graph = buildRoadGraph(osm);
+    const startNode = graph.nodes.get(NODE_A_ID)!;
+    const endNode = graph.nodes.get(NODE_B_ID)!;
+    const options = await generateScenicRouteOptions(
+      osm,
+      { lat: startNode.lat, lon: startNode.lon },
+      { lat: endNode.lat, lon: endNode.lon },
+      { skipDirections: true }
+    );
+    expect(options.length).toBeGreaterThan(0);
+    expect(options[0].name).toMatch(/Flowing Arterial/i);
+    expect(options[0].name).not.toMatch(/Suburb Peel/i);
+  });
+
+  test('generateScenicRouteOptions still prefers sustained rural canyon', async () => {
+    const osm = buildRuralCanyonVsHighwayNetwork();
+    const graph = buildRoadGraph(osm);
+    const startNode = graph.nodes.get(NODE_A_ID)!;
+    const endNode = graph.nodes.get(NODE_B_ID)!;
+    const options = await generateScenicRouteOptions(
+      osm,
+      { lat: startNode.lat, lon: startNode.lon },
+      { lat: endNode.lat, lon: endNode.lon },
+      { skipDirections: true }
+    );
+    expect(options.length).toBeGreaterThan(0);
+    expect(options[0].name).toMatch(/Rural Canyon/i);
+    expect(options[0].name).not.toMatch(/Parallel Highway/i);
+  });
+
+  test('large skipped stretch (≥3.5 km) allows start clearance down to 2 km', () => {
+    expect(startClearanceMetersForSkip(0)).toBe(4000);
+    expect(startClearanceMetersForSkip(3499)).toBe(4000);
+    expect(startClearanceMetersForSkip(3500)).toBe(2000);
+    expect(startClearanceMetersForSkip(8000)).toBe(2000);
+  });
+});

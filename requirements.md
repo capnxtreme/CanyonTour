@@ -237,8 +237,9 @@ Requirements that drive the graph router and share-URL pins:
    (≥200 m) **protected** anchors (~1 per 15 km), longest-first, hard-capped
    (≤3 on Option 1, ≤2 on Options 2–3). Same contiguous run never stacks a
    canyon-lock on top of unique-corridor / divergence. Pins are never placed
-   within ~4 km of Start or ~1.5 km of End. `pruneRedundantPins` never drops
-   these locks (still respects the 9-pin cap and ≥1.6 km pin separation).
+   within ~4 km of Start (or ~2 km when the skipped stretch is ≥~3.5 km) or
+   ~1.5 km of End. `pruneRedundantPins` never drops these locks (still
+   respects the 9-pin cap and ≥1.6 km pin separation).
 5. **Universal share URLs**: emit official Google Maps Directions Universal
    URLs (`https://www.google.com/maps/dir/?api=1&origin=…&destination=…&waypoints=…&travelmode=driving`).
    `avoid=highways` is **conditional per option**: when the scenic `GraphPath`
@@ -275,6 +276,29 @@ Requirements that drive the graph router and share-URL pins:
    under the same scenic quality bar. Labels are auto-derived from the
    2–3 most distinctive OSM `name`/`ref` roads (`via A & B`) — never
    Balanced / Twisty / Direct personality names.
+5c. **Anti-suburban zig-zag (continuity + junction friction)**: scenic
+   `findBestPath` charges corridor-continuity and junction friction on
+   expansion while still settling each node once (avoids undirected
+   retraces). Hopping from one named/ref road onto a differently named
+   **short** segment accrues a moderate soft cost (full below ~800 m
+   next-edge, tapering to zero by ~2 km; further scaled down on high-twist
+   edges so canyon approaches stay reachable for diversity). Short edges
+   into high-degree junctions also accrue intersection-density friction
+   (stronger on ≤35 mph / low-twist collectors). Spur-join paths that
+   re-walk the same undirected segments are cleaned by
+   `stripRepeatedUndirectedEdges` so quality filtering does not collapse
+   multi-option corridors. No hardcoded street names or regions — only OSM
+   label equality for continuity, plus geometry / degree / class / maxspeed
+   / twistiness. Goal: long drives stay on flowing arterials and real
+   canyons instead of chaining El Mirlo–class suburban peels that starve
+   the 9-pin budget, while Bird Rock–class corridors still surface 2–3
+   distinct canyon options.
+5d. **Start-endpoint pin clearance**: default ~4 km from Start (Google
+   handles approach; avoids U-turn pins on short spurs). When a skipped
+   scenic stretch is itself ≥~3.5 km, divergence may pin down to ~2 km from
+   Start — direction-aware `stripOutAndBackSpurs` already removes U-turn
+   stubs. Prefer letting anti-suburban costs keep the scenic path on the
+   flowing arterial so no start pin is needed.
 6. **Corridor completion (name-free)**: when the destination sits on a long
    twisty spur, approach via its far primary junction (so local cross-streets
    cannot cut the corridor short). Likewise complete long high-twist secondary

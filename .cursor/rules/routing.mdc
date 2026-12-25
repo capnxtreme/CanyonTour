@@ -28,16 +28,21 @@ Exclude altogether:
 
 Filtering mechanism:
 - use OSM meta data about the street characteristics to drive our logic
-- do NOT use the names of streets as part of the logic
+- do NOT hardcode or prefer specific street names / regions
+- corridor continuity may use OSM `name`/`ref` equality only (soft cost when
+  hopping onto a differently named *short* segment); long corridor handoffs
+  stay free
 
 Implementation (graph-based routing):
 - `roadGraph.ts` builds a topology graph from raw Overpass data: ways are
   split into edges at shared junction nodes; hard exclusions (unpaved,
   <2 lanes, tracks, private access) never enter the graph.
-- `graphRouter.ts` runs Dijkstra with profile-specific edge costs: desirable
-  edges (twisty, secondary, 2-lane, 45-65mph) cost less than their length,
-  undesirable edges cost more. Dijkstra never revisits a node, so retracing
-  steps is impossible by construction.
+- `graphRouter.ts` runs state-augmented Dijkstra with profile-specific edge
+  costs: desirable edges (twisty, secondary, 2-lane, 45-65mph) cost less than
+  their length; undesirable edges cost more; short dense junctions and
+  frequent short named-road switches add soft friction so suburban zig-zags
+  lose to flowing arterials / sustained canyons. Dijkstra never revisits a
+  settled continuity state, so retracing steps is impossible by construction.
 - `graphRouteGenerator.ts` emits evenly spaced pin waypoints along the chosen
   path so Google Maps follows the selected roads, then fetches real
   directions per route option.

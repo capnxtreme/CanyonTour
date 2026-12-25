@@ -7,9 +7,18 @@ import {
   CORE_SCENIC_PROFILE,
   pathUsesMotorwayEdges,
   scenicPathAvoidsHighways,
+  roadContinuityKey,
+  continuitySwitchPenaltyMeters,
+  scenicFrictionScale,
 } from './graphRouter';
 import { buildRoadGraph, GraphEdge } from './roadGraph';
-import { buildScenicWithHighwayBypass, NODE_A_ID, NODE_B_ID } from '../../testUtils/syntheticOsm';
+import {
+  buildScenicWithHighwayBypass,
+  buildArterialVsSuburbanZigZagNetwork,
+  buildRuralCanyonVsHighwayNetwork,
+  NODE_A_ID,
+  NODE_B_ID,
+} from '../../testUtils/syntheticOsm';
 
 function makeEdge(overrides: Partial<GraphEdge> & Pick<GraphEdge, 'twistiness' | 'lengthMeters' | 'highway'>): GraphEdge {
   return {
@@ -304,6 +313,77 @@ describe('scenicPathAvoidsHighways / pathUsesMotorwayEdges', () => {
       { highway: 'secondary', lengthMeters: 8000, twistiness: 2.0 },
     ]);
     expect(scenicPathAvoidsHighways(path)).toBe(false);
+  });
+});
+
+describe('anti-suburban zig-zag (continuity + junction friction)', () => {
+  test('flowing arterial beats short high-intersection suburban name-switch zig-zag', () => {
+    const graph = buildRoadGraph(buildArterialVsSuburbanZigZagNetwork());
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
+    expect(path).toBeDefined();
+
+    const names = [...new Set(path.edges.map(e => e.tags.name).filter(Boolean))];
+    expect(names).toEqual(['Flowing Arterial']);
+    expect(path.edges.every(e => e.tags.name === 'Flowing Arterial')).toBe(true);
+    // Zig-zag must not win despite being secondary-tagged and slightly shorter.
+    expect(path.edges.some(e => String(e.tags.name).startsWith('Suburb Peel'))).toBe(false);
+  });
+
+  test('sustained rural canyon corridor still decisively beats parallel highway', () => {
+    const graph = buildRoadGraph(buildRuralCanyonVsHighwayNetwork());
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
+    expect(path).toBeDefined();
+    expect(path.edges.every(e => e.tags.name === 'Rural Canyon Rd')).toBe(true);
+    expect(path.edges.some(e => e.tags.name === 'Parallel Highway')).toBe(false);
+    expect(path.averageTwistiness).toBeGreaterThan(1.5);
+  });
+
+  test('continuity key prefers name, then ref; empty when unnamed', () => {
+    expect(
+      roadContinuityKey(
+        makeEdge({
+          twistiness: 1,
+          lengthMeters: 1000,
+          highway: 'secondary',
+          tags: { highway: 'secondary', name: 'Lyons Valley Rd', ref: 'S1' },
+        })
+      )
+    ).toBe('n:Lyons Valley Rd');
+    expect(
+      roadContinuityKey(
+        makeEdge({
+          twistiness: 1,
+          lengthMeters: 1000,
+          highway: 'primary',
+          tags: { highway: 'primary', ref: 'CA 79' },
+        })
+      )
+    ).toBe('r:CA 79');
+    expect(
+      roadContinuityKey(
+        makeEdge({
+          twistiness: 1,
+          lengthMeters: 1000,
+          highway: 'secondary',
+          tags: { highway: 'secondary' },
+        })
+      )
+    ).toBeNull();
+  });
+
+  test('switch penalty applies only when both edges are named and differ', () => {
+    expect(continuitySwitchPenaltyMeters('n:A', 'n:B')).toBeGreaterThan(0);
+    expect(continuitySwitchPenaltyMeters('n:A', 'n:A')).toBe(0);
+    expect(continuitySwitchPenaltyMeters(null, 'n:A')).toBe(0);
+    expect(continuitySwitchPenaltyMeters('n:A', null)).toBe(0);
+    expect(continuitySwitchPenaltyMeters(null, null)).toBe(0);
+  });
+
+  test('scenicFrictionScale is full on mild roads and reduced on high-twist canyons', () => {
+    expect(scenicFrictionScale(0.5)).toBe(1);
+    expect(scenicFrictionScale(1.5)).toBeLessThan(1);
+    expect(scenicFrictionScale(2.5)).toBeLessThan(scenicFrictionScale(1.5));
+    expect(scenicFrictionScale(3.5)).toBe(scenicFrictionScale(2.5));
   });
 });
 

@@ -4,6 +4,7 @@ import {
   countUndirectedRetraces,
   hasUndirectedRetrace,
   stripOutAndBackSpurs,
+  stripRepeatedUndirectedEdges,
   undirectedEdgeKey,
 } from './pathContiguity';
 
@@ -155,5 +156,30 @@ describe('path contiguity (no out-and-back)', () => {
     expect(cleaned.nodeIds).toEqual([1, 9, 20]);
     expect(cleaned.edges.map(e => e.id)).toEqual([approach.id, spurRest.id]);
     expect(cleaned.totalLengthMeters).toBe(2000 + 5000);
+  });
+
+  test('stripRepeatedUndirectedEdges drops spur-join re-walks of the same segments', () => {
+    // Models Mount Hermon spur join: walk A→B→C, side-hop to entrance, then
+    // re-walk B→C before continuing to D. Not an immediate A→B→A reverse.
+    const ab = edge(1, 2, 100, 'Approach');
+    const bc = edge(2, 3, 200, 'Canyon');
+    const side = edge(3, 4, 50, 'Side');
+    const back = edge(4, 2, 50, 'SideReturn');
+    const bcAgain = edge(2, 3, 200, 'Canyon');
+    const cd = edge(3, 5, 400, 'Continue');
+    // Distinct edge ids for the two B↔C walks (same undirected endpoints).
+    bcAgain.id = '2-3-again';
+    const spiked = pathFromTravel(
+      [ab, bc, side, back, bcAgain, cd],
+      [1, 2, 3, 4, 2, 3, 5]
+    );
+
+    expect(hasUndirectedRetrace(spiked)).toBe(true);
+    // Immediate-reverse strip alone leaves the non-consecutive re-walk.
+    expect(hasUndirectedRetrace(stripRepeatedUndirectedEdges(spiked))).toBe(false);
+    const cleaned = stripOutAndBackSpurs(spiked);
+    expect(hasUndirectedRetrace(cleaned)).toBe(false);
+    expect(cleaned.nodeIds).toEqual([1, 2, 3, 5]);
+    expect(cleaned.totalLengthMeters).toBe(100 + 200 + 400);
   });
 });

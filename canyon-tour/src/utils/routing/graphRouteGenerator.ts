@@ -60,20 +60,51 @@ const MAX_WAYPOINTS = 9;
  * Don't pin this close to Start — Google handles the approach, and short
  * start-approach connectors (Steele Canyon–class spurs off the arterial)
  * must never get a divergence pin that forces a U-turn back onto CA-94.
+ * Anti-suburban continuity costs usually keep the scenic path on the flowing
+ * arterial so no pin is needed; the large-skip exception below covers the
+ * rare case where a ≥3.5 km peel still starts inside this window.
  */
 const START_ENDPOINT_CLEARANCE_METERS = 4000;
+/**
+ * When a skipped scenic stretch is itself long (≥ LARGE_START_SKIP_METERS),
+ * allow a divergence pin this close to Start. Direction-aware
+ * stripOutAndBackSpurs already removes U-turn stubs, so the historical 4 km
+ * blanket is overly conservative for genuine multi-km approach peels.
+ */
+const START_ENDPOINT_CLEARANCE_LARGE_SKIP_METERS = 2000;
+/** Skipped stretch length that unlocks the tighter start clearance. */
+const LARGE_START_SKIP_METERS = 3500;
 /**
  * Don't pin this close to End. Kept tighter than Start so a destination
  * spur (Wynola-class, ~6–7 km) can still host a mid-spur / entrance lock.
  */
 const END_ENDPOINT_CLEARANCE_METERS = 1500;
 
-/** True when `distanceAlong` is too close to Start or End for a pin. */
-function tooCloseToEndpoints(distanceAlong: number, totalLength: number): boolean {
+/**
+ * True when `distanceAlong` is too close to Start or End for a pin.
+ * Pass `skippedStretchMeters` for divergence candidates so a large peel
+ * (≥3.5 km) may pin down to ~2 km from Start.
+ */
+function tooCloseToEndpoints(
+  distanceAlong: number,
+  totalLength: number,
+  skippedStretchMeters = 0
+): boolean {
+  const startClearance =
+    skippedStretchMeters >= LARGE_START_SKIP_METERS
+      ? START_ENDPOINT_CLEARANCE_LARGE_SKIP_METERS
+      : START_ENDPOINT_CLEARANCE_METERS;
   return (
-    distanceAlong < START_ENDPOINT_CLEARANCE_METERS ||
+    distanceAlong < startClearance ||
     totalLength - distanceAlong < END_ENDPOINT_CLEARANCE_METERS
   );
+}
+
+/** Exported for unit tests of start-clearance large-skip exception. */
+export function startClearanceMetersForSkip(skippedStretchMeters: number): number {
+  return skippedStretchMeters >= LARGE_START_SKIP_METERS
+    ? START_ENDPOINT_CLEARANCE_LARGE_SKIP_METERS
+    : START_ENDPOINT_CLEARANCE_METERS;
 }
 /** Minimum spacing between pins so Google doesn't collapse neighboring stops. */
 const MIN_PIN_SEPARATION_METERS = 1600;
@@ -246,7 +277,13 @@ const MAX_OVERLAP_FRACTION = 0.75;
  */
 const ENDPOINT_PROTECT_METERS = 4000;
 /** Soft multiplier applied to interior edges of prior options. */
-const FULL_INTERIOR_PENALTY = 2.8;
+/**
+ * Soft-penalize Option 1's full interior when searching for a completely
+ * different canyon. Slightly stronger than segment penalties' floor so
+ * long corridors (Bird Rock→Palomar) can escape Highland Valley onto
+ * Couser / San Pasqual despite approach friction.
+ */
+const FULL_INTERIOR_PENALTY = 3.6;
 /** Slightly stronger when selectively knocking out half / major segments. */
 const SEGMENT_INTERIOR_PENALTY = 3.5;
 /** Escalate when stacking penalties from multiple kept options. */
@@ -1565,7 +1602,7 @@ function stretchCanHostPin(
     distanceBefore += path.edges[i].lengthMeters;
   }
   const midDistance = distanceBefore + rawLength / 2;
-  if (tooCloseToEndpoints(midDistance, totalLength)) return false;
+  if (tooCloseToEndpoints(midDistance, totalLength, rawLength)) return false;
   return !pins.some(p => Math.abs(p.distanceAlong - midDistance) < minSeparationMeters);
 }
 
@@ -1911,9 +1948,10 @@ function ensureLargeGapCoveragePins(
     }
 
     let bestMid = twistiestGapTarget(path, edgeRanges, bestFrom, bestTo);
-    if (tooCloseToEndpoints(bestMid, totalLength)) {
+    const gapSkipMeters = bestTo - bestFrom;
+    if (tooCloseToEndpoints(bestMid, totalLength, gapSkipMeters)) {
       bestMid = Math.min(
-        Math.max(bestMid, START_ENDPOINT_CLEARANCE_METERS + 500),
+        Math.max(bestMid, startClearanceMetersForSkip(gapSkipMeters) + 500),
         totalLength - END_ENDPOINT_CLEARANCE_METERS - 500
       );
     }
@@ -3458,9 +3496,10 @@ export function pickJunctionSafePin(
   existing: DivergencePin[],
   totalLength: number,
   junctions: Coordinates[],
-  minSeparationMeters: number = MIN_PIN_SEPARATION_METERS
+  minSeparationMeters: number = MIN_PIN_SEPARATION_METERS,
+  skippedStretchMeters = 0
 ): DivergencePin | null {
-  if (tooCloseToEndpoints(targetDistance, totalLength)) {
+  if (tooCloseToEndpoints(targetDistance, totalLength, skippedStretchMeters)) {
     return null;
   }
   if (existing.some(p => Math.abs(p.distanceAlong - targetDistance) < minSeparationMeters)) {
@@ -3495,7 +3534,7 @@ export function pickJunctionSafePin(
 
     for (let i = range.startIndex + 1; i < range.endIndex; i++) {
       const distanceAlong = cumulative[i];
-      if (tooCloseToEndpoints(distanceAlong, totalLength)) {
+      if (tooCloseToEndpoints(distanceAlong, totalLength, skippedStretchMeters)) {
         continue;
       }
       if (existing.some(p => Math.abs(p.distanceAlong - distanceAlong) < minSeparationMeters)) {
@@ -3533,7 +3572,7 @@ export function pickJunctionSafePin(
       for (let i = range.startIndex + 1; i < range.endIndex; i++) {
         const distanceAlong = cumulative[i];
         if (Math.abs(distanceAlong - edgeMid) > Math.max(edge.lengthMeters * 0.12, 80)) continue;
-        if (tooCloseToEndpoints(distanceAlong, totalLength)) {
+        if (tooCloseToEndpoints(distanceAlong, totalLength, skippedStretchMeters)) {
           continue;
         }
         if (existing.some(p => Math.abs(p.distanceAlong - distanceAlong) < minSeparationMeters)) {
@@ -3631,6 +3670,10 @@ function placePinOnStretch(
   }
 
   const stretchMidDistance = (firstRange.startDistance + lastRange.endDistance) / 2;
+  const skippedMeters = stretch.edgeIndices.reduce(
+    (sum, idx) => sum + path.edges[idx].lengthMeters,
+    0
+  );
   return pickJunctionSafePin(
     path,
     polyline,
@@ -3641,7 +3684,8 @@ function placePinOnStretch(
     existing,
     totalLength,
     junctions,
-    minSeparationMeters
+    minSeparationMeters,
+    skippedMeters
   );
 }
 

@@ -43,8 +43,12 @@ const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
   const abortRef = useRef<AbortController | null>(null);
   const blurTimeoutRef = useRef<number | null>(null);
   const debounceTimerRef = useRef<number | null>(null);
-  /** Last label chosen from the dropdown; skips search while value matches. */
-  const lastSelectedValueRef = useRef<string | null>(null);
+  /**
+   * Last label chosen from the dropdown; skips search while value matches.
+   * Seed with the current value so remounts (e.g. expanding a collapsed
+   * Start/End summary chip) do not re-open the suggestion list.
+   */
+  const lastSelectedValueRef = useRef<string | null>(value.trim() ? value : null);
 
   // Non-blocking geolocation for proximity bias; ignore denial / unavailability.
   useEffect(() => {

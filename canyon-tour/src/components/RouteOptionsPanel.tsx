@@ -1,9 +1,10 @@
 import React, { useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import { RouteOption } from '../types';
-import { formatRouteStats } from '../utils/formatRouteCopy';
+import { formatRouteStats, formatMiles } from '../utils/formatRouteCopy';
 import { copyTextToClipboard } from '../utils/clipboard';
 import { normalizeAvoidRoadKey } from '../utils/routing/avoidRoads';
+import { downloadRouteGpx } from '../utils/gpxExport';
 
 interface RouteOptionsPanelProps {
   routeOptions: RouteOption[];
@@ -17,6 +18,10 @@ interface RouteOptionsPanelProps {
   avoidRoads?: string[];
   /** Shown when viewing a `#route=CT1....` shared debug payload. */
   debugReplayBanner?: { sha: string } | null;
+  /** Readable start name for GPX filenames. */
+  startName?: string;
+  /** Readable end name for GPX filenames. */
+  endName?: string;
   onSelectRoute: (index: number) => void;
   onAvoidRoad?: (road: string) => void;
   onRecalculateLive?: () => void;
@@ -31,13 +36,17 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
   debugUrls = [],
   avoidRoads = [],
   debugReplayBanner = null,
+  startName,
+  endName,
   onSelectRoute,
   onAvoidRoad,
   onRecalculateLive,
 }) => {
   const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
   const [copiedDebugIndex, setCopiedDebugIndex] = useState<number | null>(null);
+  const [copiedLegKey, setCopiedLegKey] = useState<string | null>(null);
   const [qrIndex, setQrIndex] = useState<number | null>(null);
+  const [qrLegKey, setQrLegKey] = useState<string | null>(null);
 
   if (routeOptions.length === 0 && !isLoading) {
     return null;
@@ -65,6 +74,24 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
         2000
       );
     }
+  };
+
+  const handleCopyLeg = async (key: string, url: string, event: React.MouseEvent) => {
+    event.stopPropagation();
+    const ok = await copyTextToClipboard(url);
+    if (ok) {
+      setCopiedLegKey(key);
+      window.setTimeout(() => setCopiedLegKey((current) => (current === key ? null : current)), 2000);
+    }
+  };
+
+  const handleDownloadGpx = (option: RouteOption, index: number, event: React.MouseEvent) => {
+    event.stopPropagation();
+    downloadRouteGpx(option, {
+      startName,
+      endName,
+      optionIndex: index + 1,
+    });
   };
 
   return (
@@ -105,7 +132,13 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
             const debugUrl = debugUrls[index] || '';
             const selected = selectedRouteIndex === index;
             const roads = (option.prominentRoads || []).slice(0, 5);
-            const showActions = Boolean(url || debugUrl);
+            const legs = option.googleMapsLegs;
+            const hasTwoLegs = Boolean(legs && legs.length === 2);
+            const canGpx = Boolean(
+              (option.pathGeometry && option.pathGeometry.length >= 2) ||
+                option.waypoints.some(wp => wp.coordinates)
+            );
+            const showActions = Boolean(url || debugUrl || canGpx || hasTwoLegs);
             return (
               <div
                 key={`${option.name}-${index}`}
@@ -132,9 +165,86 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
                   <div className="mt-1 text-xs text-slate-500">{option.description}</div>
                 )}
 
+                {hasTwoLegs && legs && (
+                  <div
+                    className="route-legs-handoff mt-3 rounded-md border border-amber-200 bg-amber-50/90 p-2.5"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <p className="text-xs text-amber-950 m-0 mb-2">
+                      Long route — split into 2 legs for exact Google Maps routing
+                      {legs[0].midpointName ? ` (midpoint: ${legs[0].midpointName})` : ''}
+                    </p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {legs.map(leg => {
+                        const legKey = `${index}-${leg.legIndex}`;
+                        const miles =
+                          formatMiles(leg.distanceKm) ||
+                          `${leg.distanceMiles.toFixed(0)} mi`;
+                        return (
+                          <React.Fragment key={legKey}>
+                            <a
+                              href={leg.googleMapsUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="route-action-btn route-action-primary"
+                            >
+                              {leg.label} ({miles})
+                            </a>
+                            <button
+                              type="button"
+                              onClick={(e) => handleCopyLeg(legKey, leg.googleMapsUrl, e)}
+                              className="route-action-btn"
+                            >
+                              {copiedLegKey === legKey ? 'Copied!' : 'Copy'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setQrLegKey((current) => (current === legKey ? null : legKey));
+                                setQrIndex(null);
+                              }}
+                              className="route-action-btn"
+                            >
+                              {qrLegKey === legKey ? 'Hide QR' : 'QR'}
+                            </button>
+                          </React.Fragment>
+                        );
+                      })}
+                    </div>
+                    {legs.map(leg => {
+                      const legKey = `${index}-${leg.legIndex}`;
+                      if (qrLegKey !== legKey) return null;
+                      return (
+                        <div
+                          key={`qr-${legKey}`}
+                          className="mt-2 flex items-start gap-3 rounded-md border border-slate-200 bg-white p-3"
+                        >
+                          <div className="rounded border border-slate-100 bg-white p-1">
+                            <QRCodeSVG value={leg.googleMapsUrl} size={112} />
+                          </div>
+                          <p className="text-xs text-slate-600 m-0">
+                            Scan to open {leg.label} in Google Maps on your phone.
+                          </p>
+                        </div>
+                      );
+                    })}
+                    {url && (
+                      <a
+                        href={url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="mt-2 inline-block text-xs text-slate-600 underline hover:text-slate-900"
+                      >
+                        Full route (single link)
+                      </a>
+                    )}
+                  </div>
+                )}
+
                 {showActions && (
                   <div className="mt-3 flex flex-wrap items-center gap-2 route-card-actions">
-                    {url && (
+                    {url && !hasTwoLegs && (
                       <a
                         href={url}
                         target="_blank"
@@ -145,7 +255,7 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
                         Open in Google Maps
                       </a>
                     )}
-                    {url && (
+                    {url && !hasTwoLegs && (
                       <button
                         type="button"
                         onClick={(e) => handleCopy(index, url, e)}
@@ -154,16 +264,27 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
                         {copiedIndex === index ? 'Copied!' : 'Copy Link'}
                       </button>
                     )}
-                    {url && (
+                    {url && !hasTwoLegs && (
                       <button
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
                           setQrIndex((current) => (current === index ? null : index));
+                          setQrLegKey(null);
                         }}
                         className="route-action-btn"
                       >
                         {qrIndex === index ? 'Hide QR' : 'QR Code'}
+                      </button>
+                    )}
+                    {canGpx && (
+                      <button
+                        type="button"
+                        onClick={(e) => handleDownloadGpx(option, index, e)}
+                        className="route-action-btn"
+                        title="Download GPX 1.1 with full-resolution route geometry"
+                      >
+                        GPX
                       </button>
                     )}
                     {debugUrl && (
@@ -179,7 +300,7 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
                   </div>
                 )}
 
-                {qrIndex === index && url && (
+                {qrIndex === index && url && !hasTwoLegs && (
                   <div
                     className="mt-3 flex items-start gap-3 rounded-md border border-slate-200 bg-white p-3"
                     onClick={(e) => e.stopPropagation()}

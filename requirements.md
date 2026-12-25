@@ -89,10 +89,25 @@ A web application that helps users plan and share scenic canyon drives with frie
    No duplicate Generate button, no dead Avoid highways/tolls checkboxes, no
    non-functional Add Custom Waypoint UI.
 4. **1-click share on every route card**: Open in Google Maps, Copy Link
-   (with Copied! feedback), QR toggle, and **Copy Debug** (self-contained
-   `#route=CT1....` replay URL) — no extra Generate step. No per-waypoint
-   checkbox list on cards (pins stay on the map; Avoid-road chips + Force via
-   remain the override controls).
+   (with Copied! feedback), QR toggle, **GPX** (GPX 1.1 full-resolution
+   download), and **Copy Debug** (self-contained `#route=CT1....` replay
+   URL) — no extra Generate step. No per-waypoint checkbox list on cards
+   (pins stay on the map; Avoid-road chips + Force via remain the override
+   controls).
+4b. **Auto 2-leg Google Maps split**: when a route saturates the 9-pin
+   Google Maps cap **and** still has a large remaining unpinned scenic
+   stretch (skipped ≥~8 km, or long routes ≥~150 km with twisty gap ≥~22 km
+   / skipped ≥~6 km), CanyonTour splits the intended `GraphPath` near 50%
+   distance into two legs (up to 9 pins each, ≤18 total). Card UI shows
+   **Leg 1 / Leg 2** primary actions plus a secondary “Full route (single
+   link)” fallback. Short / clean ≤9-pin corridors (e.g. Hooleys →
+   Farmhouse 78) stay a single link with no extra UI. Zero hardcoded roads
+   — trigger uses pin coverage + OSM geometry only.
+4c. **GPX 1.1 export**: dependency-free `buildRouteGpx` / `downloadRouteGpx`
+   emit valid GPX 1.1 with `<metadata>`, Start/End/`<wpt>` pins, and a
+   full-resolution `<trk>` of the intended OSM polyline so companion apps
+   (TeamNav, Scenic, Gaia, OsmAnd, Rever) get exact geometry with no 9-pin
+   limit. Works on live options and `#route=CT1.` debug replays.
 5. **US miles by default** on cards/map overlays (`57.1 mi · 1h 36m`), with
    singular/plural waypoint copy.
 6. **Road-name dedupe for titles/descriptions**: normalize equivalent OSM

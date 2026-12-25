@@ -19,6 +19,11 @@ const sampleOptions: RouteOption[] = [
         coordinates: { lat: 32.8, lon: -116.8 },
       },
     ],
+    pathGeometry: [
+      { lat: 32.7, lon: -116.9 },
+      { lat: 32.8, lon: -116.8 },
+      { lat: 32.9, lon: -116.7 },
+    ],
   },
   {
     name: 'via Sunrise Highway',
@@ -26,6 +31,10 @@ const sampleOptions: RouteOption[] = [
     distance: 99.8,
     duration: 110,
     waypoints: [],
+    pathGeometry: [
+      { lat: 32.7, lon: -116.9 },
+      { lat: 32.85, lon: -116.55 },
+    ],
   },
 ];
 
@@ -91,6 +100,112 @@ describe('RouteOptionsPanel', () => {
     expect(debugButtons).toHaveLength(2);
     fireEvent.click(debugButtons[0]);
     expect(writeText).toHaveBeenCalledWith('https://example.com/#route=CT1.abc');
+  });
+
+  test('renders a GPX button on every route card', () => {
+    const downloadSpy = vi.fn();
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(downloadSpy as any);
+    Object.defineProperty(URL, 'createObjectURL', {
+      value: vi.fn(() => 'blob:gpx'),
+      configurable: true,
+    });
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      value: vi.fn(),
+      configurable: true,
+    });
+
+    render(
+      <RouteOptionsPanel
+        routeOptions={sampleOptions}
+        selectedRouteIndex={0}
+        isLoading={false}
+        routeUrls={['https://maps.example/a', 'https://maps.example/b']}
+        startName="Bird Rock"
+        endName="Palomar"
+        onSelectRoute={vi.fn()}
+      />
+    );
+
+    const gpxButtons = screen.getAllByRole('button', { name: 'GPX' });
+    expect(gpxButtons).toHaveLength(2);
+    fireEvent.click(gpxButtons[0]);
+    expect(downloadSpy).toHaveBeenCalled();
+  });
+
+  test('renders Leg 1 / Leg 2 handoff when googleMapsLegs is present', () => {
+    const options: RouteOption[] = [
+      {
+        ...sampleOptions[0],
+        googleMapsLegs: [
+          {
+            legIndex: 1,
+            label: 'Leg 1',
+            distanceKm: 80,
+            distanceMiles: 49.7,
+            midpointName: 'Couser Canyon Rd',
+            midpoint: { lat: 33.2, lon: -117.1 },
+            waypoints: [],
+            avoidHighways: true,
+            googleMapsUrl: 'https://maps.example/leg1',
+          },
+          {
+            legIndex: 2,
+            label: 'Leg 2',
+            distanceKm: 90,
+            distanceMiles: 55.9,
+            midpointName: 'Couser Canyon Rd',
+            midpoint: { lat: 33.2, lon: -117.1 },
+            waypoints: [],
+            avoidHighways: true,
+            googleMapsUrl: 'https://maps.example/leg2',
+          },
+        ],
+      },
+    ];
+
+    render(
+      <RouteOptionsPanel
+        routeOptions={options}
+        selectedRouteIndex={0}
+        isLoading={false}
+        routeUrls={['https://maps.example/full']}
+        onSelectRoute={vi.fn()}
+      />
+    );
+
+    expect(
+      screen.getByText(/Long route — split into 2 legs for exact Google Maps routing/)
+    ).toBeInTheDocument();
+    expect(screen.getByText(/midpoint: Couser Canyon Rd/)).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /Leg 1/ })).toHaveAttribute(
+      'href',
+      'https://maps.example/leg1'
+    );
+    expect(screen.getByRole('link', { name: /Leg 2/ })).toHaveAttribute(
+      'href',
+      'https://maps.example/leg2'
+    );
+    expect(screen.getByRole('link', { name: /Full route \(single link\)/ })).toHaveAttribute(
+      'href',
+      'https://maps.example/full'
+    );
+    expect(screen.queryByRole('link', { name: 'Open in Google Maps' })).not.toBeInTheDocument();
+  });
+
+  test('stays clean when googleMapsLegs is absent', () => {
+    render(
+      <RouteOptionsPanel
+        routeOptions={sampleOptions}
+        selectedRouteIndex={0}
+        isLoading={false}
+        routeUrls={['https://maps.example/a', 'https://maps.example/b']}
+        onSelectRoute={vi.fn()}
+      />
+    );
+
+    expect(screen.queryByText(/split into 2 legs/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /Leg 1/ })).not.toBeInTheDocument();
+    expect(screen.getAllByRole('link', { name: 'Open in Google Maps' })).toHaveLength(2);
   });
 
   test('omits waypoint selector/remover while keeping Avoid road chips and Copy Debug', () => {

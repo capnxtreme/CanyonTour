@@ -222,7 +222,8 @@ function App() {
     roadData: { elements: unknown[] },
     roadsToAvoid: string[],
     vias: ViaLocation[],
-    generation: number
+    generation: number,
+    placeNames?: { originName?: string; destinationName?: string }
   ) => {
     const options = await runScenicRouting(
       roadData as { elements: any[] },
@@ -233,6 +234,8 @@ function App() {
         avoidTolls: true,
         avoidRoads: roadsToAvoid,
         viaLocations: vias,
+        originName: placeNames?.originName,
+        destinationName: placeNames?.destinationName,
         onProgress: stage => {
           if (generation === searchGenRef.current) {
             setLoadingStatus(stage);
@@ -343,7 +346,8 @@ function App() {
           roadData,
           roadsToAvoid,
           vias,
-          generation
+          generation,
+          { originName: route.start, destinationName: route.end }
         );
       }
     } catch (error) {
@@ -654,6 +658,8 @@ function App() {
           routeUrls={routeUrls}
           debugUrls={debugUrls}
           avoidRoads={avoidRoads}
+          startName={route.start}
+          endName={route.end}
           debugReplayBanner={
             debugReplay ? { sha: debugReplay.sha } : null
           }

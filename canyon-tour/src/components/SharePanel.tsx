@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import { RouteOption } from '../types';
-import { routeToGpx, gpxFilename } from '../utils/gpxExport';
+import { downloadRouteGpx } from '../utils/gpxExport';
 import { copyTextToClipboard } from '../utils/clipboard';
 
 export interface WazeSegment {
@@ -33,14 +33,7 @@ const SharePanel: React.FC<SharePanelProps> = ({ routeUrl, wazeUrl, wazeSegments
 
   const handleDownloadGpx = () => {
     if (!selectedRoute) return;
-    const gpx = routeToGpx(selectedRoute);
-    const blob = new Blob([gpx], { type: 'application/gpx+xml' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = gpxFilename(selectedRoute);
-    link.click();
-    URL.revokeObjectURL(url);
+    downloadRouteGpx(selectedRoute);
   };
 
   return (

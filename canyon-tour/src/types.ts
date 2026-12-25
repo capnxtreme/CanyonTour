@@ -70,8 +70,9 @@ export interface Coordinates {
     pathGeometry?: Coordinates[];
     /**
      * Whether this option's Google Maps share URL / pin divergence should use
-     * `avoid=highways`. False when the scenic graph path uses motorway bridge
-     * edges; true when the path stays on non-freeway canyon roads.
+     * `avoid=highways`. True when the scenic path stays off freeways or only
+     * hops a trivial connector (<4% and <5 km). False when the path relies on
+     * a substantial motorway / freeway leg.
      */
     avoidHighways?: boolean;
     /**

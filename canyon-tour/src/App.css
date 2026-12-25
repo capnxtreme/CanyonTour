@@ -396,50 +396,6 @@
   color: #ffffff;
 }
 
-/* Waypoint List Styling */
-.waypoint-list {
-  margin-top: 0.5rem;
-  padding-top: 0.75rem;
-  border-top: 1px solid #e2e8f0;
-}
-
-.waypoint-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
-  background-color: #ffffff;
-  padding: 0.65rem 0.75rem;
-  border-radius: 0.5rem;
-  border: 1px solid #f1f5f9;
-  margin-bottom: 0.4rem;
-}
-
-.waypoint-item:hover {
-  border-color: #d1d5db;
-}
-
-.waypoint-location {
-  font-weight: 500;
-  color: #1f2937;
-  font-size: 0.875rem;
-}
-
-.waypoint-description {
-  font-size: 0.75rem;
-  color: #6b7280;
-  margin-top: 0.1rem;
-}
-
-.waypoint-checkbox {
-  width: 1.1rem;
-  height: 1.1rem;
-  flex-shrink: 0;
-  border-radius: 0.25rem;
-  border-color: #d1d5db;
-  color: #3b82f6;
-}
-
 /* Mobile: compact header/form → map (~42vh) → scrollable cards */
 @media (max-width: 768px) {
   .app-container {

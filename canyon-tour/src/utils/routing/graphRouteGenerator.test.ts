@@ -464,6 +464,63 @@ describe('pathToWaypoints (fastest-path divergence anchoring)', () => {
     expect(url).not.toContain('avoid=');
   });
 
+  test('tiny freeway hop keeps avoidHighways true for divergence and Maps URLs', () => {
+    const osm = buildLongScenicWithTinyMotorwayHop();
+    const graph = buildRoadGraph(osm);
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
+    expect(path).toBeDefined();
+    expect(pathUsesMotorwayEdges(path)).toBe(true);
+    const motorMeters = path.edges
+      .filter(e => e.highway === 'motorway' || e.highway === 'motorway_link')
+      .reduce((s, e) => s + e.lengthMeters, 0);
+    expect(motorMeters).toBeGreaterThan(0);
+    expect(motorMeters).toBeLessThan(5000);
+    expect(motorMeters / path.totalLengthMeters).toBeLessThan(0.04);
+    expect(scenicPathAvoidsHighways(path)).toBe(true);
+
+    // Divergence must use the same avoidHighways boolean as the share URL.
+    const waypoints = pathToWaypoints(path, CORE_SCENIC_PROFILE, graph);
+    expect(waypoints.length).toBeGreaterThan(0);
+    expect(waypoints.length).toBeLessThanOrEqual(9);
+
+    const url = buildGoogleMapsDirUrl({
+      origin: '32.70,-117.40',
+      destination: '32.70,-116.10',
+      waypoints: waypoints.map(wp => ({
+        lat: wp.coordinates!.lat,
+        lon: wp.coordinates!.lon,
+      })),
+      travelmode: 'driving',
+      avoidHighways: scenicPathAvoidsHighways(path),
+    });
+    expect(url).toContain('avoid=highways');
+  });
+
+  test('long route near 9-pin cap prioritizes high-twist canyon over suburban peels', () => {
+    const osm = buildLongSuburbanThenBigCanyonNetwork();
+    const graph = buildRoadGraph(osm);
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
+    expect(path.totalLengthMeters).toBeGreaterThan(120000);
+    expect(path.edges.some(e => e.tags.name === 'Big Twist Canyon')).toBe(true);
+
+    const waypoints = pathToWaypoints(path, CORE_SCENIC_PROFILE, graph);
+    expect(waypoints.length).toBeGreaterThan(0);
+    expect(waypoints.length).toBeLessThanOrEqual(9);
+
+    // At least one pin must land on the far high-twist canyon — not only early
+    // mild suburban secondaries — when the 9-pin budget is contested.
+    expect(waypoints.some(wp => wp.location === 'Big Twist Canyon')).toBe(true);
+
+    const canyonPins = waypoints.filter(wp => wp.location === 'Big Twist Canyon');
+    const suburbanPins = waypoints.filter(wp => wp.location === 'Mild Suburb Rd');
+    // Far canyon must not be starved: canyon pins >= suburban when both exist,
+    // or canyon has pins even if suburban also got some.
+    expect(canyonPins.length).toBeGreaterThanOrEqual(1);
+    if (suburbanPins.length > 0) {
+      expect(canyonPins.length).toBeGreaterThanOrEqual(suburbanPins.length);
+    }
+  });
+
   test('places its waypoint mid-canyon against the non-freeway shortcut', () => {
     const osm = buildScenicWithHighwayBypass();
     const graph = buildRoadGraph(osm);
@@ -1029,6 +1086,195 @@ function buildLongTwistySingleCanyon(): { elements: any[] } {
       surface: 'asphalt',
       maxspeed: '40 mph',
       name: 'Lone Canyon',
+    },
+  });
+
+  return { elements };
+}
+
+/**
+ * ~130 km scenic corridor with a ~3 km mid-route motorway hop between two
+ * canyon halves, plus a parallel primary (models Bird Rock → Palomar's tiny
+ * freeway connector). Scenic cost still prefers the canyons + hop; the hop
+ * alone must not flip avoid=highways off.
+ */
+function buildLongScenicWithTinyMotorwayHop(): { elements: any[] } {
+  const elements: any[] = [];
+  const addNode = (id: number, lat: number, lon: number) => {
+    elements.push({ type: 'node', id, lat, lon });
+  };
+
+  const westLon = -117.4;
+  const midWest = -116.85;
+  const midEast = -116.82; // ~3 km motorway hop
+  const eastLon = -116.1; // total ~130 km
+  const baseLat = 32.7;
+
+  addNode(NODE_A_ID, baseLat, westLon);
+  addNode(9001, baseLat, midWest);
+  addNode(9002, baseLat, midEast);
+  addNode(NODE_B_ID, baseLat, eastLon);
+
+  // West canyon half.
+  const westIds = [NODE_A_ID];
+  for (let i = 1; i < 24; i++) {
+    const id = 1000 + i;
+    addNode(id, baseLat + (i % 2 === 1 ? 0.014 : 0), westLon + (midWest - westLon) * (i / 24));
+    westIds.push(id);
+  }
+  westIds.push(9001);
+  elements.push({
+    type: 'way',
+    id: 9100,
+    nodes: westIds,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '40 mph',
+      name: 'West Canyon',
+    },
+  });
+
+  // Tiny motorway connector.
+  elements.push({
+    type: 'way',
+    id: 9200,
+    nodes: [9001, 9002],
+    tags: {
+      highway: 'motorway',
+      lanes: '4',
+      surface: 'asphalt',
+      maxspeed: '70 mph',
+      name: 'Tiny Freeway Hop',
+    },
+  });
+
+  // East canyon half.
+  const eastIds = [9002];
+  for (let i = 1; i < 24; i++) {
+    const id = 2000 + i;
+    addNode(id, baseLat + (i % 2 === 1 ? 0.014 : 0), midEast + (eastLon - midEast) * (i / 24));
+    eastIds.push(id);
+  }
+  eastIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 9300,
+    nodes: eastIds,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '40 mph',
+      name: 'East Canyon',
+    },
+  });
+
+  // Parallel primary so avoid=highways divergence still has an arterial peel.
+  const arterialIds = [NODE_A_ID];
+  for (let i = 1; i <= 20; i++) {
+    const id = 3000 + i;
+    addNode(id, baseLat - 0.02, westLon + (eastLon - westLon) * (i / 21));
+    arterialIds.push(id);
+  }
+  arterialIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 9400,
+    nodes: arterialIds,
+    tags: {
+      highway: 'primary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '55 mph',
+      name: 'Arterial Bypass',
+    },
+  });
+
+  return { elements };
+}
+
+/**
+ * ~140 km corridor: early mild suburban secondary (~50 km) then a long
+ * high-twist canyon (~80 km), each with a parallel primary. When the 9-pin
+ * budget is contested, pins must still cover the far high-twist canyon.
+ */
+function buildLongSuburbanThenBigCanyonNetwork(): { elements: any[] } {
+  const elements: any[] = [];
+  const addNode = (id: number, lat: number, lon: number) => {
+    elements.push({ type: 'node', id, lat, lon });
+  };
+
+  const westLon = -117.5;
+  const midLon = -117.0; // ~50 km suburban
+  const eastLon = -116.2; // ~80 km more → ~130 km total
+  const baseLat = 32.7;
+
+  addNode(NODE_A_ID, baseLat, westLon);
+  addNode(8001, baseLat, midLon);
+  addNode(NODE_B_ID, baseLat, eastLon);
+
+  // Mild suburban secondary (tiny wobble → low twistiness).
+  const suburbIds = [NODE_A_ID];
+  for (let i = 1; i < 20; i++) {
+    const id = 4000 + i;
+    addNode(id, baseLat + (i % 2 === 1 ? 0.002 : 0), westLon + (midLon - westLon) * (i / 20));
+    suburbIds.push(id);
+  }
+  suburbIds.push(8001);
+  elements.push({
+    type: 'way',
+    id: 9500,
+    nodes: suburbIds,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '45 mph',
+      name: 'Mild Suburb Rd',
+    },
+  });
+
+  // Big high-twist canyon.
+  const canyonIds = [8001];
+  for (let i = 1; i < 36; i++) {
+    const id = 5000 + i;
+    addNode(id, baseLat + (i % 2 === 1 ? 0.016 : 0), midLon + (eastLon - midLon) * (i / 36));
+    canyonIds.push(id);
+  }
+  canyonIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 9600,
+    nodes: canyonIds,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '40 mph',
+      name: 'Big Twist Canyon',
+    },
+  });
+
+  // Parallel primary arterial (fastest under avoid=highways).
+  const arterialIds = [NODE_A_ID];
+  for (let i = 1; i <= 28; i++) {
+    const id = 6000 + i;
+    addNode(id, baseLat - 0.02, westLon + (eastLon - westLon) * (i / 29));
+    arterialIds.push(id);
+  }
+  arterialIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 9700,
+    nodes: arterialIds,
+    tags: {
+      highway: 'primary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '55 mph',
+      name: 'Fast Arterial',
     },
   });
 

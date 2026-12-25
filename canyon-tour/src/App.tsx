@@ -102,7 +102,7 @@ function App() {
       destination: route.end,
       waypoints,
       travelmode: 'driving',
-      // Per-option: pure canyon paths keep avoid=highways; motorway bridges omit it.
+      // Per-option: pure / trivial-hop paths keep avoid=highways; substantial freeway legs omit it.
       avoidHighways: option.avoidHighways !== false,
       avoidTolls: true,
     });
@@ -420,24 +420,6 @@ function App() {
     }
   }, [selectedRoute]);
 
-  const toggleSuggestedWaypoint = (id: string) => {
-    if (selectedRouteIndex === null) return;
-
-    setRouteOptions(prev =>
-      prev.map((option, index) => {
-        if (index !== selectedRouteIndex) {
-          return option;
-        }
-        return {
-          ...option,
-          waypoints: option.waypoints.map(wp =>
-            wp.id === id && wp.type !== 'via_stop' ? { ...wp, checked: !wp.checked } : wp
-          ),
-        };
-      })
-    );
-  };
-
   const wazeSegments = useMemo<WazeSegment[]>(() => {
     const allWaypoints = [
       ...(selectedRoute?.waypoints.filter(wp => wp.checked && wp.location).map(wp => wp.location) || [])
@@ -676,7 +658,6 @@ function App() {
             debugReplay ? { sha: debugReplay.sha } : null
           }
           onSelectRoute={setSelectedRouteIndex}
-          onToggleWaypoint={toggleSuggestedWaypoint}
           onAvoidRoad={debugReplay ? undefined : handleAvoidRoad}
           onRecalculateLive={debugReplay ? handleRecalculateLive : undefined}
         />

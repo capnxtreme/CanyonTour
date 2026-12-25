@@ -239,4 +239,70 @@ describe('scenicPathAvoidsHighways / pathUsesMotorwayEdges', () => {
     expect(pathUsesMotorwayEdges(motorway)).toBe(true);
     expect(scenicPathAvoidsHighways(motorway)).toBe(false);
   });
+
+  test('tiny freeway hop (<4% and <5 km) keeps avoid=highways', () => {
+    // Models Bird Rock → Palomar: ~235 km scenic with ~3.7 km (1.6%) freeway.
+    const path = makeSyntheticPath([
+      { highway: 'secondary', lengthMeters: 120000, twistiness: 2.5 },
+      { highway: 'motorway', lengthMeters: 3700, twistiness: 0.1 },
+      { highway: 'secondary', lengthMeters: 111300, twistiness: 2.8 },
+    ]);
+    expect(pathUsesMotorwayEdges(path)).toBe(true);
+    expect(path.totalLengthMeters).toBeGreaterThan(200000);
+    const motorKm =
+      path.edges
+        .filter(e => e.highway === 'motorway')
+        .reduce((s, e) => s + e.lengthMeters, 0) / path.totalLengthMeters;
+    expect(motorKm).toBeLessThan(0.04);
+    expect(scenicPathAvoidsHighways(path)).toBe(true);
+  });
+
+  test('substantial freeway leg omits avoid=highways', () => {
+    // Long motorway bridge that is both a large fraction and >5 km.
+    const path = makeSyntheticPath([
+      { highway: 'secondary', lengthMeters: 20000, twistiness: 2.0 },
+      { highway: 'motorway', lengthMeters: 12000, twistiness: 0.1 },
+      { highway: 'secondary', lengthMeters: 25000, twistiness: 2.2 },
+    ]);
+    expect(pathUsesMotorwayEdges(path)).toBe(true);
+    expect(scenicPathAvoidsHighways(path)).toBe(false);
+  });
+
+  test('short route with a high-fraction freeway hop still omits avoid=highways', () => {
+    // 4 km motorway on a 20 km path is 20% — not a trivial hop even if <5 km.
+    const path = makeSyntheticPath([
+      { highway: 'secondary', lengthMeters: 8000, twistiness: 2.0 },
+      { highway: 'motorway', lengthMeters: 4000, twistiness: 0.1 },
+      { highway: 'secondary', lengthMeters: 8000, twistiness: 2.0 },
+    ]);
+    expect(scenicPathAvoidsHighways(path)).toBe(false);
+  });
 });
+
+function makeSyntheticPath(
+  segments: Array<{ highway: string; lengthMeters: number; twistiness: number }>
+) {
+  const edges = segments.map((seg, i) => ({
+    id: `e${i}`,
+    wayId: i + 1,
+    from: i + 1,
+    to: i + 2,
+    geometry: [
+      { lat: 32.7, lon: -117 - i * 0.01 },
+      { lat: 32.7, lon: -117 - (i + 1) * 0.01 },
+    ],
+    lengthMeters: seg.lengthMeters,
+    twistiness: seg.twistiness,
+    highway: seg.highway,
+    tags: {},
+    penalty: 0,
+  }));
+  const totalLengthMeters = edges.reduce((s, e) => s + e.lengthMeters, 0);
+  const twistSum = edges.reduce((s, e) => s + e.twistiness * e.lengthMeters, 0);
+  return {
+    edges,
+    nodeIds: edges.map(e => e.from).concat(edges[edges.length - 1].to),
+    totalLengthMeters,
+    averageTwistiness: totalLengthMeters > 0 ? twistSum / totalLengthMeters : 0,
+  };
+}

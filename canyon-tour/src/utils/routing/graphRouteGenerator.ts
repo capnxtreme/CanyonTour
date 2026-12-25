@@ -298,13 +298,16 @@ export async function generateScenicRouteOptions(
     return [];
   }
 
+  // Strip Option 1 before diversity so spur-join reverse stubs cannot linger.
+  const primaryClean = stripOutAndBackSpurs(primary);
+
   const keptPaths = selectCorridorDiversePaths(
     graph,
     startNode.id,
     endNode.id,
     profile,
     destinationSpur,
-    primary,
+    primaryClean,
     {
       viaNodeIds,
       basePenalties: avoidPenalties.size > 0 ? avoidPenalties : undefined,
@@ -471,6 +474,10 @@ export function selectCorridorDiversePaths(
   const viaNodeIds = diversityOptions.viaNodeIds ?? [];
   const basePenalties = diversityOptions.basePenalties;
 
+  // Strip Option 1 before diversity/quality checks so opposite-OSM reverse
+  // stubs from spur joins cannot poison overlap math or leave a dirty primary.
+  primary = stripOutAndBackSpurs(primary);
+
   const fastestAvoidHw = findFastestPath(graph, startNodeId, endNodeId, {
     avoidHighways: true,
   });
@@ -498,6 +505,9 @@ export function selectCorridorDiversePaths(
   const candidates: GraphPath[] = [];
   const consider = (candidate: GraphPath | null): void => {
     if (!candidate) return;
+    // Spur-completed alternates are stripped again here so any residual
+    // out-and-back stub is gone before retrace / quality / overlap filters.
+    candidate = stripOutAndBackSpurs(candidate);
     if (!passesScenicQualityBar(candidate, primary)) return;
     if (hasUndirectedRetrace(candidate)) return;
     if (pathOverlapFraction(candidate, primary) > MAX_OVERLAP_FRACTION) return;
@@ -541,7 +551,8 @@ export function selectCorridorDiversePaths(
       arterialSoftPenalties(fastestAvoidHw, kept),
       mildDetourSoftPenalties(graph, kept),
     ]);
-    const extra = routeWith(stacked);
+    const extraRaw = routeWith(stacked);
+    const extra = extraRaw ? stripOutAndBackSpurs(extraRaw) : null;
     if (
       extra &&
       passesScenicQualityBar(extra, primary) &&

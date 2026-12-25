@@ -29,6 +29,13 @@ const SPUR_SEARCH_RADIUS_METERS = 4000;
 const SPUR_MAX_EXTENT_METERS = 8000;
 /** Soft ban when approaching the spur entrance (must not use the spur itself). */
 const SPUR_APPROACH_PENALTY = 40;
+/**
+ * Near-hard ban for spur edges on the approach-to-entrance leg. Short stubs
+ * (~13 m) must not win with a soft ×40 penalty — arriving across a spur edge
+ * means the finish leg immediately reverses it (out-and-back). Still finite so
+ * a disconnected approach can fall back rather than fail entirely.
+ */
+const SPUR_APPROACH_ENTRANCE_BAN = 1e6;
 
 /** Edges that may join seed segments into one corridor (incl. short stubs). */
 function isSpurCorridorEdge(edge: GraphEdge): boolean {
@@ -135,6 +142,8 @@ export function findScenicPathWithCorridorCompletion(
 ): GraphPath | null {
   // Draft path (with destination spur if available) so we can detect a long
   // high-twist secondary canyon to complete from its primary entrance.
+  // Destination-spur edges are near-hard-banned on the approach so Dijkstra
+  // cannot enter the entrance across a stub the finish leg would reverse.
   const draft = destinationSpur
     ? routeViaNodes(
         graph,
@@ -142,9 +151,10 @@ export function findScenicPathWithCorridorCompletion(
         endNodeId,
         profile,
         [destinationSpur.entranceNodeId],
-        [destinationSpur.edgeIds],
+        [],
         undefined,
-        edgePenalties
+        edgePenalties,
+        [destinationSpur.edgeIds]
       )
     : findBestPath(graph, startNodeId, endNodeId, profile, edgePenalties);
   if (!draft) return null;
@@ -158,7 +168,12 @@ export function findScenicPathWithCorridorCompletion(
   // otherwise finish retraverses those stubs and creates an out-and-back.
   const canyonApproachBan = buildCanyonApproachBan(graph, canyon);
   const banOnApproach = [canyonApproachBan];
-  if (destinationSpur) banOnApproach.push(destinationSpur.edgeIds);
+  // Destination spur: hard-ban on first approach leg; soft-ban stays for any
+  // additional soft sets. Canyon bans remain soft (large geographic set).
+  const hardBanOnApproach: Set<string>[] = [];
+  if (destinationSpur) {
+    hardBanOnApproach.push(destinationSpur.edgeIds);
+  }
 
   const vias: number[] = [canyon.entranceNodeId];
   const banBetweenVias: Array<Set<string> | undefined> = [undefined];
@@ -177,7 +192,8 @@ export function findScenicPathWithCorridorCompletion(
     vias,
     banOnApproach,
     banBetweenVias,
-    edgePenalties
+    edgePenalties,
+    hardBanOnApproach
   );
   if (!viaMouth) {
     return stripOutAndBackSpurs(draft);
@@ -365,6 +381,9 @@ export function travelProjection(
  * Route start → via1 → via2 → … → end.
  * `banOnFirstLeg` applies only to start→first via.
  * `banBetweenVias[i]` applies to the leg arriving at vias[i] (i>=1) / from previous.
+ * `hardBanOnFirstLeg` edges are near-hard-banned on the approach leg (destination
+ * spur corridor) so Dijkstra cannot arrive at the entrance across an edge the
+ * finish leg would immediately reverse.
  */
 function routeViaNodes(
   graph: RoadGraph,
@@ -374,7 +393,8 @@ function routeViaNodes(
   vias: number[],
   banOnFirstLeg: Set<string>[] = [],
   banBetweenVias: Array<Set<string> | undefined> = [],
-  softEdgePenalties?: Map<string, number>
+  softEdgePenalties?: Map<string, number>,
+  hardBanOnFirstLeg: Set<string>[] = []
 ): GraphPath | null {
   const waypoints = [...vias, endNodeId];
   let from = startNodeId;
@@ -390,10 +410,17 @@ function routeViaNodes(
           penalties.set(id, Math.max(penalties.get(id) ?? 1, SPUR_APPROACH_PENALTY))
         )
       );
+      hardBanOnFirstLeg.forEach(set =>
+        set.forEach(id =>
+          penalties.set(id, Math.max(penalties.get(id) ?? 1, SPUR_APPROACH_ENTRANCE_BAN))
+        )
+      );
     } else {
+      // Legs that arrive at a destination-spur entrance: near-hard-ban spur
+      // edges so we never enter across a stub the finish leg reverses.
       const ban = banBetweenVias[i];
       ban?.forEach(id =>
-        penalties.set(id, Math.max(penalties.get(id) ?? 1, SPUR_APPROACH_PENALTY))
+        penalties.set(id, Math.max(penalties.get(id) ?? 1, SPUR_APPROACH_ENTRANCE_BAN))
       );
     }
     const leg = findBestPath(
@@ -404,7 +431,9 @@ function routeViaNodes(
       penalties.size > 0 ? penalties : undefined
     );
     if (!leg) return null;
-    combined = combined ? concatenatePaths(combined, leg) : leg;
+    // Strip at each join so approach→finish reverse stubs (including those
+    // walked opposite OSM from/to) never survive into diversity filtering.
+    combined = stripOutAndBackSpurs(combined ? concatenatePaths(combined, leg) : leg);
     from = to;
   }
   return combined;

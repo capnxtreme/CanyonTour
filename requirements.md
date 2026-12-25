@@ -263,10 +263,15 @@ Requirements that drive the graph router and share-URL pins:
    backward pruning.
 7. **No retracing / contiguous routes**: Dijkstra never revisits a node within
    a single search. Across concatenated corridor-completion legs, out-and-back
-   spurs (reversed undirected edges on the same road) are stripped, and canyon-
-   mouth completion is abandoned if it would still backtrack — prefer a
-   contiguous mid-corridor entry over tagging a mouth that forces a spur.
-   Mild residential parallels off a primary are cost-penalized.
+   spurs are stripped using *travelled* direction from `nodeIds` (not stored
+   OSM `from`/`to` — undirected edges reused opposite their OSM orientation
+   must still collapse). Destination-spur approaches near-hard-ban spur edges
+   so they cannot enter the entrance across a stub the finish leg reverses.
+   Stripping runs on Option 1 and every alternate before retrace / scenic-
+   quality / corridor-diversity filters. Canyon-mouth completion is abandoned
+   if it would still backtrack — prefer a contiguous mid-corridor entry over
+   tagging a mouth that forces a spur. Mild residential parallels off a
+   primary are cost-penalized.
 8. **Offline-safe tests**: router scoring and waypoint placement covered by
    synthetic / fixture tests in CI (no live Overpass or Google required).
 

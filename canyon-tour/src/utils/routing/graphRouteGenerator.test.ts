@@ -8,13 +8,15 @@ import {
   roadLabelFromTags,
   selectCorridorDiversePaths,
   summarizeProminentRoads,
+  passesScenicQualityBar,
 } from './graphRouteGenerator';
-import { buildRoadGraph } from './roadGraph';
+import { buildRoadGraph, GraphEdge } from './roadGraph';
 import {
   findBestPath,
   findFastestPath,
   pathOverlapFraction,
   CORE_SCENIC_PROFILE,
+  GraphPath,
   pathUsesMotorwayEdges,
   scenicPathAvoidsHighways,
 } from './graphRouter';
@@ -23,6 +25,7 @@ import {
   findDestinationScenicSpur,
   findScenicPathWithCorridorCompletion,
 } from './scenicSpur';
+import { hasUndirectedRetrace, stripOutAndBackSpurs } from './pathContiguity';
 import { Coordinates } from '../../types';
 import { getDirections } from '../../services/googleMapsService';
 import { makeMockDirectionsResult } from '../../testUtils/mockDirections';
@@ -293,6 +296,84 @@ describe('corridor-diverse selection + titles', () => {
     expect(hasPartial).toBe(true);
     expect(hasFull).toBe(true);
     expect(roadNames.flat().length).toBeGreaterThan(2);
+  });
+
+  test('direction-aware spur-stub strip keeps corridor diversity instead of dropping to 1 option', () => {
+    // Simulates destination-spur completion that approaches the entrance
+    // across a short stub opposite its stored OSM from/to, then immediately
+    // reverses on the finish leg. Before direction-aware stripping,
+    // hasUndirectedRetrace / passesScenicQualityBar rejected every alternate.
+    const mkEdge = (
+      from: number,
+      to: number,
+      lengthMeters: number,
+      name: string,
+      twistiness = 2.5
+    ): GraphEdge => ({
+      id: `${from}-${to}-${name}`,
+      wayId: from * 100 + to,
+      from,
+      to,
+      geometry: [
+        { lat: 0, lon: from },
+        { lat: 0, lon: to },
+      ],
+      lengthMeters,
+      twistiness,
+      highway: 'secondary',
+      tags: { name, highway: 'secondary', lanes: '2', maxspeed: '45 mph' },
+      penalty: 0,
+    });
+
+    const primaryShared = mkEdge(1, 2, 5000, 'Shared Canyon');
+    const primarySouth = mkEdge(2, 3, 8000, 'South Mesa');
+    const primary: GraphPath = {
+      edges: [primaryShared, primarySouth],
+      nodeIds: [1, 2, 3],
+      totalLengthMeters: 13000,
+      averageTwistiness: 2.5,
+    };
+
+    const north = mkEdge(2, 3, 9000, 'North Ridge');
+    north.id = '2-3-North Ridge';
+    const stub = mkEdge(2, 9, 13, 'SpurStub', 0.2); // OSM 2→9
+    // Alternate walks stub opposite OSM (9→2) into the join, then reverses.
+    const spikedAlternate: GraphPath = {
+      edges: [primaryShared, stub, stub, north],
+      nodeIds: [1, 2, 9, 2, 3],
+      totalLengthMeters: 5000 + 13 + 13 + 9000,
+      averageTwistiness: 2.4,
+    };
+
+    expect(hasUndirectedRetrace(spikedAlternate)).toBe(true);
+    expect(passesScenicQualityBar(spikedAlternate, primary)).toBe(false);
+
+    const cleaned = stripOutAndBackSpurs(spikedAlternate);
+    expect(hasUndirectedRetrace(cleaned)).toBe(false);
+    expect(cleaned.nodeIds).toEqual([1, 2, 3]);
+    expect(passesScenicQualityBar(cleaned, primary)).toBe(true);
+    expect(pathOverlapFraction(cleaned, primary)).toBeLessThanOrEqual(0.75);
+
+    // Live diversity on the multi-corridor network still returns >1 option
+    // (regression: stub-filtering must not collapse selection to Option 1 only).
+    const graph = buildRoadGraph(buildMultiCorridorSwapNetwork());
+    const livePrimary =
+      findScenicPathWithCorridorCompletion(
+        graph,
+        NODE_A_ID,
+        NODE_B_ID,
+        CORE_SCENIC_PROFILE,
+        null
+      ) ?? findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
+    const kept = selectCorridorDiversePaths(
+      graph,
+      NODE_A_ID,
+      NODE_B_ID,
+      CORE_SCENIC_PROFILE,
+      null,
+      livePrimary
+    );
+    expect(kept.length).toBeGreaterThanOrEqual(2);
   });
 
   test('roadLabelFromTags and summarizeProminentRoads dedupe equivalent highway designations', () => {

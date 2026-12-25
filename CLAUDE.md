@@ -218,7 +218,11 @@ interface RouteOption {
 
 ### Name-Free Logic Rule
 - Routing decisions use only OSM metadata (highway class, lanes, maxspeed,
-  surface, access, geometry). Street names appear only in UI labels.
+  surface, access, geometry). Street names appear only in UI labels —
+  except corridor-continuity in `findBestPath`, which may compare OSM
+  `name`/`ref` for **equality only** (same label → stay; different short
+  named hops → soft switch cost). Never hardcode or prefer a specific
+  street name or region.
 
 ## External Dependencies
 

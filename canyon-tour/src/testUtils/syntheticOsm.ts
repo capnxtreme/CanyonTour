@@ -417,6 +417,176 @@ export function buildMultiCorridorSwapNetwork(): { elements: any[] } {
 }
 
 /**
+ * Flowing arterial vs a short high-intersection suburban zig-zag of many
+ * differently named collector segments. Models long-drive pin-budget
+ * starvation (El Mirlo / Barsby / Jade Coast peels): the zig-zag is slightly
+ * shorter and tagged scenic-friendly (secondary), but dense junctions +
+ * frequent road-name switches must lose to the contiguous arterial.
+ *
+ *   A ── Flowing Arterial (one named primary, sparse junctions) ── B
+ *   A ── Side1 ─ Side2 ─ … ─ SideN (short secondaries + stubs) ── B
+ */
+export function buildArterialVsSuburbanZigZagNetwork(): { elements: any[] } {
+  const elements: any[] = [];
+  const addNode = (id: number, lat: number, lon: number) => {
+    elements.push({ type: 'node', id, lat, lon });
+  };
+
+  const westLon = -117.05;
+  const eastLon = -116.93; // ~11 km
+  const baseLat = 32.85;
+  // ~550 m hops — short enough for intersection-density friction (<1 km).
+  const steps = 18;
+
+  addNode(NODE_A_ID, baseLat, westLon);
+  addNode(NODE_B_ID, baseLat, eastLon);
+
+  // Contiguous arterial: few vertices → long edges, one name, ideal speed.
+  const arterialIds = [NODE_A_ID];
+  for (let i = 1; i <= 3; i++) {
+    const id = 100 + i;
+    addNode(id, baseLat, westLon + (eastLon - westLon) * (i / 4));
+    arterialIds.push(id);
+  }
+  arterialIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 8100,
+    nodes: arterialIds,
+    tags: {
+      highway: 'primary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '50 mph',
+      name: 'Flowing Arterial',
+    },
+  });
+
+  // Suburban zig-zag: many short differently named secondaries + side stubs
+  // so each junction has degree ≥ 3 (intersection-density friction).
+  let prevId = NODE_A_ID;
+  for (let i = 1; i <= steps; i++) {
+    const junctionId = 200 + i;
+    const lon = westLon + (eastLon - westLon) * (i / (steps + 1));
+    // Mild wiggle — enough geometry to look "scenic" without being a canyon.
+    const lat = baseLat + 0.008 + (i % 2 === 1 ? 0.0012 : -0.0004);
+    addNode(junctionId, lat, lon);
+
+    elements.push({
+      type: 'way',
+      id: 8200 + i,
+      nodes: [prevId, junctionId],
+      tags: {
+        highway: 'secondary',
+        lanes: '2',
+        surface: 'asphalt',
+        maxspeed: '30 mph',
+        // Distinct name each hop — models frequent suburban road switches.
+        name: `Suburb Peel ${i}`,
+      },
+    });
+
+    // Dead-end stub off the junction → raises intersection degree.
+    const stubId = 400 + i;
+    addNode(stubId, lat + 0.0025, lon + 0.0004);
+    elements.push({
+      type: 'way',
+      id: 8300 + i,
+      nodes: [junctionId, stubId],
+      tags: {
+        highway: 'residential',
+        lanes: '2',
+        surface: 'asphalt',
+        maxspeed: '25 mph',
+        name: `Culdesac ${i}`,
+      },
+    });
+
+    prevId = junctionId;
+  }
+  // Final hop into B (another name switch).
+  elements.push({
+    type: 'way',
+    id: 8299,
+    nodes: [prevId, NODE_B_ID],
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '30 mph',
+      name: 'Last Suburb Peel',
+    },
+  });
+
+  return { elements };
+}
+
+/**
+ * Sustained rural canyon corridor vs a parallel straight highway. Confirms
+ * anti-suburban continuity / junction friction never suppresses real canyons.
+ *
+ *   A ── Rural Canyon Rd (long twisty secondary) ── B
+ *   A ── Parallel Highway (straight primary) ──── B
+ */
+export function buildRuralCanyonVsHighwayNetwork(): { elements: any[] } {
+  const elements: any[] = [];
+  const addNode = (id: number, lat: number, lon: number) => {
+    elements.push({ type: 'node', id, lat, lon });
+  };
+
+  const westLon = -117.1;
+  const eastLon = -116.85; // ~23 km
+  const baseLat = 32.9;
+
+  addNode(NODE_A_ID, baseLat, westLon);
+  addNode(NODE_B_ID, baseLat, eastLon);
+
+  const highwayIds = [NODE_A_ID];
+  for (let i = 1; i <= 5; i++) {
+    const id = 100 + i;
+    addNode(id, baseLat - 0.01, westLon + (eastLon - westLon) * (i / 6));
+    highwayIds.push(id);
+  }
+  highwayIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 9100,
+    nodes: highwayIds,
+    tags: {
+      highway: 'primary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '55 mph',
+      name: 'Parallel Highway',
+    },
+  });
+
+  const canyonIds = [NODE_A_ID];
+  const steps = 18;
+  for (let i = 1; i < steps; i++) {
+    const id = 200 + i;
+    const lat = baseLat + (i % 2 === 1 ? 0.018 : 0);
+    addNode(id, lat, westLon + (eastLon - westLon) * (i / steps));
+    canyonIds.push(id);
+  }
+  canyonIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 9200,
+    nodes: canyonIds,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '45 mph',
+      name: 'Rural Canyon Rd',
+    },
+  });
+
+  return { elements };
+}
+
+/**
  * Two corridors where the alternative is travel-time competitive (so
  * divergence / pruning may emit no pin) while remaining a distinct scenic
  * option. Used to assert unique-corridor lock pins on Option 2+.

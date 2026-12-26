@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  buildDiscoveryAroundOverpassQuery,
   buildPartialOverpassQuery,
   buildScenicOverpassQuery,
   clearAllOsmCaches,
@@ -73,6 +74,26 @@ describe('buildScenicOverpassQuery', () => {
 
     expect(query).toContain('["tracktype"!~"."]');
     expect(query).toContain('["surface"!~"unpaved|gravel');
+  });
+});
+
+describe('buildDiscoveryAroundOverpassQuery', () => {
+  it('includes border-control features in the same Overpass round-trip', () => {
+    const query = buildDiscoveryAroundOverpassQuery(START, 75);
+
+    expect(query).toContain('way["highway"~"^(motorway|trunk|primary|secondary|tertiary');
+    expect(query).toContain(`(around:75000,${START.lat},${START.lon})`);
+    expect(query).toContain('out body;');
+    expect(query).toContain('out skel qt;');
+    // Border features are printed with tags AFTER skel so tags survive.
+    expect(query).toContain('node["barrier"="border_control"]');
+    expect(query).toContain('node["amenity"="customs"]');
+    expect(query).toContain('way["barrier"="border_control"]');
+    expect(query).toContain('way["border_type"="nation"]');
+    const skelIdx = query.indexOf('out skel qt;');
+    const borderIdx = query.indexOf('node["barrier"="border_control"]');
+    expect(skelIdx).toBeGreaterThan(-1);
+    expect(borderIdx).toBeGreaterThan(skelIdx);
   });
 });
 

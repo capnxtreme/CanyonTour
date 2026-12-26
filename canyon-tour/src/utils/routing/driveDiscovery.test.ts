@@ -327,7 +327,7 @@ describe('DRIVE_LENGTH_SPECS', () => {
   test('maps pills to search radii and distance bands', () => {
     expect(DRIVE_LENGTH_SPECS['1hr'].searchRadiusKm).toBe(45);
     expect(DRIVE_LENGTH_SPECS['2hrs'].searchRadiusKm).toBe(75);
-    expect(DRIVE_LENGTH_SPECS['3plus'].searchRadiusKm).toBe(110);
+    expect(DRIVE_LENGTH_SPECS['3plus'].searchRadiusKm).toBe(100);
     expect(DRIVE_LENGTH_SPECS['2hrs'].minMiles).toBe(65);
     expect(DRIVE_LENGTH_SPECS['2hrs'].maxMiles).toBe(105);
   });

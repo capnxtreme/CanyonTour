@@ -1,16 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  buildArterialTileOverpassQuery,
   buildDiscoveryAroundOverpassQuery,
+  buildDiscoveryLocalsAndBordersQuery,
   buildPartialOverpassQuery,
   buildScenicOverpassQuery,
   clearAllOsmCaches,
   clearOsmRoadCache,
   executeHedgedOverpassQuery,
+  fetchMissingArterialTiles,
+  mapWithConcurrency,
   osmClient,
   OVERPASS_ATTEMPT_TIMEOUT_MS,
   OVERPASS_ENDPOINTS,
   OVERPASS_HEDGE_DELAY_MS,
+  OVERPASS_TILE_CONCURRENCY,
   RESIDENTIAL_AROUND_METERS,
+  WIDE_QUERY_TILE_THRESHOLD,
 } from './osmClient';
 import {
   osmLocalCacheKey,
@@ -94,6 +100,76 @@ describe('buildDiscoveryAroundOverpassQuery', () => {
     const borderIdx = query.indexOf('node["barrier"="border_control"]');
     expect(skelIdx).toBeGreaterThan(-1);
     expect(borderIdx).toBeGreaterThan(skelIdx);
+  });
+});
+
+describe('buildArterialTileOverpassQuery', () => {
+  it('emits a single arterial bbox with no residential / unclassified', () => {
+    const tile = osmTileKey(32.75, -116.9);
+    const query = buildArterialTileOverpassQuery(tile);
+    expect(query).toBeTruthy();
+    expect(query!).toContain('(32.5,-117,33,-116.5)');
+    expect(query!).toContain(
+      'way["highway"~"^(motorway|trunk|primary|secondary|tertiary|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link)$"]'
+    );
+    expect(query!).not.toContain('residential');
+    expect(query!).not.toContain('|unclassified|');
+    expect(query!).not.toContain('^(residential|unclassified)$');
+  });
+});
+
+describe('buildDiscoveryLocalsAndBordersQuery', () => {
+  it('fetches only start locals + border features (no wide arterials)', () => {
+    const query = buildDiscoveryLocalsAndBordersQuery(START, 100);
+    expect(query).toContain('^(residential|unclassified)$');
+    expect(query).toContain(`(around:${RESIDENTIAL_AROUND_METERS},${START.lat},${START.lon})`);
+    expect(query).toContain('node["barrier"="border_control"]');
+    expect(query).not.toContain('motorway|trunk|primary');
+  });
+});
+
+describe('mapWithConcurrency / fetchMissingArterialTiles', () => {
+  it('caps Overpass tile concurrency at 2', () => {
+    expect(OVERPASS_TILE_CONCURRENCY).toBe(2);
+    expect(WIDE_QUERY_TILE_THRESHOLD).toBe(4);
+  });
+
+  it('runs at most N workers at a time', async () => {
+    let inflight = 0;
+    let maxInflight = 0;
+    const items = [1, 2, 3, 4, 5, 6];
+    const results = await mapWithConcurrency(items, 2, async item => {
+      inflight += 1;
+      maxInflight = Math.max(maxInflight, inflight);
+      await new Promise(r => setTimeout(r, 20));
+      inflight -= 1;
+      return item * 10;
+    });
+    expect(results).toEqual([10, 20, 30, 40, 50, 60]);
+    expect(maxInflight).toBeLessThanOrEqual(2);
+  });
+
+  it('retries failed tiles with backoff and continues on peripheral failure', async () => {
+    const tiles = [
+      osmTileKey(39.7, -105.0),
+      osmTileKey(40.5, -105.8), // far / peripheral relative to Denver-ish center
+    ];
+    let calls = 0;
+    const executeQuery = async () => {
+      calls += 1;
+      if (calls <= 2) return null; // first tile fails then succeeds
+      return { elements: [{ type: 'way', id: calls, tags: { highway: 'secondary' } }] };
+    };
+
+    const result = await fetchMissingArterialTiles(tiles, {
+      concurrency: 1,
+      center: { lat: 39.7392, lon: -104.9903 },
+      radiusKm: 100,
+      executeQuery,
+    });
+
+    expect(result.hits.size).toBeGreaterThanOrEqual(1);
+    expect(calls).toBeGreaterThanOrEqual(2);
   });
 });
 
@@ -227,6 +303,20 @@ describe('executeHedgedOverpassQuery', () => {
     const result = await executeHedgedOverpassQuery('query');
     expect(result).toBeNull();
     expect(fetch).toHaveBeenCalledTimes(OVERPASS_ENDPOINTS.length);
+  });
+
+  it('accepts empty payloads when acceptEmpty is set (ocean tiles)', async () => {
+    (fetch as ReturnType<typeof vi.fn>).mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ elements: [] }),
+    });
+
+    const rejected = await executeHedgedOverpassQuery('query');
+    expect(rejected).toBeNull();
+
+    const accepted = await executeHedgedOverpassQuery('query', { acceptEmpty: true });
+    expect(accepted).toEqual({ elements: [] });
   });
 
   it('keeps a 60s client abort budget and a ~7s hedge delay', () => {
@@ -451,20 +541,26 @@ describe('osmClient.fetchRoadData', () => {
     const coverage = tilesCoveringRing(corridor.ring);
     expect(coverage.tileKeys.length).toBeGreaterThan(1);
 
-    const cachedTile = coverage.tileKeys[0];
-    const missingTiles = coverage.tileKeys.slice(1);
+    // Leave ≤ WIDE_QUERY_TILE_THRESHOLD missing so the bundled partial path runs.
+    const cachedTiles = coverage.tileKeys.slice(0, Math.max(0, coverage.tileKeys.length - 2));
+    const missingTiles = coverage.tileKeys.slice(cachedTiles.length);
+    expect(missingTiles.length).toBeGreaterThan(0);
+    expect(missingTiles.length).toBeLessThanOrEqual(WIDE_QUERY_TILE_THRESHOLD);
+
     const cachedWay = {
       type: 'way',
       id: 10,
       tags: { highway: 'secondary' },
       nodes: [1],
     };
-    await writeOsmTileCache(
-      cachedTile,
-      { elements: [cachedWay, { type: 'node', id: 1, lat: 32.8, lon: -116.9 }] },
-      Date.now(),
-      true
-    );
+    for (const cachedTile of cachedTiles) {
+      await writeOsmTileCache(
+        cachedTile,
+        { elements: [cachedWay, { type: 'node', id: 1, lat: 32.8, lon: -116.9 }] },
+        Date.now(),
+        true
+      );
+    }
     await writeOsmLocalCache(START, {
       elements: [{ type: 'way', id: 20, tags: { highway: 'residential' }, nodes: [2] }],
     });
@@ -498,11 +594,68 @@ describe('osmClient.fetchRoadData', () => {
     const query = decodePostedQuery((fetch as ReturnType<typeof vi.fn>).mock.calls[0][1]);
     // Partial path uses tile bboxes, not the rotated corridor polygon.
     expect(query).not.toContain('(poly:');
-    expect(missingTiles.length).toBeGreaterThan(0);
     expect(query).toContain('tertiary');
+    expect(query).not.toContain('residential');
     const ids = (result?.elements ?? []).map((e: { id?: number }) => e.id);
     expect(ids.filter(id => id === 10)).toHaveLength(1);
     expect(ids).toContain(11);
     expect(ids).toContain(20);
+  });
+
+  it('throttles wide missing-tile backfills to ≤2 concurrent Overpass calls', async () => {
+    const corridor = buildRotatedCorridorPolygon(START, END);
+    const coverage = tilesCoveringRing(corridor.ring);
+    expect(coverage.tileKeys.length).toBeGreaterThan(WIDE_QUERY_TILE_THRESHOLD);
+
+    // Cache nothing — but force the non-cold path by writing one incomplete? 
+    // Cold start uses polygon. Seed one complete tile so we take the partial path.
+    await writeOsmTileCache(
+      coverage.tileKeys[0],
+      {
+        elements: [
+          { type: 'way', id: 1, tags: { highway: 'secondary' }, nodes: [1] },
+          { type: 'node', id: 1, lat: 32.8, lon: -116.9 },
+        ],
+      },
+      Date.now(),
+      true
+    );
+    await writeOsmLocalCache(START, {
+      elements: [{ type: 'way', id: 20, tags: { highway: 'residential' }, nodes: [2] }],
+    });
+    await writeOsmLocalCache(END, {
+      elements: [{ type: 'way', id: 21, tags: { highway: 'residential' }, nodes: [3] }],
+    });
+
+    let inflight = 0;
+    let maxInflight = 0;
+    (fetch as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+      inflight += 1;
+      maxInflight = Math.max(maxInflight, inflight);
+      await new Promise(r => setTimeout(r, 15));
+      inflight -= 1;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          elements: [
+            { type: 'way', id: 99, tags: { highway: 'tertiary' }, nodes: [9] },
+            { type: 'node', id: 9, lat: 32.9, lon: -116.8 },
+          ],
+        }),
+      };
+    });
+
+    const result = await osmClient.fetchRoadData(START, END);
+    expect(result).toBeTruthy();
+    expect(fetch).toHaveBeenCalled();
+    // One request per missing tile (hedge not needed when first mirror wins fast).
+    expect((fetch as ReturnType<typeof vi.fn>).mock.calls.length).toBe(
+      coverage.tileKeys.length - 1
+    );
+    expect(maxInflight).toBeLessThanOrEqual(OVERPASS_TILE_CONCURRENCY);
+    const query = decodePostedQuery((fetch as ReturnType<typeof vi.fn>).mock.calls[0][1]);
+    expect(query).not.toContain('(poly:');
+    expect(query).not.toContain('residential');
   });
 });

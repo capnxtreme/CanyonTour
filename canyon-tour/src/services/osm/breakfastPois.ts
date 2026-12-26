@@ -10,6 +10,16 @@ import { executeHedgedOverpassQuery } from './osmClient';
 /** Search radius around each canyon apex for breakfast/coffee POIs (meters). */
 export const BREAKFAST_POI_RADIUS_METERS = 10_000;
 
+/**
+ * Cap apex centers in one POI Overpass round-trip. 9 corridors × 10 km circles
+ * across a metro foothills belt is a heavy multi-around query; 6 is enough for
+ * the first discovery page plus a spare.
+ */
+export const MAX_BREAKFAST_POI_CENTERS = 6;
+
+/** Collapse apexes closer than this (meters) before querying Overpass. */
+export const BREAKFAST_POI_CENTER_DEDUPE_METERS = 4_000;
+
 /** Default Overpass server timeout for the tiny batched POI query. */
 const POI_SERVER_TIMEOUT_SECONDS = 25;
 
@@ -188,16 +198,44 @@ export function pickBestBreakfastNear(
 }
 
 /**
+ * Keep the first N apexes after dropping near-duplicates. Pure geometry —
+ * never prefers a town or café by name.
+ */
+export function selectBreakfastPoiCenters(
+  centers: Coordinates[],
+  options?: {
+    maxCenters?: number;
+    dedupeMeters?: number;
+  }
+): Coordinates[] {
+  const maxCenters = options?.maxCenters ?? MAX_BREAKFAST_POI_CENTERS;
+  const dedupeMeters = options?.dedupeMeters ?? BREAKFAST_POI_CENTER_DEDUPE_METERS;
+  const selected: Coordinates[] = [];
+  for (const center of centers) {
+    if (selected.length >= maxCenters) break;
+    const tooClose = selected.some(
+      existing => calculateDistance(existing, center) < dedupeMeters
+    );
+    if (tooClose) continue;
+    selected.push(center);
+  }
+  return selected;
+}
+
+/**
  * One batched Overpass query: small circles around each canyon apex.
  * Nodes + ways (centroids from first tagged node) with a real `name`.
+ * Centers are deduped + capped so 3+ hrs discovery never asks for a
+ * mega multi-around dump across an entire metro foothills belt.
  */
 export function buildBreakfastPoiOverpassQuery(
   centers: Coordinates[],
   radiusMeters: number = BREAKFAST_POI_RADIUS_METERS
 ): string | null {
-  if (centers.length === 0) return null;
+  const capped = selectBreakfastPoiCenters(centers);
+  if (capped.length === 0) return null;
 
-  const clauses = centers.flatMap(c => {
+  const clauses = capped.flatMap(c => {
     const around = `(around:${Math.round(radiusMeters)},${c.lat},${c.lon})`;
     return [
       `node["amenity"~"^(cafe|restaurant|bakery)$"]["name"]${around};`,

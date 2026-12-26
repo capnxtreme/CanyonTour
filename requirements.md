@@ -95,13 +95,20 @@ A web application that helps users plan and share scenic canyon drives with frie
    under the inputs: drive-length pills (`~1 hr` / `~2 hrs` default /
    `3+ hrs`) and a two-option finish toggle (**Breakfast / Coffee** default
    vs **Scenic loop**). Algorithm is canyons-first, food-second:
-   - Regional arterial Overpass fetch around Start (radii ~45 / 75 / 110 km)
+   - Regional arterial Overpass fetch around Start (radii ~45 / 75 / 100 km)
      reusing the 0.5° IndexedDB tile cache (same highway filter as corridor
-     routing — no wide unclassified/residential bloat). The same Overpass
-     round-trip also pulls `barrier=border_control`, `amenity=customs`, and
-     `border_type=nation` features (tags printed after `out skel qt`) so the
-     discovery graph can sever true international crossings with **zero extra
-     network hops**.
+     routing — no wide unclassified/residential bloat). Wide/metro radii use
+     **disk** tile coverage (not AABB corners) and fetch missing arterial
+     tiles with **concurrency ≤2** plus backoff on 429/504; peripheral tile
+     failures continue gracefully. Residential/unclassified stay in a tiny
+     local buffer at Start only. Tile cache keys are arterial-tier
+     (`tile:a:…`, IDB v3) so slim tiles never collide with older payloads.
+     Border-control features (`barrier=border_control`, `amenity=customs`,
+     `border_type=nation`) are pulled alongside locals (tags after
+     `out skel qt`) so the discovery graph can sever true international
+     crossings with **zero extra network hops**. Breakfast POI Overpass
+     queries cap/dedupe apex centers (≤6) so 3+ hrs never fans out a giant
+     multi-around metro dump.
    - **International-border guard** (general — never street names): discovery
      drops highway ways whose geometry leaves the starting country (compact
      US polygon when Start is in the US), severs the graph only at
@@ -274,10 +281,14 @@ Requirements that drive the graph router and share-URL pins:
    **hedged** multi-mirror requests: start mirror #1 immediately; if it fails
    fast (429/5xx/network/empty) or has not returned valid response headers
    within ~7s, race the next mirror in parallel; first non-empty JSON wins and
-   slower in-flight mirrors are aborted. Persist an in-memory corridor cache
-   plus IndexedDB (7-day TTL): exact corridors, reusable **0.5° geographic
-   tiles** (complete bbox fills only), endpoint local buffers, and region
-   AABB coverage so a nearby Start→End (e.g. Hooleys→Barona after
+   slower in-flight mirrors are aborted. When **more than 4** regional 0.5°
+   tiles are missing (long A→B corridors or wide meetup discovery), fetch
+   arterial tiles individually with **concurrency ≤2**, exponential backoff
+   on total mirror failure, and continue if only peripheral tiles fail.
+   Persist an in-memory corridor cache plus IndexedDB (7-day TTL): exact
+   corridors, reusable **0.5° geographic tiles** keyed by arterial filter
+   tier (`tile:a:…`, complete bbox fills only), endpoint local buffers, and
+   region AABB coverage so a nearby Start→End (e.g. Hooleys→Barona after
    Hooleys→Wynola) can merge cached tiles / a covering region with **0 network
    calls** (graceful no-op when `indexedDB` is unavailable). If every mirror
    fails, the UI must show a clear error (not spin forever).

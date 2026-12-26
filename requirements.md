@@ -357,7 +357,13 @@ Requirements that drive the graph router and share-URL pins:
    different second) and full canyon swaps can surface. Diversity search
    also soft-penalizes avoid=highways fastest arterials and unused
    mild/low-twist connectors (name-free) so alternatives do not collapse to
-   Route-67-style shortcuts or Alpine suburban peels. Candidates are ranked
+   Route-67-style shortcuts or Alpine suburban peels. When a diversity pass
+   is rejected **only** because overlap with an accepted option exceeds 75%
+   (penalty too weak to leave a sticky high-scoring half/segment), the same
+   edge mask is retried at escalating absolute multipliers (`4.5×`, then
+   `6.0×`). Escalation stops immediately if a stronger multiplier fails the
+   scenic quality bar — never force a low-scenic highway just to fill a
+   third slot. Option 1's routing is never retuned. Candidates are ranked
    to prefer partial corridor swaps, then kept at ≤3 options with ≤75%
    edge-length overlap under the same scenic quality bar. Labels are
    auto-derived from the 2–3 most distinctive OSM `name`/`ref` roads

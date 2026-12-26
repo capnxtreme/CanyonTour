@@ -43,8 +43,8 @@ const CORRIDORS: { name: string; start: Coordinates; end: Coordinates; cache: st
   },
   {
     name: 'San Jose → Santa Cruz',
-    start: { lat: 37.3382, lon: -121.8863 },
-    end: { lat: 36.9741, lon: -122.0308 },
+    start: { lat: 37.3361663, lon: -121.890591 },
+    end: { lat: 36.9743626, lon: -122.0294673 },
     cache: '/tmp/canyontour_sanjose_santacruz_osm.json',
   },
 ];

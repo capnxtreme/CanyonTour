@@ -415,6 +415,132 @@ export function buildMultiCorridorSwapNetwork(): { elements: any[] } {
 }
 
 /**
+ * Sticky second-leg network for adaptive diversity-penalty escalation:
+ *
+ *   A ── Shared Canyon Rd (twisty) ── J ── Preferred Mesa Rd (~11 km) ── B
+ *                                     └── Sticky Ridge Rd (~40 km scenic) ── B
+ *   A ── West Fork Canyon (full alternate) ──────────────────────────────── B
+ *
+ * Option 1 = Shared + Preferred. Soft-penalizing the second-half interior at
+ * the base 3.5× still keeps Preferred (length ratio ~3.6–4.0 leaves Preferred
+ * cheaper), so the pass duplicates Option 1. Escalating to 4.5× on the same
+ * mask flips Dijkstra onto Sticky Ridge while retaining Shared — models
+ * Hooleys→Farmhouse where 3.5× never leaves CA-79 but 4.5× discovers Sunrise.
+ */
+export function buildStickySecondLegEscalationNetwork(): { elements: any[] } {
+  const elements: any[] = [];
+  const addNode = (id: number, lat: number, lon: number) => {
+    elements.push({ type: 'node', id, lat, lon });
+  };
+
+  // Shared ~12 km, Preferred ~11 km, Sticky ~40 km (large northern detour).
+  const westLon = -117.05;
+  const midLon = -116.92;
+  const eastLon = -116.8;
+  const baseLat = 32.7;
+  const junctionId = 50;
+
+  addNode(NODE_A_ID, baseLat, westLon);
+  addNode(junctionId, baseLat, midLon);
+  addNode(NODE_B_ID, baseLat, eastLon);
+
+  const sharedIds = [NODE_A_ID];
+  for (let i = 1; i < 20; i++) {
+    const id = 100 + i;
+    addNode(id, zigLat(baseLat, i), westLon + (midLon - westLon) * (i / 20));
+    sharedIds.push(id);
+  }
+  sharedIds.push(junctionId);
+  elements.push({
+    type: 'way',
+    id: 7100,
+    nodes: sharedIds,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '45 mph',
+      name: 'Shared Canyon Rd',
+    },
+  });
+
+  // Preferred second leg: short high-twist — wins Option 1 and sticks at 3.5×.
+  const preferredIds = [junctionId];
+  for (let i = 1; i < 20; i++) {
+    const id = 300 + i;
+    addNode(id, zigLat(baseLat, i, -CANYON_ZIG_AMP), midLon + (eastLon - midLon) * (i / 20));
+    preferredIds.push(id);
+  }
+  preferredIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 7300,
+    nodes: preferredIds,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '45 mph',
+      name: 'Preferred Mesa Rd',
+    },
+  });
+
+  // Sticky scenic alternate: length ratio ~3.7–4.2× Preferred so base 3.5×
+  // soft penalty is too weak but 4.5× flips (name-free cost ratio only).
+  const stickyIds = [junctionId];
+  const stickySteps = 64;
+  for (let i = 1; i < stickySteps; i++) {
+    const id = 200 + i;
+    const t = i / stickySteps;
+    // Large northern bulge → ~4× Preferred path length for the same chord.
+    const bulge = 0.22 * Math.sin(Math.PI * t);
+    const zig = i % 2 === 1 ? 0.005 : 0;
+    addNode(id, baseLat + bulge + zig, midLon + (eastLon - midLon) * t);
+    stickyIds.push(id);
+  }
+  stickyIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 7200,
+    nodes: stickyIds,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '45 mph',
+      name: 'Sticky Ridge Rd',
+    },
+  });
+
+  // Full alternate: deliberately expensive so second-half escalation lands on
+  // Sticky (partial swap) rather than abandoning Shared for West Fork.
+  const altIds = [NODE_A_ID];
+  for (let i = 1; i < 72; i++) {
+    const id = 400 + i;
+    const t = i / 72;
+    const bulge = 0.28 * Math.sin(Math.PI * t);
+    const zig = i % 2 === 1 ? 0.006 : 0;
+    addNode(id, baseLat + 0.08 + bulge + zig, westLon + (eastLon - westLon) * t);
+    altIds.push(id);
+  }
+  altIds.push(NODE_B_ID);
+  elements.push({
+    type: 'way',
+    id: 7400,
+    nodes: altIds,
+    tags: {
+      highway: 'secondary',
+      lanes: '2',
+      surface: 'asphalt',
+      maxspeed: '40 mph',
+      name: 'West Fork Canyon',
+    },
+  });
+
+  return { elements };
+}
+
+/**
  * Flowing arterial vs a short high-intersection suburban zig-zag of many
  * differently named collector segments. Models long-drive pin-budget
  * starvation (El Mirlo / Barsby / Jade Coast peels): the zig-zag is slightly

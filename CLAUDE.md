@@ -114,8 +114,11 @@ One core scenic taste profile; corridor diversity from soft edge penalties:
   the optimal scenic path; Options 2–3 soft-penalize interior edges of earlier
   winners (not approach edges within ~4 km of start/end, not destination-spur
   edges), including full-interior, half-corridor, and major-segment penalties
-  so both partial swaps and full canyon swaps can surface. Dedup at ≤75%
-  edge-length overlap under the same scenic quality bar
+  so both partial swaps and full canyon swaps can surface. When a pass fails
+  only on >75% overlap, the same edge mask escalates (`4.5×`, `6.0×`) until
+  a distinct scenic alt appears — stopping immediately if the scenic quality
+  bar fails. Dedup at ≤75% edge-length overlap under the same scenic quality
+  bar
 - **Multi-pass pin placement** (`pinPlacement.ts` / `pathToWaypoints`):
   iterative fastest-path divergence anchoring, unique-corridor locks on alts,
   protected canyon locks, densify / large-gap / rebalance, then prune +

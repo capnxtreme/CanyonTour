@@ -10,7 +10,7 @@ applied during `buildRoadGraph`:
    closer than ~18 m so OSM node density cannot inflate scores.
 2. **0–8 scale mapping** — piecewise-linear from °/km bands (straight →
    suburban → flowing canyon → technical switchbacks) so
-   `graphRouter` / `graphRouteGenerator` thresholds stay calibrated.
+   `graphRouter` / `pinPlacement` / `corridorDiversity` thresholds stay calibrated.
 3. **No per-way length / node-count factors** — short OSM way slices of a
    hairpin score like long slices of the same curve.
 4. **Contiguous same-road chains** — after edges are built, chains sharing

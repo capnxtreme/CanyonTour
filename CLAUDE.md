@@ -63,16 +63,19 @@ The app's main feature is a topology-based routing engine over OSM data:
   edge costs: desirable edges (twisty, secondary, 2-lane, 45-65 mph) cost less
   than their physical length; undesirable ones cost more. Because Dijkstra
   never revisits a node, retracing steps is impossible by construction.
-- **`graphRouteGenerator.ts`** - Orchestrator: builds the graph, runs the
-  unified scenic algorithm plus soft-penalized corridor-diverse alternatives
-  (≤3), labels options from distinctive road names, emits Google Maps pin
-  waypoints via iterative fastest-path divergence anchoring (only pin where a
-  travel-time shortest path would skip the scenic corridor; ≤9 intermediates),
-  densifies long canyon runs, locks the far entrance of a destination spur
-  (protected from pruning so Google cannot near-side U-turn), then backward-
-  prunes redundant mid-corridor pins, and fetches real directions per option.
+- **`graphRouteGenerator.ts`** - Slim orchestrator: builds the graph, runs the
+  unified scenic algorithm, delegates corridor-diverse alternatives to
+  `corridorDiversity.ts` (≤3), emits Google Maps pins via `pinPlacement.ts`
+  (main's multi-pass divergence / unique / canyon / densify / gap /
+  rebalance / prune / optimize pipeline; ≤9 intermediates), labels options
+  from distinctive road names, and fetches real directions per option.
   `avoid=highways` is per-option: on when the scenic path uses no motorway
   edges; off when the path uses a motorway bridge between canyon corridors.
+- **`pinPlacement.ts`** - Original multi-pass Google Maps pin algorithm
+  (`pathToWaypoints`): via → spur entrance → divergence → unique corridor
+  (alts) → canyon locks → densify → refill → large-gap → same-run rebalance
+  → mid-spur → prune → optimize (junction-cleared, ≤9).
+- **`corridorDiversity.ts`** - Soft-penalty diversity search + road labels.
 - **`geoUtils.ts`** - Geographic calculations and utilities
 - **`routeAnalysis.ts`** - Validates Google-returned geometry for
   out-and-back patterns (Google can still deviate between pins)
@@ -101,18 +104,22 @@ Custom OpenStreetMap data fetching:
 - **`roadSuitability.ts`** - Hard exclusions and soft penalties from OSM tags
 - **`index.ts`** - `fetchOsmRoadData` entry point returning raw OSM data
 
-#### 3. Unified Scenic Options (`graphRouter.ts` / `graphRouteGenerator.ts`)
+#### 3. Unified Scenic Options (`graphRouter.ts` / `corridorDiversity.ts` / `pinPlacement.ts`)
 One core scenic taste profile; corridor diversity from soft edge penalties:
 
 - **Core scenic algorithm**: verified twisty-explorer weights — strong cost
   discounts for curvy 2-lane secondary roads; accepts long detours; corridor
   completion + far-entrance spur locks + junction-cleared divergence pins
-- **Up to 3 corridor-diverse options**: Option 1 is the optimal scenic path;
-  Options 2–3 soft-penalize interior edges of earlier winners (not approach
-  edges within ~4 km of start/end, not destination-spur edges), including
-  full-interior, half-corridor, and major-segment penalties so both partial
-  swaps and full canyon swaps can surface. Dedup at ≤75% edge-length overlap
-  under the same scenic quality bar
+- **Up to 3 corridor-diverse options** (`corridorDiversity.ts`): Option 1 is
+  the optimal scenic path; Options 2–3 soft-penalize interior edges of earlier
+  winners (not approach edges within ~4 km of start/end, not destination-spur
+  edges), including full-interior, half-corridor, and major-segment penalties
+  so both partial swaps and full canyon swaps can surface. Dedup at ≤75%
+  edge-length overlap under the same scenic quality bar
+- **Multi-pass pin placement** (`pinPlacement.ts` / `pathToWaypoints`):
+  iterative fastest-path divergence anchoring, unique-corridor locks on alts,
+  protected canyon locks, densify / large-gap / rebalance, then prune +
+  optimizePinAllocation
 - **Road-based labels**: UI titles like `via Lyons Valley Rd & CA-79` are
   derived from OSM `name`/`ref` (display only — never used for routing)
 
@@ -137,9 +144,11 @@ One core scenic taste profile; corridor diversity from soft edge penalties:
 2. App geocodes locations using Google Maps
 3. `fetchOsmRoadData` pulls raw road ways + node geometry for the corridor
 4. `buildRoadGraph` turns the OSM data into a topology graph
-5. `generateScenicRouteOptions` runs the unified scenic algorithm, soft-
-   penalizes interiors for up to two corridor-diverse alternatives, labels
-   each option from distinctive road names, and emits pin waypoints
+5. `generateScenicRouteOptions` runs the unified scenic algorithm,
+   `corridorDiversity` soft-penalizes interiors for up to two alternatives,
+   labels each option from distinctive road names, and `pinPlacement`
+   (`pathToWaypoints`) emits pin waypoints via the original multi-pass
+   pipeline
 6. Google Maps provides actual directions for each route option
 7. User selects preferred route and can toggle waypoints
 8. QR code generated for easy mobile sharing
@@ -193,13 +202,14 @@ interface RouteOption {
 
 ### Route Generation Quality Controls
 - Maximum 9 pin waypoints per route (Google Maps share-URL intermediate cap)
-- Pins are placed where a travel-time ("fastest") graph path would diverge
-  from the scenic route — mid-segment on the largest skipped scenic stretch —
-  plus **protected canyon locks** on substantial twisty secondary/tertiary/
-  unclassified runs (~1 pin / 15 km) even when local fastest already agrees;
-  minimum ~1.6 km separation; long canyon runs also get an unprotected
-  coverage densify pass; mid-corridor densify pins are backward-pruned when
-  neighbors already lock avoid=highways fastest (protected locks never drop)
+- Pins (`pinPlacement.ts` / `pathToWaypoints`) are placed where a travel-time
+  ("fastest") graph path would diverge from the scenic route — mid-segment on
+  the largest skipped scenic stretch — plus **protected canyon locks** on
+  substantial twisty secondary/tertiary/unclassified runs (~1 pin / 15 km)
+  even when local fastest already agrees; minimum ~1.6 km separation; long
+  canyon runs also get an unprotected coverage densify pass; mid-corridor
+  densify pins are backward-pruned when neighbors already lock avoid=highways
+  fastest (protected locks never drop)
 - `findFastestPath` slows high-twistiness edges and, under `avoidHighways`,
   skips only `motorway`/`motorway_link` (trunk surface highways stay open)
 - Pins are never placed within ~4 km of Start or ~1.5 km of End (Google

@@ -184,7 +184,7 @@ build metadata.
    live** (clears hash, runs a fresh live search). Malformed hashes show a
    non-crashing error notice.
 4. **Pin reasons**: `SuggestedWaypoint.pinReason` is set by
-   `graphRouteGenerator` (`divergence`, `canyon-lock`, `far-entrance`,
+   `pinPlacement.ts` (`divergence`, `canyon-lock`, `far-entrance`,
    `unique-corridor`, `densify`, `force-via`, `fallback`) — optional so older
    callers/tests stay compatible.
 
@@ -287,11 +287,13 @@ Requirements that drive the graph router and share-URL pins:
    `Fetching road network…` → `Building road graph…` →
    `Finding canyon routes…` → `Locking Google Maps pins…`.
 4. **Google Maps pin budget**: at most **9** intermediate waypoints in the
-   share URL. Place pins via **iterative fastest-path divergence anchoring**:
-   only add a mid-segment pin where a travel-time shortest path on the OSM
-   graph would skip the scenic corridor (avoiding ambiguous junctions). Use
-   fewer than 9 — including zero — when Google would already stay on-route
-   **and** no substantial twisty canyon corridor needs a protected lock.
+   share URL. Place pins via **iterative fastest-path divergence anchoring**
+   (implemented in `pinPlacement.ts`, orchestrated by
+   `graphRouteGenerator.ts`): only add a mid-segment pin where a travel-time
+   shortest path on the OSM graph would skip the scenic corridor (avoiding
+   ambiguous junctions). Use fewer than 9 — including zero — when Google would
+   already stay on-route **and** no substantial twisty canyon corridor needs a
+   protected lock.
 4b. **Realistic travel-time model for pin divergence**: `findFastestPath`
    estimates Google-like drive time with (a) OSM maxspeed / class defaults
    and (b) a **class-aware twistiness speed factor**: high-curve secondary /
@@ -337,18 +339,18 @@ Requirements that drive the graph router and share-URL pins:
    packed short suburban peels.
 5b. **Unified scenic options (not personality profiles)**: one core scenic
    cost profile generates Option 1. Up to two more corridor-diverse options
-   are produced by soft-penalizing *interior* edges of earlier winners
-   (never approach edges within ~4 km of start/end, never destination-spur
-   edges), including full-interior, half-corridor, and major-segment
-   penalties so both partial swaps (same first leg, different second) and
-   full canyon swaps can surface. Diversity search also soft-penalizes
-   avoid=highways fastest arterials and unused mild/low-twist connectors
-   (name-free) so alternatives do not collapse to Route-67-style shortcuts
-   or Alpine suburban peels. Candidates are ranked to prefer partial
-   corridor swaps, then kept at ≤3 options with ≤75% edge-length overlap
-   under the same scenic quality bar. Labels are auto-derived from the
-   2–3 most distinctive OSM `name`/`ref` roads (`via A & B`) — never
-   Balanced / Twisty / Direct personality names.
+   (`corridorDiversity.ts`) are produced by soft-penalizing *interior*
+   edges of earlier winners (never approach edges within ~4 km of start/end,
+   never destination-spur edges), including full-interior, half-corridor,
+   and major-segment penalties so both partial swaps (same first leg,
+   different second) and full canyon swaps can surface. Diversity search
+   also soft-penalizes avoid=highways fastest arterials and unused
+   mild/low-twist connectors (name-free) so alternatives do not collapse to
+   Route-67-style shortcuts or Alpine suburban peels. Candidates are ranked
+   to prefer partial corridor swaps, then kept at ≤3 options with ≤75%
+   edge-length overlap under the same scenic quality bar. Labels are
+   auto-derived from the 2–3 most distinctive OSM `name`/`ref` roads
+   (`via A & B`) — never Balanced / Twisty / Direct personality names.
 5c. **Anti-suburban zig-zag (continuity + junction friction)**: scenic
    `findBestPath` charges corridor-continuity and junction friction on
    expansion while still settling each node once (avoids undirected
@@ -382,7 +384,7 @@ Requirements that drive the graph router and share-URL pins:
    retracing. Logic must be direction-agnostic (west→east, east→west,
    south→north, etc.). Pin divergence stays tight (up to 9 pins) with an
    extra canyon-coverage pass after the first divergence pin.
-6b. **Junction-clearance pins**: waypoints are placed at midpoints of long
+6b. **Junction-clearance pins** (`pinPlacement.ts`): waypoints are placed at midpoints of long
    uninterrupted edges with ≥200 m clearance from snap-risk junctions
    (degree≥3 nodes that touch residential / tertiary / unclassified side
    streets) so Google Maps cannot snap onto nearby side streets. Pure primary

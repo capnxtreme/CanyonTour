@@ -1,6 +1,7 @@
 import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
 import './App.css';
 import InteractiveMap from './InteractiveMap';
+import CanyonRunLogo from './components/CanyonRunLogo';
 import RouteForm from './components/RouteForm';
 import RouteOptionsPanel from './components/RouteOptionsPanel';
 import RoadOverridesBar from './components/RoadOverridesBar';
@@ -744,12 +745,9 @@ function App() {
     <div className="app-container">
       <div className="app-top">
         <header className="sidebar-header">
-          <h1 className="sidebar-brand">Canyon Tour</h1>
-          {!showCollapsedSummary && (
-            <p className="sidebar-tagline">
-              Twisty canyon drives, ready for Google Maps
-            </p>
-          )}
+          <h1 className="sidebar-brand">
+            <CanyonRunLogo showTagline={!showCollapsedSummary} iconSize={40} />
+          </h1>
         </header>
 
         <section className="panel form-panel">

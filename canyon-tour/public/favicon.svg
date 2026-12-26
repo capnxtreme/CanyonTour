@@ -1,15 +1,17 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" role="img" aria-label="CanyonRun">
-  <!-- Off-white rounded tile so the open mark reads on dark and light tabs -->
   <rect width="100" height="100" rx="14" fill="#f8fafc"/>
-  <!-- Open mark (viewBox 0 0 64 56) centered with padding -->
   <g transform="translate(14 16) scale(1.125)">
     <path
       fill="#1e293b"
       d="M3 32 L14 18 L22 26 L30 4 L39 24 L47 12 L61 29 L47 20 L39 30.5 L30 13 L22 33 L14 26 Z"
     />
-    <path
-      fill="#ea580c"
-      d="M7 54 L39 54 C46 54 51.5 49.5 49.5 43.5 C47.5 37.5 32 37.5 21 34 C15.5 32.2 16.5 28.8 25.5 27.8 C33 27 40 27.2 42.5 27 C38.5 28.8 31.5 30 25.5 31.5 C19 33.2 22.5 36.2 30 38 C38.5 40 46.5 39.5 47.5 43.8 C48.3 47.2 42.5 50.5 36.5 50.8 L9.5 50.8 C7.8 50.8 7 52 7 54 Z"
-    />
+    <path fill="#ea580c" d="M5 49.5 H35.5 V54 H5 Z"/>
+    <g fill="none" stroke="#ea580c" stroke-linejoin="round">
+      <path d="M18 51.7 C40 51.7 54.5 49.2 53.5 41.2" stroke-width="14.5" stroke-linecap="round"/>
+      <path d="M53.5 41.2 C52.5 35 36 34.2 23.5 31.2" stroke-width="11.5" stroke-linecap="round"/>
+      <path d="M23.5 31.2 C17 29.2 19.5 26.6 33 26" stroke-width="7.5" stroke-linecap="round"/>
+      <path d="M33 26 C37.5 25.6 40.5 25.6 42.2 25.7" stroke-width="2.2" stroke-linecap="round"/>
+    </g>
+    <path fill="#ea580c" d="M40.6 27 L42.4 25.6 L41.4 27.7 Z"/>
   </g>
 </svg>

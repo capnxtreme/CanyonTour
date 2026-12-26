@@ -20,5 +20,12 @@ test('uses an open two-shape mark without a dark badge tile', () => {
   expect(svg).toBeTruthy();
   expect(svg?.getAttribute('viewBox')).toBe('0 0 64 56');
   expect(container.querySelector('svg.canyonrun-badge rect')).toBeNull();
-  expect(container.querySelectorAll('svg.canyonrun-badge path')).toHaveLength(2);
+  // Ridge fill + base slab + tip wedge + stroke segments for the bold road
+  const paths = container.querySelectorAll('svg.canyonrun-badge path');
+  expect(paths.length).toBeGreaterThanOrEqual(3);
+  expect(
+    [...paths].some((p) => p.getAttribute('fill') === '#1e293b'),
+  ).toBe(true);
+  const roadGroup = container.querySelector('svg.canyonrun-badge g');
+  expect(roadGroup?.getAttribute('stroke')).toBe('#ea580c');
 });

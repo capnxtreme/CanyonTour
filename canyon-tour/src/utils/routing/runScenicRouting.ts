@@ -22,11 +22,17 @@ function workersAvailable(): boolean {
   return typeof Worker !== 'undefined';
 }
 
+type WorkerAttemptResult =
+  | { status: 'ok'; options: RouteOption[] }
+  | { status: 'load_failed' }
+  | { status: 'error'; error: Error };
+
 /**
  * Runs scenic route generation off the UI thread when Workers are available,
- * falling back to the main thread in Vitest / Node. Reports staged progress
- * via `onProgress`. When Google Maps is loaded on the main thread, enriches
- * worker results with live Directions.
+ * falling back to the main thread in Vitest / Node, and whenever constructing
+ * or loading the worker fails (e.g. stale `routingWorker-<hash>.js` 404 after
+ * a deploy). Reports staged progress via `onProgress`. When Google Maps is
+ * loaded on the main thread, enriches worker results with live Directions.
  */
 export async function runScenicRouting(
   osmData: { elements: any[] },
@@ -35,22 +41,30 @@ export async function runScenicRouting(
   options: ScenicRoutingOptions = {}
 ): Promise<RouteOption[]> {
   const { onProgress, ...dirOpts } = options;
-
-  if (!workersAvailable()) {
-    return generateScenicRouteOptions(osmData, start, end, {
+  const runMain = () =>
+    generateScenicRouteOptions(osmData, start, end, {
       ...dirOpts,
       onProgress,
     });
+
+  if (!workersAvailable()) {
+    return runMain();
   }
 
-  const workerOptions = await runInWorker(osmData, start, end, dirOpts, onProgress);
-  return enrichWithDirections(workerOptions, dirOpts);
+  const attempt = await runInWorker(osmData, start, end, dirOpts, onProgress);
+  if (attempt.status === 'load_failed') {
+    return runMain();
+  }
+  if (attempt.status === 'error') {
+    throw attempt.error;
+  }
+  return enrichWithDirections(attempt.options, dirOpts);
 }
 
 /**
  * Meetup-only drive discovery (blank Destination): regional graph → canyon
  * corridors → breakfast finish or scenic loop. Runs in the routing worker
- * when available.
+ * when available; falls back to the main thread if the worker fails to load.
  */
 export async function runDriveDiscovery(
   osmData: { elements: any[] },
@@ -58,16 +72,35 @@ export async function runDriveDiscovery(
   options: DriveDiscoveryOptions = {}
 ): Promise<RouteOption[]> {
   const { onProgress, ...discoverOpts } = options;
-
-  if (!workersAvailable()) {
-    return generateDiscoveredDriveOptions(osmData, start, {
+  const runMain = () =>
+    generateDiscoveredDriveOptions(osmData, start, {
       ...discoverOpts,
       onProgress,
     });
+
+  if (!workersAvailable()) {
+    return runMain();
   }
 
-  const workerOptions = await runDiscoverInWorker(osmData, start, discoverOpts, onProgress);
-  return enrichWithDirections(workerOptions, {});
+  const attempt = await runDiscoverInWorker(osmData, start, discoverOpts, onProgress);
+  if (attempt.status === 'load_failed') {
+    return runMain();
+  }
+  if (attempt.status === 'error') {
+    throw attempt.error;
+  }
+  return enrichWithDirections(attempt.options, {});
+}
+
+function createRoutingWorker(): Worker | null {
+  try {
+    return new Worker(new URL('./routingWorker.ts', import.meta.url), {
+      type: 'module',
+    });
+  } catch {
+    // Constructor can throw if module workers are unsupported or the URL is invalid.
+    return null;
+  }
 }
 
 async function runInWorker(
@@ -76,13 +109,14 @@ async function runInWorker(
   end: Coordinates,
   dirOpts: ScenicRoutingOptions,
   onProgress?: (stage: ScenicRoutingProgressStage) => void
-): Promise<RouteOption[]> {
+): Promise<WorkerAttemptResult> {
   const requestId = nextRequestId++;
-  const worker = new Worker(new URL('./routingWorker.ts', import.meta.url), {
-    type: 'module',
-  });
+  const worker = createRoutingWorker();
+  if (!worker) {
+    return { status: 'load_failed' };
+  }
 
-  return new Promise<RouteOption[]>((resolve, reject) => {
+  return new Promise<WorkerAttemptResult>(resolve => {
     const cleanup = () => {
       worker.onmessage = null;
       worker.onerror = null;
@@ -99,18 +133,19 @@ async function runInWorker(
       }
       if (msg.type === 'result') {
         cleanup();
-        resolve(msg.options);
+        resolve({ status: 'ok', options: msg.options });
         return;
       }
       if (msg.type === 'error') {
         cleanup();
-        reject(new Error(msg.message));
+        resolve({ status: 'error', error: new Error(msg.message) });
       }
     };
 
-    worker.onerror = event => {
+    // Script 404 / load failure (stale hashed worker after deploy) fires here.
+    worker.onerror = () => {
       cleanup();
-      reject(event.error ?? new Error(event.message || 'Routing worker failed'));
+      resolve({ status: 'load_failed' });
     };
 
     const request: RoutingWorkerRequest = {
@@ -135,13 +170,14 @@ async function runDiscoverInWorker(
   start: Coordinates,
   discoverOpts: DriveDiscoveryOptions,
   onProgress?: (stage: DiscoveryProgressStage) => void
-): Promise<RouteOption[]> {
+): Promise<WorkerAttemptResult> {
   const requestId = nextRequestId++;
-  const worker = new Worker(new URL('./routingWorker.ts', import.meta.url), {
-    type: 'module',
-  });
+  const worker = createRoutingWorker();
+  if (!worker) {
+    return { status: 'load_failed' };
+  }
 
-  return new Promise<RouteOption[]>((resolve, reject) => {
+  return new Promise<WorkerAttemptResult>(resolve => {
     const cleanup = () => {
       worker.onmessage = null;
       worker.onerror = null;
@@ -158,18 +194,19 @@ async function runDiscoverInWorker(
       }
       if (msg.type === 'result') {
         cleanup();
-        resolve(msg.options);
+        resolve({ status: 'ok', options: msg.options });
         return;
       }
       if (msg.type === 'error') {
         cleanup();
-        reject(new Error(msg.message));
+        resolve({ status: 'error', error: new Error(msg.message) });
       }
     };
 
-    worker.onerror = event => {
+    // Script 404 / load failure (stale hashed worker after deploy) fires here.
+    worker.onerror = () => {
       cleanup();
-      reject(event.error ?? new Error(event.message || 'Discovery worker failed'));
+      resolve({ status: 'load_failed' });
     };
 
     const request: RoutingWorkerRequest = {

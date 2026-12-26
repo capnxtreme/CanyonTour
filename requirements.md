@@ -317,9 +317,17 @@ Requirements that drive the graph router and share-URL pins:
    clear error (not spin forever).
 3c. **Non-blocking route generation**: `buildRoadGraph` + scenic option
    generation run in a Vite module Web Worker when available (main-thread
-   fallback in tests/Node). The UI reports staged progress:
+   fallback in tests/Node, and whenever constructing or loading the worker
+   fails — e.g. a stale `routingWorker-<hash>.js` 404 after a deploy so an
+   open tab never crashes with `Routing worker failed` / `Discovery worker
+   failed`). The UI reports staged progress:
    `Fetching road network…` → `Building road graph…` →
    `Finding canyon routes…` → `Locking Google Maps pins…`.
+3d. **CORS-simple Overpass POSTs**: browser `fetch` to Overpass mirrors must
+   stay a CORS "simple" request (no `OPTIONS` preflight): `POST` with a
+   `URLSearchParams({ data: query })` body and **zero** custom headers.
+   Setting `User-Agent` (or other non-safelisted headers) forces a preflight
+   that Safari often fails with `Preflight response is not successful`.
 4. **Google Maps pin budget**: at most **9** intermediate waypoints in the
    share URL. Place pins via **iterative fastest-path divergence anchoring**
    (implemented in `pinPlacement.ts`, orchestrated by

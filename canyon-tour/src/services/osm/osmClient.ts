@@ -452,20 +452,23 @@ type HedgeAttemptResult =
  * Runs a single Overpass mirror attempt. Resolves when headers arrive and the
  * JSON body parses; the caller decides whether to hedge / abort siblings.
  */
+/**
+ * Browser Overpass POSTs must stay CORS-"simple" so Safari does not fire an
+ * OPTIONS preflight. That means: POST + URLSearchParams body (which sets
+ * `Content-Type: application/x-www-form-urlencoded`) and **zero** custom
+ * headers — especially not `User-Agent`, which is not CORS-safelisted and was
+ * causing `Preflight response is not successful` failures on slow mirrors.
+ */
 async function attemptOverpassMirror(
   endpoint: string,
-  body: string,
+  query: string,
   signal: AbortSignal
 ): Promise<HedgeAttemptResult> {
   const started = Date.now();
   try {
     const response = await fetch(endpoint, {
       method: 'POST',
-      body,
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'User-Agent': 'CanyonTour/1.0 (scenic route planner)',
-      },
+      body: new URLSearchParams({ data: query }),
       signal,
     });
 
@@ -530,7 +533,6 @@ export async function executeHedgedOverpassQuery(
   const hedgeDelayMs = options?.hedgeDelayMs ?? OVERPASS_HEDGE_DELAY_MS;
   const attemptTimeoutMs = options?.attemptTimeoutMs ?? OVERPASS_ATTEMPT_TIMEOUT_MS;
   const acceptEmpty = options?.acceptEmpty === true;
-  const body = `data=${encodeURIComponent(query)}`;
 
   if (endpoints.length === 0) return null;
 
@@ -591,7 +593,7 @@ export async function executeHedgedOverpassQuery(
         hedgeTimers.set(index, hedgeTimer);
       }
 
-      void attemptOverpassMirror(endpoint, body, controller.signal)
+      void attemptOverpassMirror(endpoint, query, controller.signal)
         .then(result => {
           clearTimeout(timeoutId);
           const hedgeTimer = hedgeTimers.get(index);

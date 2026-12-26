@@ -1,5 +1,5 @@
-import { describe, expect, it, vi } from 'vitest';
-import { runScenicRouting } from './runScenicRouting';
+import { describe, expect, it, vi, afterEach } from 'vitest';
+import { runDriveDiscovery, runScenicRouting } from './runScenicRouting';
 import { buildSyntheticNetwork } from '../../testUtils/syntheticOsm';
 import type { Coordinates } from '../../types';
 
@@ -9,6 +9,72 @@ vi.mock('../../services/googleMapsService', () => ({
 
 const start: Coordinates = { lat: 32.7, lon: -116.9 };
 const end: Coordinates = { lat: 32.7, lon: -116.8 };
+
+type FakeWorkerInstance = {
+  onmessage: ((event: MessageEvent) => void) | null;
+  onerror: ((event: { message?: string; error?: Error }) => void) | null;
+  postMessage: ReturnType<typeof vi.fn>;
+  terminate: ReturnType<typeof vi.fn>;
+};
+
+function installThrowingWorker(): () => void {
+  const originalWorker = globalThis.Worker;
+  globalThis.Worker = class {
+    constructor() {
+      throw new Error('Failed to construct Worker');
+    }
+  } as unknown as typeof Worker;
+  return () => {
+    if (originalWorker) {
+      globalThis.Worker = originalWorker;
+    } else {
+      // @ts-expect-error intentional delete for test cleanup
+      delete globalThis.Worker;
+    }
+  };
+}
+
+function installErrorEventWorker(): {
+  restore: () => void;
+  instances: FakeWorkerInstance[];
+} {
+  const originalWorker = globalThis.Worker;
+  const instances: FakeWorkerInstance[] = [];
+
+  globalThis.Worker = class {
+    onmessage: FakeWorkerInstance['onmessage'] = null;
+    onerror: FakeWorkerInstance['onerror'] = null;
+    postMessage = vi.fn();
+    terminate = vi.fn();
+
+    constructor() {
+      instances.push(this);
+      // Deferred so the caller can attach onerror (matches browser 404 timing).
+      queueMicrotask(() => {
+        this.onerror?.({
+          message: 'Failed to load routing worker script',
+          error: new Error('Routing worker failed'),
+        });
+      });
+    }
+  } as unknown as typeof Worker;
+
+  return {
+    instances,
+    restore: () => {
+      if (originalWorker) {
+        globalThis.Worker = originalWorker;
+      } else {
+        // @ts-expect-error intentional delete for test cleanup
+        delete globalThis.Worker;
+      }
+    },
+  };
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 describe('runScenicRouting', () => {
   it('falls back to main-thread generation when Worker is unavailable', async () => {
@@ -47,5 +113,80 @@ describe('runScenicRouting', () => {
     expect(stages[0]).toBe('Building road graph…');
     expect(stages[1]).toBe('Finding canyon routes…');
     expect(stages[2]).toBe('Locking Google Maps pins…');
+  });
+
+  it('falls back to main-thread when Worker constructor throws', async () => {
+    const restore = installThrowingWorker();
+    const stages: string[] = [];
+    try {
+      const options = await runScenicRouting(buildSyntheticNetwork(), start, end, {
+        onProgress: stage => stages.push(stage),
+      });
+      expect(options.length).toBeGreaterThan(0);
+      expect(stages).toEqual([
+        'Building road graph…',
+        'Finding canyon routes…',
+        'Locking Google Maps pins…',
+      ]);
+    } finally {
+      restore();
+    }
+  });
+
+  it('falls back to main-thread when Worker fires an error event (script 404)', async () => {
+    const { restore, instances } = installErrorEventWorker();
+    const stages: string[] = [];
+    try {
+      const options = await runScenicRouting(buildSyntheticNetwork(), start, end, {
+        onProgress: stage => stages.push(stage),
+      });
+      expect(options.length).toBeGreaterThan(0);
+      expect(stages).toEqual([
+        'Building road graph…',
+        'Finding canyon routes…',
+        'Locking Google Maps pins…',
+      ]);
+      expect(instances[0]?.terminate).toHaveBeenCalled();
+    } finally {
+      restore();
+    }
+  });
+});
+
+describe('runDriveDiscovery', () => {
+  it('falls back to main-thread when Worker constructor throws', async () => {
+    const restore = installThrowingWorker();
+    const stages: string[] = [];
+    try {
+      const options = await runDriveDiscovery(buildSyntheticNetwork(), start, {
+        finishMode: 'scenic_loop',
+        skipBreakfastFetch: true,
+        onProgress: stage => stages.push(stage),
+      });
+      // Synthetic network may or may not yield corridors; fallback must not throw.
+      expect(Array.isArray(options)).toBe(true);
+      expect(stages[0]).toBe('Building road graph…');
+      expect(stages).toContain('Scanning canyon corridors…');
+    } finally {
+      restore();
+    }
+  });
+
+  it('falls back to main-thread when Worker fires an error event (script 404)', async () => {
+    const { restore, instances } = installErrorEventWorker();
+    const stages: string[] = [];
+    try {
+      const options = await runDriveDiscovery(buildSyntheticNetwork(), start, {
+        finishMode: 'scenic_loop',
+        skipBreakfastFetch: true,
+        onProgress: stage => stages.push(stage),
+      });
+      expect(Array.isArray(options)).toBe(true);
+      expect(stages[0]).toBe('Building road graph…');
+      expect(stages).toContain('Scanning canyon corridors…');
+      expect(instances[0]?.terminate).toHaveBeenCalled();
+    } finally {
+      restore();
+    }
   });
 });

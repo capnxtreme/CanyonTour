@@ -3,6 +3,7 @@ import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { Coordinates, RouteOption } from '../types';
 import { formatRouteStats } from '../utils/formatRouteCopy';
+import { escapeHtml, plainTextContent } from '../utils/leafletSafeContent';
 
 const OSM_TILES = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
 
@@ -36,7 +37,7 @@ function endpointIcon(label: string, color: string): L.DivIcon {
       border:2px solid #fff;
       box-shadow:0 1px 4px rgba(0,0,0,.35);
       white-space:nowrap;
-    ">${label}</div>`,
+    ">${escapeHtml(label)}</div>`,
     iconSize: [52, 24],
     iconAnchor: [26, 12],
   });
@@ -52,7 +53,7 @@ function waypointIcon(index: number): L.DivIcon {
       text-align:center;
       border:2px solid #fff;
       box-shadow:0 1px 3px rgba(0,0,0,.35);
-    ">${index}</div>`,
+    ">${escapeHtml(String(index))}</div>`,
     iconSize: [22, 22],
     iconAnchor: [11, 11],
   });
@@ -154,7 +155,10 @@ const RoutePreview: React.FC<RoutePreviewProps> = ({
 
       if (!isSelected) {
         polyline.on('click', () => onSelectRef.current?.(index));
-        polyline.bindTooltip(option.name, { sticky: true, direction: 'top' });
+        polyline.bindTooltip(plainTextContent(option.name), {
+          sticky: true,
+          direction: 'top',
+        });
       }
 
       polyline.addTo(layers);
@@ -176,7 +180,10 @@ const RoutePreview: React.FC<RoutePreviewProps> = ({
           if (wp.location) tipParts.push(wp.location);
           const tip = tipParts.join(' · ');
           L.marker([lat, lon], { icon: waypointIcon(i + 1), title: tip })
-            .bindTooltip(tip, { direction: 'top', offset: [0, -10] })
+            .bindTooltip(plainTextContent(tip), {
+              direction: 'top',
+              offset: [0, -10],
+            })
             .addTo(layers);
         });
     }

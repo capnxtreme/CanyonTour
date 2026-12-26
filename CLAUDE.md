@@ -45,7 +45,7 @@ cd canyon-tour
 - `locationSearch.ts` - shared keyless place search (`countrycodes=us`, soft viewbox / Photon lat-lon bias, Photon US fallback for POIs)
 - `RoutePreview.tsx` - interactive Leaflet map (OpenStreetMap tiles) when no Google Maps key; selected + ghost corridor polylines
 - `RouteOptionsPanel.tsx` - route option cards with miles/duration, 1-click Google Maps / Copy / QR, waypoint checkboxes
-- `SharePanel.tsx` - Google Maps/Waze links + QR code + copy link + GPX download + save button
+- `SharePanel.tsx` - Google Maps link + QR code + copy link + GPX download + save button
 - `SavedRoutesPanel.tsx` - localStorage-persisted routes (load/rename/delete)
 - `App.tsx` - state owner, status banner, and map rendering orchestration
 

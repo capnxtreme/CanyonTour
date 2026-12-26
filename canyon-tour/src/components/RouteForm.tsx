@@ -26,6 +26,10 @@ interface RouteFormProps {
   onEndChange: (value: string) => void;
   onStartSelect?: (suggestion: LocationSuggestion) => void;
   onEndSelect?: (suggestion: LocationSuggestion) => void;
+  /** One-tap clear for Start (also clears startCoords in App). */
+  onStartClear?: () => void;
+  /** One-tap clear for Destination — reveals meetup discovery pills immediately. */
+  onEndClear?: () => void;
   onSwap?: () => void;
   onSearch: () => void;
   onToggleViaForm?: () => void;
@@ -57,6 +61,8 @@ const RouteForm: React.FC<RouteFormProps> = ({
   onEndChange,
   onStartSelect,
   onEndSelect,
+  onStartClear,
+  onEndClear,
   onSwap,
   onSearch,
   onToggleViaForm,
@@ -79,6 +85,7 @@ const RouteForm: React.FC<RouteFormProps> = ({
         disabled={isLoading}
         onChange={onStartChange}
         onSelect={onStartSelect}
+        onClear={onStartClear}
         placeholder="Starting place or address"
       />
 
@@ -111,6 +118,7 @@ const RouteForm: React.FC<RouteFormProps> = ({
         biasPoint={endBiasPoint}
         onChange={onEndChange}
         onSelect={onEndSelect}
+        onClear={onEndClear}
         placeholder="Destination (optional — leave blank to discover drives)"
       />
 

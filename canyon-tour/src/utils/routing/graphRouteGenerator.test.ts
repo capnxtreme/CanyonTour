@@ -83,6 +83,26 @@ describe('generateScenicRouteOptions', () => {
     expect(getDirectionsMock).not.toHaveBeenCalled();
   });
 
+  test('deferPins returns polylines immediately and materializeOptionPins locks pins later', async () => {
+    const stages: string[] = [];
+    const options = await generateScenicRouteOptions(buildSyntheticNetwork(), start, end, {
+      onProgress: stage => stages.push(stage),
+      skipDirections: true,
+      deferPins: true,
+    });
+    expect(stages).toEqual(['Building road graph…', 'Finding canyon routes…']);
+    expect(options.length).toBeGreaterThan(0);
+    expect(options[0].pinsStatus).toBe('pending');
+    expect(options[0].waypoints).toEqual([]);
+    expect(options[0].pathGeometry?.length).toBeGreaterThan(1);
+    expect(options[0].distance).toBeGreaterThan(0);
+
+    const { materializeOptionPins } = await import('./graphRouteGenerator');
+    const withPins = materializeOptionPins(options[0]);
+    expect(withPins.pinsStatus).toBe('ready');
+    expect(withPins.waypoints.length).toBeLessThanOrEqual(9);
+  });
+
   test('produces the optimal scenic option on a two-road network', async () => {
     const options = await generateScenicRouteOptions(buildSyntheticNetwork(), start, end);
 

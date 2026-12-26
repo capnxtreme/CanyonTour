@@ -44,6 +44,25 @@ afterEach(() => {
 });
 
 describe('LocationAutocomplete', () => {
+  test('shows a clear × button that empties the field', () => {
+    const onChange = vi.fn();
+    const onClear = vi.fn();
+
+    render(
+      <LocationAutocomplete
+        id="end"
+        label="End"
+        value="Farmhouse 78, Santa Ysabel, CA"
+        onChange={onChange}
+        onClear={onClear}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Clear End' }));
+    expect(onClear).toHaveBeenCalled();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
   test('fetches US-scoped Nominatim suggestions after debounce', async () => {
     const onChange = vi.fn();
 

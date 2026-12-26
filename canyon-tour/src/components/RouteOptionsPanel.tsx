@@ -27,10 +27,16 @@ interface RouteOptionsPanelProps {
    * beyond the currently visible batch (Show 3 more).
    */
   discoveryRemaining?: number;
+  /** True while the selected option's deferred Google Maps pins are computing. */
+  pinsPreparing?: boolean;
   onSelectRoute: (index: number) => void;
   onAvoidRoad?: (road: string) => void;
   onRecalculateLive?: () => void;
   onShowMoreDiscovery?: () => void;
+  /** Await lazy pin placement for an option (Open / Copy / GPX before ready). */
+  onEnsurePins?: (index: number) => Promise<RouteOption | null>;
+  /** Build a Google Maps URL from a (possibly just-pinned) option. */
+  buildOptionUrl?: (option: RouteOption | null | undefined) => string;
 }
 
 const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
@@ -45,16 +51,40 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
   startName,
   endName,
   discoveryRemaining = 0,
+  pinsPreparing = false,
   onSelectRoute,
   onAvoidRoad,
   onRecalculateLive,
   onShowMoreDiscovery,
+  onEnsurePins,
+  buildOptionUrl,
 }) => {
   const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
   const [copiedDebugIndex, setCopiedDebugIndex] = useState<number | null>(null);
   const [copiedLegKey, setCopiedLegKey] = useState<string | null>(null);
   const [qrIndex, setQrIndex] = useState<number | null>(null);
   const [qrLegKey, setQrLegKey] = useState<string | null>(null);
+  const [awaitingPinsIndex, setAwaitingPinsIndex] = useState<number | null>(null);
+
+  const withPinsReady = async (
+    index: number,
+    action: (option: RouteOption, url: string) => void | Promise<void>
+  ) => {
+    let option = routeOptions[index];
+    if (!option) return;
+    if (option.pinsStatus === 'pending' && onEnsurePins) {
+      setAwaitingPinsIndex(index);
+      try {
+        const ready = await onEnsurePins(index);
+        if (!ready) return;
+        option = ready;
+      } finally {
+        setAwaitingPinsIndex(current => (current === index ? null : current));
+      }
+    }
+    const url = buildOptionUrl?.(option) || routeUrls[index] || '';
+    await action(option, url);
+  };
 
   if (routeOptions.length === 0 && !isLoading) {
     return null;
@@ -62,13 +92,16 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
 
   const avoidedKeys = new Set(avoidRoads.map(normalizeAvoidRoadKey));
 
-  const handleCopy = async (index: number, url: string, event: React.MouseEvent) => {
+  const handleCopy = async (index: number, event: React.MouseEvent) => {
     event.stopPropagation();
-    const ok = await copyTextToClipboard(url);
-    if (ok) {
-      setCopiedIndex(index);
-      window.setTimeout(() => setCopiedIndex((current) => (current === index ? null : current)), 2000);
-    }
+    await withPinsReady(index, async (_option, url) => {
+      if (!url) return;
+      const ok = await copyTextToClipboard(url);
+      if (ok) {
+        setCopiedIndex(index);
+        window.setTimeout(() => setCopiedIndex((current) => (current === index ? null : current)), 2000);
+      }
+    });
   };
 
   const handleCopyDebug = async (index: number, url: string, event: React.MouseEvent) => {
@@ -93,12 +126,22 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
     }
   };
 
-  const handleDownloadGpx = (option: RouteOption, index: number, event: React.MouseEvent) => {
+  const handleDownloadGpx = (index: number, event: React.MouseEvent) => {
     event.stopPropagation();
-    downloadRouteGpx(option, {
-      startName,
-      endName: option.destinationName || endName,
-      optionIndex: index + 1,
+    void withPinsReady(index, option => {
+      downloadRouteGpx(option, {
+        startName,
+        endName: option.destinationName || endName,
+        optionIndex: index + 1,
+      });
+    });
+  };
+
+  const handleOpenMaps = (index: number, event: React.MouseEvent) => {
+    event.stopPropagation();
+    void withPinsReady(index, (_option, url) => {
+      if (!url) return;
+      window.open(url, '_blank', 'noopener,noreferrer');
     });
   };
 
@@ -142,11 +185,16 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
             const roads = (option.prominentRoads || []).slice(0, 5);
             const legs = option.googleMapsLegs;
             const hasTwoLegs = Boolean(legs && legs.length === 2);
+            const pinsPending = option.pinsStatus === 'pending';
+            const preparingThis =
+              pinsPending &&
+              (awaitingPinsIndex === index || (selected && pinsPreparing));
             const canGpx = Boolean(
               (option.pathGeometry && option.pathGeometry.length >= 2) ||
-                option.waypoints.some(wp => wp.coordinates)
+                option.waypoints.some(wp => wp.coordinates) ||
+                pinsPending
             );
-            const showActions = Boolean(url || debugUrl || canGpx || hasTwoLegs);
+            const showActions = Boolean(url || debugUrl || canGpx || hasTwoLegs || pinsPending);
             return (
               <div
                 key={`${option.name}-${index}`}
@@ -167,12 +215,17 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
                 <div className="font-semibold text-base text-slate-900">{option.name}</div>
                 <div className="mt-0.5 text-sm text-slate-600">
                   {formatRouteStats({
-                    waypointCount: option.waypoints.length,
+                    waypointCount: pinsPending ? undefined : option.waypoints.length,
                     distanceKm: option.distance,
                     durationMinutes: option.duration,
                     twistiness: option.totalTwistiness,
                   })}
                 </div>
+                {preparingThis && (
+                  <div className="mt-1 text-xs text-slate-500" role="status">
+                    Preparing Google Maps pins…
+                  </div>
+                )}
                 {option.description && (
                   <div className="mt-1 text-xs text-slate-500">{option.description}</div>
                 )}
@@ -256,24 +309,39 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
 
                 {showActions && (
                   <div className="mt-3 flex flex-wrap items-center gap-2 route-card-actions">
-                    {url && !hasTwoLegs && (
-                      <a
-                        href={url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        onClick={(e) => e.stopPropagation()}
-                        className="route-action-btn route-action-primary"
-                      >
-                        Open in Google Maps
-                      </a>
+                    {!hasTwoLegs && (url || pinsPending) && (
+                      url && !pinsPending ? (
+                        <a
+                          href={url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={(e) => e.stopPropagation()}
+                          className="route-action-btn route-action-primary"
+                        >
+                          Open in Google Maps
+                        </a>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={(e) => handleOpenMaps(index, e)}
+                          className="route-action-btn route-action-primary"
+                          disabled={preparingThis && awaitingPinsIndex === index}
+                        >
+                          {preparingThis ? 'Preparing pins…' : 'Open in Google Maps'}
+                        </button>
+                      )
                     )}
-                    {url && !hasTwoLegs && (
+                    {!hasTwoLegs && (url || pinsPending) && (
                       <button
                         type="button"
-                        onClick={(e) => handleCopy(index, url, e)}
+                        onClick={(e) => handleCopy(index, e)}
                         className="route-action-btn"
                       >
-                        {copiedIndex === index ? 'Copied!' : 'Copy Link'}
+                        {copiedIndex === index
+                          ? 'Copied!'
+                          : preparingThis
+                            ? 'Preparing…'
+                            : 'Copy Link'}
                       </button>
                     )}
                     {url && !hasTwoLegs && (
@@ -292,7 +360,7 @@ const RouteOptionsPanel: React.FC<RouteOptionsPanelProps> = ({
                     {canGpx && (
                       <button
                         type="button"
-                        onClick={(e) => handleDownloadGpx(option, index, e)}
+                        onClick={(e) => handleDownloadGpx(index, e)}
                         className="route-action-btn"
                         title="Download GPX 1.1 with full-resolution route geometry"
                       >

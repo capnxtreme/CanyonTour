@@ -122,4 +122,15 @@ export interface Coordinates {
     destinationBadge?: string;
     /** Meetup-only discovery finish kind (omit for classic Start→End). */
     finishKind?: DiscoveryFinishKind;
+    /**
+     * Google Maps pin readiness. When `pending`, `waypoints` / `googleMapsLegs`
+     * are filled later via `ensureRoutePins` (selection-time lazy compute).
+     * Omitted or `ready` means pins are already present (eager / cached).
+     */
+    pinsStatus?: 'pending' | 'ready' | 'error';
+    /**
+     * Index into the current deferred pin session (worker or main-thread).
+     * Only set when pins were deferred at generation time.
+     */
+    pinOptionIndex?: number;
   } 

@@ -1,5 +1,10 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
-import { runDriveDiscovery, runScenicRouting } from './runScenicRouting';
+import {
+  runDriveDiscovery,
+  runScenicRouting,
+  ensureRoutePins,
+  __resetRoutingSessionForTests,
+} from './runScenicRouting';
 import { buildSyntheticNetwork } from '../../testUtils/syntheticOsm';
 import type { Coordinates } from '../../types';
 
@@ -73,6 +78,7 @@ function installErrorEventWorker(): {
 }
 
 afterEach(() => {
+  __resetRoutingSessionForTests();
   vi.restoreAllMocks();
 });
 
@@ -89,11 +95,11 @@ describe('runScenicRouting', () => {
         onProgress: stage => stages.push(stage),
       });
       expect(options.length).toBeGreaterThan(0);
-      expect(stages).toEqual([
-        'Building road graph…',
-        'Finding canyon routes…',
-        'Locking Google Maps pins…',
-      ]);
+      // Pins are deferred — generation no longer blocks on pin placement.
+      expect(stages).toEqual(['Building road graph…', 'Finding canyon routes…']);
+      expect(options[0].pinsStatus).toBe('pending');
+      expect(options[0].waypoints).toEqual([]);
+      expect(options[0].pathGeometry?.length).toBeGreaterThan(1);
     } finally {
       if (originalWorker) {
         globalThis.Worker = originalWorker;
@@ -112,7 +118,7 @@ describe('runScenicRouting', () => {
 
     expect(stages[0]).toBe('Building road graph…');
     expect(stages[1]).toBe('Finding canyon routes…');
-    expect(stages[2]).toBe('Locking Google Maps pins…');
+    expect(stages).not.toContain('Locking Google Maps pins…');
   });
 
   it('falls back to main-thread when Worker constructor throws', async () => {
@@ -123,11 +129,7 @@ describe('runScenicRouting', () => {
         onProgress: stage => stages.push(stage),
       });
       expect(options.length).toBeGreaterThan(0);
-      expect(stages).toEqual([
-        'Building road graph…',
-        'Finding canyon routes…',
-        'Locking Google Maps pins…',
-      ]);
+      expect(stages).toEqual(['Building road graph…', 'Finding canyon routes…']);
     } finally {
       restore();
     }
@@ -141,15 +143,29 @@ describe('runScenicRouting', () => {
         onProgress: stage => stages.push(stage),
       });
       expect(options.length).toBeGreaterThan(0);
-      expect(stages).toEqual([
-        'Building road graph…',
-        'Finding canyon routes…',
-        'Locking Google Maps pins…',
-      ]);
+      expect(stages).toEqual(['Building road graph…', 'Finding canyon routes…']);
       expect(instances[0]?.terminate).toHaveBeenCalled();
     } finally {
       restore();
     }
+  });
+
+  it('ensureRoutePins materializes deferred pins on the main-thread session', async () => {
+    // @ts-expect-error intentional
+    delete globalThis.Worker;
+
+    const options = await runScenicRouting(buildSyntheticNetwork(), start, end);
+    expect(options[0].pinsStatus).toBe('pending');
+
+    const stages: string[] = [];
+    const withPins = await ensureRoutePins(options[0], {
+      onProgress: stage => stages.push(stage),
+      enrichDirections: false,
+    });
+    expect(stages).toContain('Locking Google Maps pins…');
+    expect(withPins.pinsStatus).toBe('ready');
+    expect(withPins.waypoints.length).toBeGreaterThanOrEqual(0);
+    expect(withPins.waypoints.length).toBeLessThanOrEqual(9);
   });
 });
 

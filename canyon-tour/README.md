@@ -20,7 +20,7 @@ you and your friends can navigate them.
    Rd & CA-79`).
 4. Pin waypoints are emitted along each chosen path so Google Maps follows the
    selected roads.
-5. Share the result as a Google Maps URL, QR code, Waze links, or a GPX file.
+5. Share the result as a Google Maps URL, QR code, or a GPX file.
 
 ## Quick start
 

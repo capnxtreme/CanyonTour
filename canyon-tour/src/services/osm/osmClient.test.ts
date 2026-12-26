@@ -32,9 +32,42 @@ const END = { lat: 33.0985, lon: -116.6445 };
 const END_NEARBY = { lat: 33.05, lon: -116.70 };
 
 function decodePostedQuery(init?: RequestInit): string {
-  const body = typeof init?.body === 'string' ? init.body : '';
-  const encoded = body.replace(/^data=/, '');
-  return decodeURIComponent(encoded);
+  const body = init?.body;
+  if (body instanceof URLSearchParams) {
+    return body.get('data') ?? '';
+  }
+  if (typeof body === 'string') {
+    const encoded = body.replace(/^data=/, '');
+    return decodeURIComponent(encoded);
+  }
+  return '';
+}
+
+/** Headers that force a CORS OPTIONS preflight for a browser POST. */
+function nonSafelistedHeaderNames(init?: RequestInit): string[] {
+  if (!init?.headers) return [];
+  const headers = new Headers(init.headers);
+  const safelisted = new Set(['accept', 'accept-language', 'content-language', 'content-type', 'range']);
+  const safelistedContentTypes = new Set([
+    'application/x-www-form-urlencoded',
+    'multipart/form-data',
+    'text/plain',
+  ]);
+  const offenders: string[] = [];
+  headers.forEach((value, name) => {
+    const lower = name.toLowerCase();
+    if (!safelisted.has(lower)) {
+      offenders.push(name);
+      return;
+    }
+    if (lower === 'content-type') {
+      const essence = value.split(';')[0].trim().toLowerCase();
+      if (!safelistedContentTypes.has(essence)) {
+        offenders.push(name);
+      }
+    }
+  });
+  return offenders;
 }
 
 describe('buildScenicOverpassQuery', () => {
@@ -245,6 +278,26 @@ describe('executeHedgedOverpassQuery', () => {
     expect(result).toEqual(payload);
     expect(fetch).toHaveBeenCalledTimes(1);
     expect((fetch as ReturnType<typeof vi.fn>).mock.calls[0][0]).toBe(OVERPASS_ENDPOINTS[0]);
+  });
+
+  it('uses a CORS-simple POST (no preflight-triggering headers)', async () => {
+    const payload = { elements: [{ type: 'way', id: 42 }] };
+    (fetch as ReturnType<typeof vi.fn>).mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => payload,
+    });
+
+    await executeHedgedOverpassQuery('node(1);out;');
+
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const [, init] = (fetch as ReturnType<typeof vi.fn>).mock.calls[0] as [string, RequestInit];
+    expect(init.method).toBe('POST');
+    expect(init.body).toBeInstanceOf(URLSearchParams);
+    expect((init.body as URLSearchParams).get('data')).toBe('node(1);out;');
+    // Zero custom headers — User-Agent / Accept / etc. would force OPTIONS.
+    expect(init.headers).toBeUndefined();
+    expect(nonSafelistedHeaderNames(init)).toEqual([]);
   });
 
   it('hedges immediately on fast failure (429) and uses the next mirror', async () => {

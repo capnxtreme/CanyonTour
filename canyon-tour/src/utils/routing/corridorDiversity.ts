@@ -14,8 +14,11 @@ import { findScenicPathThroughVias, ScenicSpur } from './scenicSpur';
  * Corridor-diverse scenic alternatives: soft-penalize interiors of earlier
  * winners and re-run the same core scenic algorithm. Labels come from OSM
  * name/ref for display only — never used for routing decisions.
+ *
+ * Extracted verbatim from origin/main into this module for structural clarity.
  */
 
+/** Max corridor-diverse scenic options returned to the UI. */
 const MAX_ROUTE_OPTIONS = 3;
 /** Kept options must differ by at least ~25% of edge length. */
 const MAX_OVERLAP_FRACTION = 0.75;
@@ -24,6 +27,7 @@ const MAX_OVERLAP_FRACTION = 0.75;
  * (and never destination-spur edges) so shared approach legs stay available.
  */
 const ENDPOINT_PROTECT_METERS = 4000;
+/** Soft multiplier applied to interior edges of prior options. */
 /**
  * Soft-penalize Option 1's full interior when searching for a completely
  * different canyon. Slightly stronger than segment penalties' floor so
@@ -472,5 +476,3 @@ export function deriveRouteOptionTitles(paths: GraphPath[]): string[] {
     return `via ${picked[0]}, ${picked[1]} & ${picked[2]}`;
   });
 }
-
-/** Estimates driving time along a graph path from edge speed limits / road class. */

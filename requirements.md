@@ -184,7 +184,7 @@ build metadata.
    live** (clears hash, runs a fresh live search). Malformed hashes show a
    non-crashing error notice.
 4. **Pin reasons**: `SuggestedWaypoint.pinReason` is set by
-   `graphRouteGenerator` (`divergence`, `canyon-lock`, `far-entrance`,
+   `pinPlacement.ts` (`divergence`, `canyon-lock`, `far-entrance`,
    `unique-corridor`, `densify`, `force-via`, `fallback`) — optional so older
    callers/tests stay compatible.
 
@@ -287,16 +287,13 @@ Requirements that drive the graph router and share-URL pins:
    `Fetching road network…` → `Building road graph…` →
    `Finding canyon routes…` → `Locking Google Maps pins…`.
 4. **Google Maps pin budget**: at most **9** intermediate waypoints in the
-   share URL. Place pins via a **3-stage pipeline** in `pinPlacement.ts`
-   (orchestrated by `graphRouteGenerator.ts`):
-   **Stage 1** — non-negotiable anchors (force-via, destination-spur
-   far-entrance, mid-spur ≥5 km when twisty);
-   **Stage 2** — unified greedy worst-gap pinning (score =
-   `max(skippedScenicMeters, twistyGapMeters × 0.45)`);
-   **Stage 3** — `optimizePinAllocation` + `pruneRedundantPins`.
-   Use fewer than 9 — including zero — when gaps are already small **and**
-   no protected anchor is required. Junction-cleared mid-segment pins
-   (≥200 m from snap-risk junctions); never hardcode road names/regions.
+   share URL. Place pins via **iterative fastest-path divergence anchoring**
+   (implemented in `pinPlacement.ts`, orchestrated by
+   `graphRouteGenerator.ts`): only add a mid-segment pin where a travel-time
+   shortest path on the OSM graph would skip the scenic corridor (avoiding
+   ambiguous junctions). Use fewer than 9 — including zero — when Google would
+   already stay on-route **and** no substantial twisty canyon corridor needs a
+   protected lock.
 4b. **Realistic travel-time model for pin divergence**: `findFastestPath`
    estimates Google-like drive time with (a) OSM maxspeed / class defaults
    and (b) a **class-aware twistiness speed factor**: high-curve secondary /
@@ -307,16 +304,17 @@ Requirements that drive the graph router and share-URL pins:
    class canyons get pins. `avoidHighways` skips only limited-access
    `motorway` / `motorway_link` (matching Google Maps) — **not** surface
    `trunk` / `trunk_link` state highways like CA-67 / CA-78.
-4c. **Protected anchors & pinReason metadata**: Stage 1 via / far-entrance /
-   mid-spur locks are always protected. Stage 2 tags each fill pin:
-   `unique-corridor` (protected) when it lands on a unique run vs earlier
-   options; `divergence` when skipped scenic length dominates the gap score;
-   else `canyon-lock` (protected) so long twisty corridors where local
-   fastest already agrees still keep anchors prune will not strip. Never
-   stack canyon-lock on the same contiguous unique run. Pins are never
-   placed within ~4 km of Start (or ~2 km when the skipped stretch is ≥~3.5 km)
-   or ~1.5 km of End. Min separation ≥1.6 km (prefer ~9 km same-run spacing
-   when easy). `pruneRedundantPins` never drops protected locks.
+4c. **Protected canyon corridor locks**: after via / far-entrance / divergence
+   (and unique-corridor on Options 2–3), remaining slots may lock high-twist
+   sub-runs of secondary/tertiary/unclassified (≥~8 km, length-weighted
+   twistiness ≥1.2, **and** per-edge twistiness ≥2.0 so mild suburban
+   secondaries chained onto a canyon never absorb slots). Junction-cleared
+   (≥200 m) **protected** anchors (~1 per 15 km), longest-first, hard-capped
+   (≤3 on Option 1, ≤2 on Options 2–3). Same contiguous run never stacks a
+   canyon-lock on top of unique-corridor / divergence. Pins are never placed
+   within ~4 km of Start (or ~2 km when the skipped stretch is ≥~3.5 km) or
+   ~1.5 km of End. `pruneRedundantPins` never drops these locks (still
+   respects the 9-pin cap and ≥1.6 km pin separation).
 5. **Universal share URLs**: emit official Google Maps Directions Universal
    URLs (`https://www.google.com/maps/dir/?api=1&origin=…&destination=…&waypoints=…&travelmode=driving`).
    `avoid=highways` is **conditional per option**: when the scenic `GraphPath`
@@ -327,34 +325,32 @@ Requirements that drive the graph router and share-URL pins:
    Google off I-5/I-15. When the path relies on a substantial motorway /
    freeway leg, omit `avoid=highways` and run divergence with freeways open so
    Google can follow that bridge. Toll avoidance still follows the preferences panel.
-5a. **3-stage pin pipeline (no overlapping passes)**: Stage 1 places
-   force-via and destination-spur far-entrance locks (and mid-spur when
-   twisty & ≥~5 km). Stage 2 iteratively pins the worst skip/twisty gap
-   while any interval still has skipped `≥ ~2 km` **or** twisty gap
-   `≥ ~12 km` (or the 9-pin budget is full) — spare slots must not sit
-   idle while long canyons peel. Placement failures on one interval skip
-   that gap and continue filling others. Stage 3 runs
-   `optimizePinAllocation` (same ~2 km / ~12 km floors + 1.35× hysteresis
-   swap; never evicts via / far-entrance / Stage-1 mid-spur) then
-   `pruneRedundantPins` (never drops protected; also keeps any pin whose
-   removal would open skipped `≥ ~2 km` or leave a `> ~15 km` unpinned
-   twisty canyon). Unique-corridor tagging happens in Stage 2 (not a
-   separate lock pass). Name-free: edge IDs, highway class, °/km
-   twistiness, and travel-time skips only.
+5a. **Divergence-first pin budget (no pre-lock starvation)**: force-via and
+   destination-spur far-entrance lock first; then iterative fastest-path
+   divergence owns nearly the full 9-pin budget (only holding back already-
+   placed via/spur slots plus at most one unique-corridor slot on Options
+   2–3). Canyon locks never reserve a large pre-budget that leaves a
+   200+ km route with a single divergence pin. Divergence ranks skipped
+   stretches by twistiness-weighted length (quadratic twist boost; high-twist
+   primary counts as canyon-class). On long routes (≥~120 km) min pin
+   separation widens near the cap. After canyon/unique locks, a gap-refill
+   pass may evict a weaker canyon lock when a ≥~25 km weighted skipped
+   stretch remains — so an 80+ km unpinned loop (CA-79–class) always beats
+   packed short suburban peels.
 5b. **Unified scenic options (not personality profiles)**: one core scenic
    cost profile generates Option 1. Up to two more corridor-diverse options
-   are produced by soft-penalizing *interior* edges of earlier winners
-   (never approach edges within ~4 km of start/end, never destination-spur
-   edges), including full-interior, half-corridor, and major-segment
-   penalties so both partial swaps (same first leg, different second) and
-   full canyon swaps can surface. Diversity search also soft-penalizes
-   avoid=highways fastest arterials and unused mild/low-twist connectors
-   (name-free) so alternatives do not collapse to Route-67-style shortcuts
-   or Alpine suburban peels. Candidates are ranked to prefer partial
-   corridor swaps, then kept at ≤3 options with ≤75% edge-length overlap
-   under the same scenic quality bar. Labels are auto-derived from the
-   2–3 most distinctive OSM `name`/`ref` roads (`via A & B`) — never
-   Balanced / Twisty / Direct personality names.
+   (`corridorDiversity.ts`) are produced by soft-penalizing *interior*
+   edges of earlier winners (never approach edges within ~4 km of start/end,
+   never destination-spur edges), including full-interior, half-corridor,
+   and major-segment penalties so both partial swaps (same first leg,
+   different second) and full canyon swaps can surface. Diversity search
+   also soft-penalizes avoid=highways fastest arterials and unused
+   mild/low-twist connectors (name-free) so alternatives do not collapse to
+   Route-67-style shortcuts or Alpine suburban peels. Candidates are ranked
+   to prefer partial corridor swaps, then kept at ≤3 options with ≤75%
+   edge-length overlap under the same scenic quality bar. Labels are
+   auto-derived from the 2–3 most distinctive OSM `name`/`ref` roads
+   (`via A & B`) — never Balanced / Twisty / Direct personality names.
 5c. **Anti-suburban zig-zag (continuity + junction friction)**: scenic
    `findBestPath` charges corridor-continuity and junction friction on
    expansion while still settling each node once (avoids undirected
@@ -386,58 +382,70 @@ Requirements that drive the graph router and share-URL pins:
    the primary junction with the minimum projection onto the start→end travel
    vector, only when that mouth adds contiguous coverage without out-and-back
    retracing. Logic must be direction-agnostic (west→east, east→west,
-   south→north, etc.). Pin placement stays within the 9-pin budget via the
-   Stage 1–3 pipeline above.
-6b. **Junction-clearance pins**: waypoints are placed at midpoints of long
+   south→north, etc.). Pin divergence stays tight (up to 9 pins) with an
+   extra canyon-coverage pass after the first divergence pin.
+6b. **Junction-clearance pins** (`pinPlacement.ts`): waypoints are placed at midpoints of long
    uninterrupted edges with ≥200 m clearance from snap-risk junctions
    (degree≥3 nodes that touch residential / tertiary / unclassified side
    streets) so Google Maps cannot snap onto nearby side streets. Pure primary
    through-junctions do not block placement.
-6c. **Stage 3 — Backward waypoint pruning**: after Stage 2 fill +
-   `optimizePinAllocation`, iteratively remove **mid-corridor** intermediate
-   pins (last→first) when both neighbors are other pins (not route start/end)
+6c. **Backward waypoint pruning**: after divergence + coverage + protected
+   canyon locks, iteratively remove **mid-corridor** intermediate pins
+   (last→first) when both neighbors are other pins (not route start/end)
    and the fastest `avoid=highways` graph path between those neighbors still
-   follows the chosen scenic corridor within the skip tolerance. **Never**
-   prune a pin whose removal would open skipped scenic length `≥ ~2 km` or
-   leave a `> ~15 km` unpinned twisty canyon (spare slots under the 9-pin
-   cap have no value sitting idle). Outermost pins (approach / spur mouths)
-   and **protected** canyon / spur-entrance / unique-corridor / via / Stage-1
-   mid-spur locks are kept. Retained pins remain a subset of junction-cleared
-   placements (≥200 m). Name-free: topology and OSM metadata only.
-6d. **Stage 1 — Destination-spur far-entrance + mid-spur**: when the scenic
-   path approaches a destination spur via its far junction (`entranceNodeId`),
-   place a junction-cleared (≥200 m) pin on the through-road approach just
-   before that entrance (or, failing that, on the first ~25–28% of the spur
-   past the entrance — never the destination / exit half). Mark it
-   `spur_entrance` protected so pruning cannot drop it. A mid-spur canyon pin
-   within a few km of the entrance does **not** count as the entrance lock
-   (that still allows a near-side U-turn). When the spur itself is twisty and
-   ≥~5 km and spare pins remain (or a faster parallel skips the spur), also
-   place a mid-spur coverage pin so Google drives the scenic final leg
+   follows the chosen scenic corridor within the skip tolerance. Outermost
+   pins (approach / spur mouths) and **protected** canyon / spur-entrance /
+   unique-corridor locks are kept. Retained pins remain a subset of
+   junction-cleared placements (≥200 m). Name-free: topology and OSM
+   metadata only.
+6d. **Destination-spur far-entrance lock**: when the scenic path approaches
+   a destination spur via its far junction (`entranceNodeId`), place a
+   junction-cleared (≥200 m) pin on the through-road approach just before
+   that entrance (or, failing that, on the first ~25–28% of the spur past the
+   entrance — never the destination / exit half). Mark it `spur_entrance`
+   protected so pruning **and** protected canyon locks cannot drop or crowd
+   it out — this lock runs **before** canyon locks and may displace a canyon
+   lock under the 9-pin cap. A mid-spur canyon pin within a few km of the
+   entrance does **not** count as the entrance lock (that still allows a
+   near-side / west-side U-turn, e.g. Wynola). Same rule applies when the
+   destination sits slightly past the spur end on a primary (Farmhouse 78
+   past Wynola on CA-79). When the spur itself is twisty and ≥~5 km and
+   spare pins remain (or a faster parallel skips the spur), also place a
+   mid-spur coverage pin so Google drives the scenic final leg (Wynola)
    instead of peeling onto the parallel primary.
-6e. **Stage 2 — Unique-corridor tagging**: Options 2+ compare edge IDs against
-   earlier kept paths (`findUniqueCorridorRuns`, ≥3 km of corridor highway
-   classes). When a Stage 2 fill pin lands on such a run it is tagged
-   `unique-corridor` (protected). Never also stack `canyon-lock` on the same
-   contiguous unique run. Name-free: edge-set comparison only.
-6f. **Stage 2 — Unified worst-gap fill**: iteratively call
-   `findWorstPinIntervalGap` / `measurePinIntervalGap` and place a
-   junction-safe pin on the gap target while skipped `≥ ~2 km` or twisty
-   `≥ ~12 km` (or until 9 pins). Twisty-gap meters count canyon-class edges
-   with twistiness ≥1.2 on the °/km scale (Lyons / Wynola / Malibu canyons
-   qualify). Covers both fastest-path skips and long twisty holes where
-   local fastest already agrees; prefer ~9 km same-run spacing when easy.
-   Replaces the old overlapping divergence / canyon-lock / densify /
-   large-gap / rebalance passes.
-6g. **Stage 3 — Final global pin reallocation**: `optimizePinAllocation`
-   scores every consecutive anchor interval by
+6e. **Unique-corridor lock for alternative options**: Options 2+ compare
+   edge IDs against earlier kept paths and find the longest contiguous
+   unique corridor stretch (≥3 km of secondary/tertiary/unclassified/primary).
+   Place a junction-cleared (≥200 m) protected pin near that stretch's
+   midpoint; if the unique stretch exceeds 20 km, lock ~33% and ~67%; if it
+   exceeds ~80 km, lock ~25% / ~50% / ~75% so a far CA-79–class third is not
+   bare. Never stack a canyon-lock on the same contiguous unique run.
+   Name-free: edge-set comparison only. These pins are protected from
+   backward pruning.
+6f. **Large-gap coverage (twistiness-weighted)**: after divergence / unique /
+   canyon locks, if any consecutive pin gap (including start→first and
+   last→end) has raw length ≥~23 km **or** a high twistiness-weighted score,
+   place a coverage pin on the twistiest canyon-class sub-run inside the gap
+   even when local fastest already agrees. Spare pins prefer Couser /
+   Mulholland / West-Potrero–class holes (~21–41 km) over straight arterials.
+   A unique-corridor pin at the *end* of a long canyon-class run must not
+   blank the whole run (mid-run holes stay eligible ≥~9 km from that pin).
+   Long twisty canyons (Lyons Valley–class) keep **2–3 well-spaced** pins;
+   non-via pins on the same contiguous high-twist run widen to ≥~9 km apart
+   when other large twisty gaps still exist (never cap same-run pins to 1),
+   and same-run rebalance **never** drops a pin whose removal would open a
+   skipped scenic stretch ≥~5 km (Highland Valley load-bearing guard).
+6g. **Final global pin reallocation**: after prune, score every consecutive
+   anchor interval by
    `max(skippedScenicMeters, twistyGapMeters × 0.45)`. While a worst gap
-   remains large (skipped ≥~2 km or twisty gap ≥~12 km), either (a) place a
+   remains large (skipped ≥~4 km or twisty gap ≥~18 km), either (a) place a
    junction-safe pin when spare slots remain (<9), or (b) at 9/9 **swap**
    the weakest evictable pin (`divergence` / `unique-corridor` / `canyon-lock`
-   — never `force-via` / `far-entrance` / Stage-1 mid-spur) when
+   — never `force-via` / `far-entrance`) when
    `bestGap.score > removalCost × 1.35`. Bounded (≤10 iterations) with
-   hysteresis so allocation converges without oscillation.
+   hysteresis so allocation converges without oscillation. Fixes Couser /
+   Mulholland skips that OSM already detected but rigid pass order starved,
+   and West-Potrero–class 40 km holes where local fastest agreed.
 7. **No retracing / contiguous routes**: Dijkstra never revisits a node within
    a single search. Across concatenated corridor-completion legs, out-and-back
    spurs are stripped using *travelled* direction from `nodeIds` (not stored

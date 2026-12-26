@@ -50,10 +50,10 @@ import { pathToWaypoints, pathToPolyline } from './pinPlacement';
  * 2. Run one unified scenic cost profile (twisty contiguous canyon taste).
  * 3. Produce up to 3 corridor-diverse options (`corridorDiversity.ts`) by
  *    soft-penalizing interior edges of earlier winners.
- * 4. Emit Google Maps pin waypoints via a 3-stage pipeline (`pinPlacement.ts`):
- *    Stage 1 — non-negotiable anchors (force-via, far-entrance, mid-spur ≥5 km);
- *    Stage 2 — unified greedy worst-gap pinning (up to 9);
- *    Stage 3 — global swap/reallocation + backward prune (never drops protected).
+ * 4. Emit Google Maps pin waypoints via `pinPlacement.ts` — main's original
+ *    multi-pass pipeline: via → spur entrance → divergence → unique corridor
+ *    (alts) → canyon locks → densify → refill → large-gap → same-run rebalance
+ *    → mid-spur → prune → optimizePinAllocation (≤9 intermediates).
  * 5. Label each option from the most distinctive named roads on its path.
  * 6. Fetch real directions per option.
  *

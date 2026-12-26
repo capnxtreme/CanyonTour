@@ -225,6 +225,24 @@ Requirements that drive the graph router and share-URL pins:
    Motorways stay in the graph with a calibrated scenic cost so a **short**
    freeway bridge between two canyon corridors can beat a rough frontage, while
    a long I-8 / CA-94 run still loses to Lyons Valley–class secondaries.
+2b. **Physically true twistiness (°/km)**: curvature is total absolute heading
+   change per kilometre using local-tangent bearings (cos(lat)-scaled longitude),
+   ignoring sub-threshold jitter (`<~2.5°`) and vertices closer than ~18 m so
+   OSM node-density / collinear densification cannot inflate scores. Map
+   `degreesPerKm` onto the existing **0–8** scale (straight ~0–15°/km → ~0.0–0.4;
+   suburban ~30–60°/km → ~0.8–1.4; flowing canyon ~100–180°/km → ~2.0–3.5;
+   technical switchbacks ~250–500+°/km → ~4.5–8.0). **Do not** apply per-way
+   `lengthFactor` / `nodeCountFactor` — OSM routinely splits one canyon into
+   many short ways. After graph build, **contiguous same-road chains** (adjacent
+   edges sharing normalized OSM `name` or `ref` + compatible highway class
+   through unique continuations) re-score on concatenated geometry so junction
+   bends between splits are not lost, and apply a **modest sustained-corridor
+   bonus** from the chain’s total length (isolated ~300 m streets unboosted;
+   5–20+ km corridors up to ~1.25×). Name/ref equality is for chain continuity
+   only — never prefer specific street names or regions. Corridor-diversity
+   quality bar allows up to ~4 km of new sustained low-twist connector mileage
+   (was ~2.5 km) so short canyon-mouth approaches that now correctly score
+   below 1.2 do not veto an otherwise high-twist alternate.
 3. **Rotated Overpass corridor polygon**: arterials are fetched inside a
    rotated rectangle oriented along the start→end chord (not an axis-aligned
    county-scale bbox). Half-width is a fraction of chord length (clamped

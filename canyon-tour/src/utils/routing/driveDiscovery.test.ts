@@ -350,12 +350,15 @@ describe('discoverCanyonCorridors on a star network', () => {
     for (const arm of arms) {
       const nodeIds = [1];
       const rad = (arm.bearing * Math.PI) / 180;
-      for (let i = 1; i <= 30; i++) {
-        const id = arm.wayId * 100 + i;
-        // ~4.4 km per step → ~130 km arms (inside the ~2 hr 65–105 mi band).
-        const distDeg = i * 0.04;
-        const lat = 32.7 + distDeg * Math.cos(rad) + (i % 2 === 1 ? 0.015 : 0);
-        const lon = -116.9 + distDeg * Math.sin(rad);
+      // Dense modest zigzags so °/km lands in the flowing-canyon band under
+      // physically true twistiness (sparse huge wobbles score like suburbia).
+      for (let i = 1; i <= 200; i++) {
+        const id = arm.wayId * 1000 + i;
+        // ~0.66 km per step → ~130 km arms (inside the ~2 hr 65–105 mi band).
+        const distDeg = i * 0.006;
+        const zig = i % 2 === 1 ? 0.0035 : 0;
+        const lat = 32.7 + distDeg * Math.cos(rad) + zig * Math.cos(rad + Math.PI / 2);
+        const lon = -116.9 + distDeg * Math.sin(rad) + zig * Math.sin(rad + Math.PI / 2);
         addNode(id, lat, lon);
         nodeIds.push(id);
       }

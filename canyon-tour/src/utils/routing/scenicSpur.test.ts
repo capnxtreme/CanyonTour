@@ -201,12 +201,12 @@ function buildOrientedCanyon(axis: 'ew' | 'ns'): {
   addNode(startNearA, startA.lat, startA.lon);
   addNode(startNearB, startB.lat, startB.lon);
 
-  // Twisty canyon mouthA → mid (high-twist seed).
+  // Twisty canyon mouthA → mid (high-twist seed, dense zigzags for °/km).
   const canyonANodes = [mouthA];
-  for (let i = 1; i <= 12; i++) {
+  for (let i = 1; i <= 24; i++) {
     const id = 100 + i;
-    const t = (0.08 * i) / 13;
-    const zig = i % 2 === 1 ? 0.012 : 0;
+    const t = (0.08 * i) / 25;
+    const zig = i % 2 === 1 ? 0.007 : 0;
     const p = along(t, zig);
     addNode(id, p.lat, p.lon);
     canyonANodes.push(id);
@@ -227,10 +227,10 @@ function buildOrientedCanyon(axis: 'ew' | 'ns'): {
 
   // Twisty canyon mid → mouthB.
   const canyonBNodes = [mid];
-  for (let i = 1; i <= 12; i++) {
+  for (let i = 1; i <= 24; i++) {
     const id = 200 + i;
-    const t = 0.08 + (0.08 * i) / 13;
-    const zig = i % 2 === 1 ? 0.012 : 0;
+    const t = 0.08 + (0.08 * i) / 25;
+    const zig = i % 2 === 1 ? 0.007 : 0;
     const p = along(t, zig);
     addNode(id, p.lat, p.lon);
     canyonBNodes.push(id);

@@ -323,9 +323,14 @@ Requirements that drive the graph router and share-URL pins:
 4. **Google Maps pin budget**: at most **9** intermediate waypoints in the
    share URL. Place pins via **iterative fastest-path divergence anchoring**
    (implemented in `pinPlacement.ts`, orchestrated by
-   `graphRouteGenerator.ts`): only add a mid-segment pin where a travel-time
-   shortest path on the OSM graph would skip the scenic corridor (avoiding
-   ambiguous junctions). Use fewer than 9 — including zero — when Google would
+   `graphRouteGenerator.ts`): only add a pin where a travel-time shortest
+   path on the OSM graph would skip the scenic corridor (avoiding ambiguous
+   junctions). On each skipped stretch, target the **maximum-deviation apex**
+   (point farthest from the stretch-endpoint chord / parallel arterial
+   shortcut, softly weighted by twistiness) and keep the pin in the stretch
+   **interior** (≥~2 km / ~20% inset from peel & re-merge junctions) so
+   Google cannot tag-and-U-turn from the shortcut. Applies to single-link and
+   2-leg pin placement. Use fewer than 9 — including zero — when Google would
    already stay on-route **and** no substantial twisty canyon corridor needs a
    protected lock.
 4b. **Realistic travel-time model for pin divergence**: `findFastestPath`

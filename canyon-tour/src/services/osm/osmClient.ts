@@ -66,8 +66,11 @@ export const OVERPASS_ATTEMPT_TIMEOUT_MS = 60_000;
 /**
  * Hedge delay (ms): if mirror N has not returned valid response headers
  * (or failed fast), launch mirror N+1 in parallel.
+ *
+ * Kept above typical metro tile latency (10–15s) so a healthy first mirror
+ * is not raced with premature parallel hedges against public endpoints.
  */
-export const OVERPASS_HEDGE_DELAY_MS = 7_000;
+export const OVERPASS_HEDGE_DELAY_MS = 18_000;
 
 /**
  * Max in-flight Overpass tile fetches. Public mirrors rate-limit hard when
@@ -81,11 +84,82 @@ export const OVERPASS_TILE_CONCURRENCY = 2;
  */
 export const WIDE_QUERY_TILE_THRESHOLD = 4;
 
-/** Per-tile retries after a full hedged mirror failure (429/504/timeout). */
-export const OVERPASS_TILE_MAX_ATTEMPTS = 3;
+/**
+ * Per-tile attempts (initial + retries) after a full hedged mirror failure
+ * (429/504/timeout). Kept at 2 to avoid retry storms against public mirrors.
+ */
+export const OVERPASS_TILE_MAX_ATTEMPTS = 2;
 
 /** Base backoff (ms) between tile retries; doubles each attempt. */
 export const OVERPASS_TILE_BACKOFF_MS = 1_500;
+
+/**
+ * After 429 / 503 / 504 / network errors, deprioritize that mirror for this
+ * long so concurrent tiles do not keep hammering a degraded host.
+ */
+export const OVERPASS_MIRROR_COOLDOWN_MS = 60_000;
+
+/** endpoint → Date.now() when the cooldown expires. */
+const mirrorCooldownUntilMs = new Map<string, number>();
+
+/** Clears per-mirror health cooldowns (tests). */
+export function resetMirrorCooldowns(): void {
+  mirrorCooldownUntilMs.clear();
+}
+
+function clearMirrorCooldown(endpoint: string): void {
+  mirrorCooldownUntilMs.delete(endpoint);
+}
+
+function markMirrorCooldown(endpoint: string, now = Date.now()): void {
+  mirrorCooldownUntilMs.set(endpoint, now + OVERPASS_MIRROR_COOLDOWN_MS);
+}
+
+function isMirrorInCooldown(endpoint: string, now = Date.now()): boolean {
+  const until = mirrorCooldownUntilMs.get(endpoint);
+  if (until == null) return false;
+  if (until <= now) {
+    mirrorCooldownUntilMs.delete(endpoint);
+    return false;
+  }
+  return true;
+}
+
+/** True for statuses / network failures that should cool a mirror down. */
+function shouldCooldownForFailure(reason: string): boolean {
+  if (reason === 'aborted' || reason === '0 elements') return false;
+  if (reason === 'HTTP 429' || reason === 'HTTP 503' || reason === 'HTTP 504') {
+    return true;
+  }
+  // Other HTTP codes (4xx/5xx) are not treated as transient mirror health.
+  if (reason.startsWith('HTTP ')) return false;
+  // Remaining reasons are network / fetch failures.
+  return true;
+}
+
+/**
+ * Order mirrors for one request: rotate by `startOffset` (round-robin across
+ * tiles), then put healthy mirrors ahead of cooled-down ones while preserving
+ * relative order within each group. Cooled-down mirrors remain as a last
+ * resort when every host is degraded.
+ */
+export function orderOverpassEndpoints(
+  endpoints: readonly string[],
+  startOffset = 0,
+  now = Date.now()
+): string[] {
+  if (endpoints.length === 0) return [];
+  const n = endpoints.length;
+  const offset = ((startOffset % n) + n) % n;
+  const rotated = Array.from({ length: n }, (_, i) => endpoints[(offset + i) % n]);
+  const healthy: string[] = [];
+  const cooled: string[] = [];
+  for (const endpoint of rotated) {
+    if (isMirrorInCooldown(endpoint, now)) cooled.push(endpoint);
+    else healthy.push(endpoint);
+  }
+  return [...healthy, ...cooled];
+}
 
 /**
  * Tiles farther than this fraction of the discovery radius from Start are
@@ -316,6 +390,8 @@ export async function fetchArterialTileWithRetry(
   options?: {
     maxAttempts?: number;
     backoffMs?: number;
+    /** Round-robin mirror offset for this tile (`tileIndex % endpoints.length`). */
+    startOffset?: number;
     executeQuery?: (query: string) => Promise<OsmData | null>;
   }
 ): Promise<{ ok: true; data: OsmData } | { ok: false; reason: string }> {
@@ -324,9 +400,11 @@ export async function fetchArterialTileWithRetry(
 
   const maxAttempts = options?.maxAttempts ?? OVERPASS_TILE_MAX_ATTEMPTS;
   const backoffMs = options?.backoffMs ?? OVERPASS_TILE_BACKOFF_MS;
+  const startOffset = options?.startOffset ?? 0;
   const execute =
     options?.executeQuery ??
-    ((q: string) => executeHedgedOverpassQuery(q, { acceptEmpty: true }));
+    ((q: string) =>
+      executeHedgedOverpassQuery(q, { acceptEmpty: true, startOffset }));
 
   let lastReason = 'unknown';
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -379,9 +457,13 @@ export async function fetchMissingArterialTiles(
       ? options.radiusKm * PERIPHERAL_TILE_RADIUS_FRACTION
       : null;
 
-  const outcomes = await mapWithConcurrency(ordered, concurrency, async key => {
+  const outcomes = await mapWithConcurrency(ordered, concurrency, async (key, index) => {
+    // Rotate the starting mirror per tile so concurrent fetches spread across
+    // public mirrors instead of all piling onto endpoint #0.
+    const startOffset = index % OVERPASS_ENDPOINTS.length;
     const result = await fetchArterialTileWithRetry(key, {
       executeQuery: options?.executeQuery,
+      startOffset,
     });
     const peripheral =
       peripheralRadius != null && options?.center
@@ -509,12 +591,14 @@ async function attemptOverpassMirror(
 
 /**
  * Hedged multi-mirror Overpass fetch:
- * - Launch mirror #1 immediately.
+ * - Order mirrors (round-robin offset + healthy-before-cooled), then launch #1.
  * - If it fails fast OR has not returned valid response headers within
  *   OVERPASS_HEDGE_DELAY_MS, launch the next mirror in parallel.
  * - First mirror to yield non-empty Overpass JSON wins; siblings are aborted.
  * - Each attempt still has OVERPASS_ATTEMPT_TIMEOUT_MS so a slow body download
  *   after valid headers is not killed by the hedge timer.
+ * - 429 / 503 / 504 / network errors cool that mirror for
+ *   OVERPASS_MIRROR_COOLDOWN_MS; success clears the cooldown.
  */
 export async function executeHedgedOverpassQuery(
   query: string,
@@ -523,13 +607,21 @@ export async function executeHedgedOverpassQuery(
     hedgeDelayMs?: number;
     attemptTimeoutMs?: number;
     /**
+     * Round-robin starting offset into `endpoints` before cooldown sorting.
+     * Concurrent arterial tiles pass `tileIndex % endpoints.length`.
+     */
+    startOffset?: number;
+    /**
      * When true, HTTP 200 with `elements: []` wins (ocean / empty desert
      * arterial tiles). Default false so stub/empty planet mirrors still fail.
      */
     acceptEmpty?: boolean;
   }
 ): Promise<OsmData | null> {
-  const endpoints = options?.endpoints ?? OVERPASS_ENDPOINTS;
+  const endpoints = orderOverpassEndpoints(
+    options?.endpoints ?? OVERPASS_ENDPOINTS,
+    options?.startOffset ?? 0
+  );
   const hedgeDelayMs = options?.hedgeDelayMs ?? OVERPASS_HEDGE_DELAY_MS;
   const attemptTimeoutMs = options?.attemptTimeoutMs ?? OVERPASS_ATTEMPT_TIMEOUT_MS;
   const acceptEmpty = options?.acceptEmpty === true;
@@ -605,6 +697,7 @@ export async function executeHedgedOverpassQuery(
           if (settled) return;
 
           if (result.ok) {
+            clearMirrorCooldown(result.endpoint);
             console.log(
               `  - ✅ Overpass query successful via ${result.endpoint} in ` +
                 `${(result.elapsedMs / 1000).toFixed(1)}s. ` +
@@ -616,6 +709,7 @@ export async function executeHedgedOverpassQuery(
 
           // Ocean / empty desert tile: accept an explicit empty JSON body.
           if (acceptEmpty && result.reason === '0 elements') {
+            clearMirrorCooldown(endpoint);
             console.log(
               `  - ✅ Overpass empty tile via ${endpoint} (accepted as complete).`
             );
@@ -624,6 +718,9 @@ export async function executeHedgedOverpassQuery(
           }
 
           if (result.reason !== 'aborted') {
+            if (shouldCooldownForFailure(result.reason)) {
+              markMirrorCooldown(endpoint);
+            }
             console.log(
               `  - Overpass ${endpoint} failed (${result.reason}); ` +
                 `hedging next mirror if needed...`
@@ -637,6 +734,7 @@ export async function executeHedgedOverpassQuery(
           clearTimeout(timeoutId);
           finished.add(index);
           if (!settled) {
+            markMirrorCooldown(endpoint);
             launch(index + 1);
             maybeExhausted();
           }

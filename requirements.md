@@ -299,13 +299,17 @@ Requirements that drive the graph router and share-URL pins:
    suburban / rural addresses connect without downloading every narrow lane
    in the county. Use slim Overpass output (`out body; >; out skel qt;`), a
    **60s** AbortController per attempt (server `[timeout:45]`), and
-   **hedged** multi-mirror requests: start mirror #1 immediately; if it fails
-   fast (429/5xx/network/empty) or has not returned valid response headers
-   within ~7s, race the next mirror in parallel; first non-empty JSON wins and
-   slower in-flight mirrors are aborted. When **more than 4** regional 0.5°
-   tiles are missing (long A→B corridors or wide meetup discovery), fetch
-   arterial tiles individually with **concurrency ≤2**, exponential backoff
-   on total mirror failure, and continue if only peripheral tiles fail.
+   **hedged** multi-mirror requests: start the first ordered mirror immediately;
+   if it fails fast (429/5xx/network/empty) or has not returned valid response
+   headers within ~18s, race the next mirror in parallel; first non-empty JSON
+   wins and slower in-flight mirrors are aborted. Concurrent arterial tiles
+   **round-robin** their starting mirror; mirrors that return 429/503/504 or
+   network errors enter a **60s cooldown** and are deprioritized (still used
+   as last resort if every host is degraded). When **more than 4** regional
+   0.5° tiles are missing (long A→B corridors or wide meetup discovery), fetch
+   arterial tiles individually with **concurrency ≤2**, at most **2** attempts
+   per tile (initial + 1 retry) with exponential backoff on total mirror
+   failure, and continue if only peripheral tiles fail.
    Persist an in-memory corridor cache plus IndexedDB (7-day TTL): exact
    corridors, reusable **0.5° geographic tiles** keyed by arterial filter
    tier (`tile:a:…`, complete bbox fills only; **LRU cap 240 tiles** so a

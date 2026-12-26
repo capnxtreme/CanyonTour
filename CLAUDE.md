@@ -87,7 +87,8 @@ Custom OpenStreetMap data fetching:
  corridor polygon along start→end (no `unclassified` in the wide corridor),
  residential + unclassified only near start/end (~2.5 km), slim
  `out body; >; out skel qt;`, 60s AbortController + **hedged** multi-mirror
- race (~7s header hedge; first valid JSON wins / abort siblings), in-memory +
+ race (~18s header hedge; round-robin start + 60s per-mirror cooldown on
+ 429/503/504/network; first valid JSON wins / abort siblings), in-memory +
  IndexedDB corridor / 0.5° tile / endpoint-local cache (OSM metadata only —
  no street-name filters)
 - **`osmCache.ts`** - IndexedDB persistence: exact corridors, reusable 0.5°

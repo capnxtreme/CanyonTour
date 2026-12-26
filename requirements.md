@@ -72,6 +72,17 @@ A web application that helps users plan and share scenic canyon drives with frie
 - Lint: ESLint (flat config)
 - CI: GitHub Actions (`.github/workflows/ci.yml`) runs `npm ci`, `lint`, `test`, and `build` on pushes/PRs to `main` (Node 22)
 
+## Branding
+
+- User-facing product name is **CanyonRun** (subtitle: *Twisty Drive Planner*).
+  Internal package/folder names may remain `canyon-tour` / CanyonTour.
+- Header lockup: open two-shape mark (charcoal angular canyon ridge + solid
+  burnt-orange tapering S-curve road) on a transparent background beside the
+  bold italic wordmark — no dark rounded badge tile in the chrome.
+- Favicon / PWA icons: the same open mark centered on an off-white rounded
+  square (`#f8fafc`). Share card `public/og.jpg` (1200×630) uses the light
+  horizontal lockup (mark + wordmark + tagline).
+
 ## UX / Keyless Mode (Phase 1 polish)
 
 1. **Interactive keyless map**: Leaflet with keyless OpenStreetMap tiles.

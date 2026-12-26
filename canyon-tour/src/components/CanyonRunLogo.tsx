@@ -1,7 +1,7 @@
 import React from 'react';
 
 export interface CanyonRunLogoProps {
-  /** Icon height in CSS pixels (default 32). */
+  /** Icon height in CSS pixels (default 40). Width scales from the 64×56 mark. */
   iconSize?: number;
   /** Show the secondary tagline under the wordmark. */
   showTagline?: boolean;
@@ -10,78 +10,40 @@ export interface CanyonRunLogoProps {
   className?: string;
 }
 
+/** Shared open mark paths (viewBox 0 0 64 56) — charcoal ridge + burnt-orange road. */
+export const CANYONRUN_RIDGE_PATH =
+  'M3 32 L14 18 L22 26 L30 4 L39 24 L47 12 L61 29 L47 20 L39 30.5 L30 13 L22 33 L14 26 Z';
+
+export const CANYONRUN_ROAD_PATH =
+  'M7 54 L39 54 C46 54 51.5 49.5 49.5 43.5 C47.5 37.5 32 37.5 21 34 C15.5 32.2 16.5 28.8 25.5 27.8 C33 27 40 27.2 42.5 27 C38.5 28.8 31.5 30 25.5 31.5 C19 33.2 22.5 36.2 30 38 C38.5 40 46.5 39.5 47.5 43.8 C48.3 47.2 42.5 50.5 36.5 50.8 L9.5 50.8 C7.8 50.8 7 52 7 54 Z';
+
 /**
- * CanyonRun lockup: dark canyon-road badge + italic geometric wordmark.
- * Badge artwork matches `public/favicon.svg` (inline so CSS can size it crisply).
+ * CanyonRun lockup: open light-native canyon-road mark + italic geometric wordmark.
+ * Mark artwork matches `public/favicon.svg` (without the favicon's off-white tile).
  */
 const CanyonRunLogo: React.FC<CanyonRunLogoProps> = ({
-  iconSize = 32,
+  iconSize = 40,
   showTagline = true,
   tone = 'onLight',
   className,
 }) => {
   const wordmarkClass =
     tone === 'onDark' ? 'canyonrun-wordmark canyonrun-wordmark-dark' : 'canyonrun-wordmark';
+  const iconWidth = Math.round((iconSize * 64) / 56);
 
   return (
     <div className={['canyonrun-logo', className].filter(Boolean).join(' ')}>
       <svg
         className="canyonrun-badge"
-        width={iconSize}
+        width={iconWidth}
         height={iconSize}
-        viewBox="0 0 100 100"
+        viewBox="0 0 64 56"
         role="img"
         aria-hidden="true"
         focusable="false"
       >
-        <defs>
-          <linearGradient id="cr-logo-bg" x1="18" y1="8" x2="86" y2="94" gradientUnits="userSpaceOnUse">
-            <stop offset="0" stopColor="#111620" />
-            <stop offset="1" stopColor="#171d29" />
-          </linearGradient>
-          <linearGradient id="cr-logo-amber" x1="50" y1="96" x2="68" y2="14" gradientUnits="userSpaceOnUse">
-            <stop offset="0" stopColor="#d9822b" />
-            <stop offset="1" stopColor="#e59524" />
-          </linearGradient>
-        </defs>
-        <rect width="100" height="100" rx="22" fill="url(#cr-logo-bg)" />
-        <path
-          fill="#1e2636"
-          d="M0 70 L16 44 L27 56 L42 26 L58 54 L71 34 L90 60 L100 50 L100 100 L0 100 Z"
-        />
-        <path
-          fill="none"
-          stroke="#273247"
-          strokeWidth="2"
-          strokeLinejoin="round"
-          d="M16 44 L27 56 L42 26 L58 54 L71 34 L90 60"
-        />
-        <path
-          fill="#ffffff"
-          d="M34 100
-             C32 86 30 74 38 64
-             C48 48 66 46 70 34
-             C74 22 66 16 64 10
-             C63 6 66 3 74 2
-             L80 3.5
-             C70 6 68 10 70 16
-             C74 28 80 32 74 44
-             C66 60 46 60 40 72
-             C36 80 38 90 40 100
-             Z"
-        />
-        <path
-          fill="none"
-          stroke="url(#cr-logo-amber)"
-          strokeWidth="2.4"
-          strokeLinecap="round"
-          strokeDasharray="4 3.2"
-          d="M37 97
-             C35 86 33 74 41 64
-             C51 48 69 46 72 34
-             C76 22 68 16 66 11
-             C65 7 68 4 75 3"
-        />
+        <path fill="#1e293b" d={CANYONRUN_RIDGE_PATH} />
+        <path fill="#ea580c" d={CANYONRUN_ROAD_PATH} />
       </svg>
 
       <div className="canyonrun-logo-text">

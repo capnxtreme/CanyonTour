@@ -746,7 +746,7 @@ function App() {
       <div className="app-top">
         <header className="sidebar-header">
           <h1 className="sidebar-brand">
-            <CanyonRunLogo showTagline={!showCollapsedSummary} iconSize={34} />
+            <CanyonRunLogo showTagline={!showCollapsedSummary} iconSize={40} />
           </h1>
         </header>
 

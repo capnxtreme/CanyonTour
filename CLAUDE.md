@@ -199,9 +199,10 @@ interface RouteOption {
 - Maximum 9 pin waypoints per route (Google Maps share-URL intermediate cap)
 - Pins follow the 3-stage pipeline in `pinPlacement.ts`: Stage 1 via /
   far-entrance / mid-spur anchors; Stage 2 unified greedy worst-gap fill
-  (skip + twisty holes; tags unique-corridor / divergence / canyon-lock);
-  Stage 3 optimize + prune. Minimum ~1.6 km separation; protected locks
-  never drop during prune
+  while skipped ≥~2 km or twisty ≥~12 km (tags unique-corridor /
+  divergence / canyon-lock); Stage 3 optimize (same floors) + prune that
+  never drops protected locks or opens ≥~2 km skips / >~15 km twisty holes.
+  Minimum ~1.6 km separation
 - `findFastestPath` slows high-twistiness edges and, under `avoidHighways`,
   skips only `motorway`/`motorway_link` (trunk surface highways stay open)
 - Pins are never placed within ~4 km of Start or ~1.5 km of End (Google

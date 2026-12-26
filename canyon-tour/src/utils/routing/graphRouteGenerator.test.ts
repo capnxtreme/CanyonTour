@@ -653,15 +653,17 @@ describe('pathToWaypoints (fastest-path divergence anchoring)', () => {
     });
   });
 
-  test('does not waste the full 9-pin budget when a few canyon locks suffice', () => {
+  test('uses spare pin slots on a skipped twisty canyon instead of stopping early', () => {
+    // ~28 km canyon with a primary bypass: Stage 2 must keep filling while
+    // skipped ≥2 km remain — under-pinning (3–6 of 9) lets Google peel.
     const osm = buildScenicWithHighwayBypass();
     const graph = buildRoadGraph(osm);
     const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
     const waypoints = pathToWaypoints(path, CORE_SCENIC_PROFILE, graph);
 
-    // Protected canyon locks (~1 / 15 km) + pruned densify stay well under 9.
-    expect(waypoints.length).toBeGreaterThan(0);
-    expect(waypoints.length).toBeLessThanOrEqual(5);
+    expect(waypoints.length).toBeGreaterThanOrEqual(4);
+    expect(waypoints.length).toBeLessThanOrEqual(9);
+    expect(waypoints.every(wp => wp.location === 'Canyon Road')).toBe(true);
   });
 
   test('prefers a long uninterrupted edge over a short edge next to a side-street junction', () => {
@@ -1077,6 +1079,54 @@ describe('pathToWaypoints (global pin reallocation)', () => {
       avoidHighways: true,
     })!;
     expect(fastestAvoiding.edges.some(e => e.tags.name === 'Arterial Peel')).toBe(
+      true
+    );
+  });
+});
+
+describe('pathToWaypoints (under-pinning regressions)', () => {
+  test('long bypassed canyon keeps ≥7 pins so spare slots are not left idle', () => {
+    // Models Hooleys Opt 1 / Malibu under-pinning: a long twisty secondary
+    // with an arterial bypass must not stop at 3–6 pins while ≤9 slots remain.
+    const osm = buildLongCanyonWithArterialBypass();
+    const graph = buildRoadGraph(osm);
+    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
+    expect(path.totalLengthMeters).toBeGreaterThan(40000);
+
+    const waypoints = pathToWaypoints(path, CORE_SCENIC_PROFILE, graph);
+    expect(waypoints.length).toBeGreaterThanOrEqual(7);
+    expect(waypoints.length).toBeLessThanOrEqual(9);
+    expect(waypoints.every(wp => wp.location === 'Long Canyon')).toBe(true);
+  });
+
+  test('destination mid-spur lock survives Stage 3 prune/optimize', () => {
+    const osm = buildLongSpurWithParallelPrimary();
+    const graph = buildRoadGraph(osm);
+    const profile = CORE_SCENIC_PROFILE;
+    const startNode = graph.nodes.get(1)!;
+    const endNode = graph.nodes.get(8)!;
+    const spur = findDestinationScenicSpur(graph, endNode);
+    expect(spur).not.toBeNull();
+    expect(spur!.totalLengthMeters).toBeGreaterThan(5000);
+
+    const path = findScenicPathWithCorridorCompletion(
+      graph,
+      startNode.id,
+      endNode.id,
+      profile,
+      spur
+    )!;
+    const waypoints = pathToWaypoints(path, profile, graph, spur);
+    const entrance = graph.nodes.get(spur!.entranceNodeId)!;
+    const midSpurPin = waypoints.find(wp => {
+      if (wp.location !== 'Long Canyon Spur') return false;
+      const dEnt = calculateDistance(wp.coordinates!, entrance);
+      const dEnd = calculateDistance(wp.coordinates!, endNode);
+      return dEnt > spur!.totalLengthMeters * 0.25 && dEnd > spur!.totalLengthMeters * 0.15;
+    });
+    expect(midSpurPin).toBeDefined();
+    // densify reason marks Stage-1 mid-spur; must not be pruned away.
+    expect(midSpurPin!.pinReason === 'densify' || midSpurPin!.pinReason === 'canyon-lock').toBe(
       true
     );
   });

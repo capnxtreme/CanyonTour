@@ -99,12 +99,20 @@ const SAME_RUN_MIN_SEPARATION_METERS = 9000;
  */
 const MIN_MID_SPUR_COVERAGE_METERS = 5000;
 /**
- * Final global pin reallocation stops when every interval has skipped scenic
- * length below this AND twisty unpinned gap below OPTIMIZE_TWISTY_STOP_METERS.
+ * Stage-2 fill keeps going while any interval still has a meaningful skip or
+ * a long unpinned twisty canyon. Stop only when BOTH are below these floors
+ * (spare slots must not sit idle while Lyons / Wynola / Malibu canyons peel).
  */
-const OPTIMIZE_SKIP_STOP_METERS = 4000;
-/** Twisty-gap stop floor for the final reallocation pass (~18 km). */
-const OPTIMIZE_TWISTY_STOP_METERS = 18000;
+const STAGE2_SKIP_STOP_METERS = 2000;
+/** Twisty canyon gap floor for Stage-2 fill (~12 km). */
+const STAGE2_TWISTY_STOP_METERS = 12000;
+/**
+ * Stage-3 spare-slot fill matches Stage-2 floors so optimize does not leave
+ * 2–12 km skips / twisty holes idle. Full-budget swaps use the same floors.
+ */
+const OPTIMIZE_SKIP_STOP_METERS = STAGE2_SKIP_STOP_METERS;
+/** Twisty-gap stop floor for Stage-3 reallocation (aligned with Stage 2). */
+const OPTIMIZE_TWISTY_STOP_METERS = STAGE2_TWISTY_STOP_METERS;
 /**
  * Weight for unpinned twisty gaps in the unified gap score so a ~40 km
  * West-Potrero–class hole (local fastest agrees) still outranks minor 5–8 km
@@ -118,6 +126,13 @@ const OPTIMIZE_TWISTY_GAP_WEIGHT = 0.45;
 const OPTIMIZE_SWAP_HYSTERESIS = 1.35;
 /** Bound on global reallocation iterations. */
 const OPTIMIZE_MAX_ITERATIONS = 10;
+/**
+ * Backward prune never drops a pin whose removal would open a skip this large
+ * or leave a twisty canyon stretch longer than PRUNE_TWISTY_KEEP_METERS.
+ */
+const PRUNE_SKIP_KEEP_METERS = 2000;
+/** >15 km unpinned twisty canyon after removal → keep the pin. */
+const PRUNE_TWISTY_KEEP_METERS = 15000;
 /**
  * Keep pins this far from snap-risk junctions (degree≥3 nodes that touch a
  * residential / tertiary / unclassified side street). Primary through-
@@ -169,13 +184,6 @@ const SNAP_RISK_HIGHWAYS = new Set([
   'tertiary',
   'tertiary_link',
 ]);
-
-/** Stage-2 fill stop: unified gap score below this is "small enough". */
-const STAGE2_SCORE_STOP_METERS = 5000;
-/** Stage-2 fill also stops when skipped < this AND twisty gap < STAGE2_TWISTY_STOP. */
-const STAGE2_SKIP_STOP_METERS = 4000;
-/** Tighter than optimize's 18 km so a ~25 km high-twist canyon still gets ≥2 pins. */
-const STAGE2_TWISTY_STOP_METERS = 12000;
 
 /**
  * Builds the oriented polyline of a path, honoring edge direction, and keeps
@@ -411,6 +419,9 @@ function fillWorstGaps(
   avoidHighways: boolean,
   uniqueRuns: number[][]
 ): void {
+  /** Gaps where placement failed — skip them so other intervals can still fill. */
+  const failedGapKeys = new Set<string>();
+
   while (pins.length < MAX_WAYPOINTS) {
     pins.sort((a, b) => a.distanceAlong - b.distanceAlong);
     const bestGap = findWorstPinIntervalGap(
@@ -419,24 +430,28 @@ function fillWorstGaps(
       edgeRanges,
       pins,
       totalLength,
-      avoidHighways
+      avoidHighways,
+      failedGapKeys
     );
     if (!bestGap) break;
+    // Keep filling while any interval still has a ≥2 km skip or ≥12 km twisty gap.
     if (
-      bestGap.score < STAGE2_SCORE_STOP_METERS ||
-      (bestGap.skippedScenicMeters < STAGE2_SKIP_STOP_METERS &&
-        bestGap.twistyGapMeters < STAGE2_TWISTY_STOP_METERS)
+      bestGap.skippedScenicMeters < STAGE2_SKIP_STOP_METERS &&
+      bestGap.twistyGapMeters < STAGE2_TWISTY_STOP_METERS
     ) {
       break;
     }
 
+    const gapKey = pinIntervalGapKey(bestGap);
     const gapLength = bestGap.toDistance - bestGap.fromDistance;
     const targetDistance = bestGap.targetDistance;
     if (tooCloseToEndpoints(targetDistance, totalLength, gapLength)) {
-      break;
+      failedGapKeys.add(gapKey);
+      continue;
     }
     if (pins.some(p => Math.abs(p.distanceAlong - targetDistance) < MIN_PIN_SEPARATION_METERS)) {
-      break;
+      failedGapKeys.add(gapKey);
+      continue;
     }
 
     // Prefer ~9 km same-run spacing for a second canyon-class pin when easy;
@@ -496,16 +511,23 @@ function fillWorstGaps(
     if (!pin && minSep > MIN_PIN_SEPARATION_METERS) {
       pin = placeAtTarget(MIN_PIN_SEPARATION_METERS);
     }
-    if (!pin) break;
-    if (isDuplicatePin(pin, pins, polyline)) break;
+    if (!pin || isDuplicatePin(pin, pins, polyline)) {
+      failedGapKeys.add(gapKey);
+      continue;
+    }
     if (tooCloseToEndpoints(pin.distanceAlong, totalLength, gapLength)) {
-      break;
+      failedGapKeys.add(gapKey);
+      continue;
     }
 
     tagStage2Pin(pin, path, bestGap, uniqueRuns);
     pins.push(pin);
     pins.sort((a, b) => a.distanceAlong - b.distanceAlong);
   }
+}
+
+function pinIntervalGapKey(gap: PinIntervalGap): string {
+  return `${gap.fromDistance.toFixed(0)}:${gap.toDistance.toFixed(0)}`;
 }
 
 /** Count existing pins already on a contiguous high-twist run covering `edgeIndices`. */
@@ -847,7 +869,8 @@ function findWorstPinIntervalGap(
   edgeRanges: EdgeDistanceRange[],
   pins: DivergencePin[],
   totalLength: number,
-  avoidHighways: boolean
+  avoidHighways: boolean,
+  failedGapKeys: Set<string> = new Set()
 ): PinIntervalGap | null {
   const anchors = buildAnchors(path, pins);
   const alreadyPinned = new Set(pins.map(p => p.edgeIndex));
@@ -864,6 +887,7 @@ function findWorstPinIntervalGap(
       alreadyPinned
     );
     if (!gap) continue;
+    if (failedGapKeys.has(pinIntervalGapKey(gap))) continue;
     if (!best || gap.score > best.score) best = gap;
   }
   return best;
@@ -918,7 +942,15 @@ function pinRemovalCost(
 }
 
 function isEvictableOptimizePin(pin: DivergencePin): boolean {
-  return pin.protectReason !== 'via' && pin.protectReason !== 'spur_entrance';
+  if (pin.protectReason === 'via' || pin.protectReason === 'spur_entrance') {
+    return false;
+  }
+  // Stage-1 mid-spur coverage (Wynola-class densify + canyon protect) must
+  // survive Stage-3 swaps — same non-negotiable class as far-entrance.
+  if (pin.protectReason === 'canyon' && pin.placementReason === 'densify') {
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -1583,6 +1615,9 @@ function pickNearTargetSafePin(
 /**
  * True when removing pins[index] leaves no meaningful scenic skip between its
  * two neighboring pins (must not be start/end — caller enforces mid-corridor).
+ * Never removes a pin that would open ≥2 km of skipped scenic length or leave
+ * a >15 km unpinned twisty canyon — spare slots under the 9-pin cap have no
+ * value sitting idle while Google peels off Lyons / Malibu canyons.
  */
 function canRemovePin(
   path: GraphPath,
@@ -1605,16 +1640,78 @@ function canRemovePin(
     nodeId: next.anchorNodeId,
     distanceAlong: next.distanceAlong,
   };
+
+  const span = next.distanceAlong - prev.distanceAlong;
+  const twistyMeters = twistyCanyonMetersBetween(path, prev, next);
+  if (twistyMeters > PRUNE_TWISTY_KEEP_METERS) return false;
+
   // Mid-edge pins on a long single edge share the same exit nodeIndex, so the
-  // usual neighbor span is empty. Keep the mid pin only when removing it would
-  // open a large distance hole between neighbors (Google may peel); otherwise
-  // outermost pins already lock the corridor and mid densify is redundant.
+  // usual neighbor span is empty. Keep the mid pin when the hole is still a
+  // meaningful twisty canyon stretch; otherwise outermost pins lock it.
   if (from.nodeIndex >= to.nodeIndex) {
-    const span = next.distanceAlong - prev.distanceAlong;
-    return span < STAGE2_TWISTY_STOP_METERS;
+    if (twistyMeters >= PRUNE_SKIP_KEEP_METERS && span >= PRUNE_SKIP_KEEP_METERS) {
+      return false;
+    }
+    return true;
   }
 
+  const skipped = skippedScenicMetersBetweenAnchors(
+    path,
+    graph,
+    from,
+    to,
+    avoidHighways
+  );
+  if (skipped >= PRUNE_SKIP_KEEP_METERS) return false;
+
   return !hasMeaningfulScenicSkip(path, graph, from, to, avoidHighways);
+}
+
+/** Twisty canyon-class meters between two pins (distance-overlap, name-free). */
+function twistyCanyonMetersBetween(
+  path: GraphPath,
+  prev: DivergencePin,
+  next: DivergencePin
+): number {
+  const fromDistance = prev.distanceAlong;
+  const toDistance = next.distanceAlong;
+  if (toDistance <= fromDistance) return 0;
+
+  let walked = 0;
+  let twisty = 0;
+  for (const edge of path.edges) {
+    const start = walked;
+    const end = walked + edge.lengthMeters;
+    walked = end;
+    if (end <= fromDistance || start >= toDistance) continue;
+    if (!isCanyonClass(edge)) continue;
+    if (edge.twistiness < MIN_PROTECTED_CANYON_TWISTINESS) continue;
+    const overlapStart = Math.max(start, fromDistance);
+    const overlapEnd = Math.min(end, toDistance);
+    twisty += Math.max(0, overlapEnd - overlapStart);
+  }
+  return twisty;
+}
+
+/** Raw scenic meters that avoid=highways fastest skips between two anchors. */
+function skippedScenicMetersBetweenAnchors(
+  path: GraphPath,
+  graph: RoadGraph,
+  from: PathAnchor,
+  to: PathAnchor,
+  avoidHighways: boolean
+): number {
+  if (from.nodeIndex >= to.nodeIndex) return 0;
+  const fastest = findFastestPath(graph, from.nodeId, to.nodeId, { avoidHighways });
+  if (!fastest) return to.distanceAlong - from.distanceAlong;
+  const fastestIds = new Set(fastest.edges.map(e => e.id));
+  let skipped = 0;
+  for (let edgeIndex = from.nodeIndex; edgeIndex < to.nodeIndex; edgeIndex++) {
+    const edge = path.edges[edgeIndex];
+    if (!edge || fastestIds.has(edge.id)) continue;
+    skipped += edge.lengthMeters;
+  }
+  return skipped;
 }
 
 /** Whether avoid=highways fastest(from→to) skips a meaningful scenic stretch. */

@@ -318,13 +318,17 @@ Requirements that drive the graph router and share-URL pins:
 5a. **3-stage pin pipeline (no overlapping passes)**: Stage 1 places
    force-via and destination-spur far-entrance locks (and mid-spur when
    twisty & ≥~5 km). Stage 2 iteratively pins the worst skip/twisty gap
-   until the score is small (`score < ~5 km` **or** skipped `< ~4 km` **and**
-   twisty gap `< ~12 km`) or the 9-pin budget is full — tight enough that a
-   ~25 km high-twist canyon still gets ≥2 pins. Stage 3 runs
-   `optimizePinAllocation` (looser ~4 km / ~18 km stop + 1.35× hysteresis
-   swap) then `pruneRedundantPins`. Unique-corridor tagging happens in
-   Stage 2 (not a separate lock pass). Name-free: edge IDs, highway class,
-   twistiness only.
+   while any interval still has skipped `≥ ~2 km` **or** twisty gap
+   `≥ ~12 km` (or the 9-pin budget is full) — spare slots must not sit
+   idle while long canyons peel. Placement failures on one interval skip
+   that gap and continue filling others. Stage 3 runs
+   `optimizePinAllocation` (same ~2 km / ~12 km floors + 1.35× hysteresis
+   swap; never evicts via / far-entrance / Stage-1 mid-spur) then
+   `pruneRedundantPins` (never drops protected; also keeps any pin whose
+   removal would open skipped `≥ ~2 km` or leave a `> ~15 km` unpinned
+   twisty canyon). Unique-corridor tagging happens in Stage 2 (not a
+   separate lock pass). Name-free: edge IDs, highway class, °/km
+   twistiness, and travel-time skips only.
 5b. **Unified scenic options (not personality profiles)**: one core scenic
    cost profile generates Option 1. Up to two more corridor-diverse options
    are produced by soft-penalizing *interior* edges of earlier winners
@@ -381,11 +385,13 @@ Requirements that drive the graph router and share-URL pins:
    `optimizePinAllocation`, iteratively remove **mid-corridor** intermediate
    pins (last→first) when both neighbors are other pins (not route start/end)
    and the fastest `avoid=highways` graph path between those neighbors still
-   follows the chosen scenic corridor within the skip tolerance. Outermost
-   pins (approach / spur mouths) and **protected** canyon / spur-entrance /
-   unique-corridor / via locks are kept. Retained pins remain a subset of
-   junction-cleared placements (≥200 m). Name-free: topology and OSM
-   metadata only.
+   follows the chosen scenic corridor within the skip tolerance. **Never**
+   prune a pin whose removal would open skipped scenic length `≥ ~2 km` or
+   leave a `> ~15 km` unpinned twisty canyon (spare slots under the 9-pin
+   cap have no value sitting idle). Outermost pins (approach / spur mouths)
+   and **protected** canyon / spur-entrance / unique-corridor / via / Stage-1
+   mid-spur locks are kept. Retained pins remain a subset of junction-cleared
+   placements (≥200 m). Name-free: topology and OSM metadata only.
 6d. **Stage 1 — Destination-spur far-entrance + mid-spur**: when the scenic
    path approaches a destination spur via its far junction (`entranceNodeId`),
    place a junction-cleared (≥200 m) pin on the through-road approach just
@@ -404,19 +410,20 @@ Requirements that drive the graph router and share-URL pins:
    contiguous unique run. Name-free: edge-set comparison only.
 6f. **Stage 2 — Unified worst-gap fill**: iteratively call
    `findWorstPinIntervalGap` / `measurePinIntervalGap` and place a
-   junction-safe pin on the gap target until the Stage-2 stop threshold
-   (score `< ~5 km`, or skipped `< ~4 km` and twisty `< ~12 km`) or 9 pins.
-   Covers both fastest-path skips and long twisty holes where local fastest
-   already agrees (~25 km canyons keep ≥2 pins; prefer ~9 km same-run
-   spacing when easy). Replaces the old overlapping divergence / canyon-lock /
-   densify / large-gap / rebalance passes.
+   junction-safe pin on the gap target while skipped `≥ ~2 km` or twisty
+   `≥ ~12 km` (or until 9 pins). Twisty-gap meters count canyon-class edges
+   with twistiness ≥1.2 on the °/km scale (Lyons / Wynola / Malibu canyons
+   qualify). Covers both fastest-path skips and long twisty holes where
+   local fastest already agrees; prefer ~9 km same-run spacing when easy.
+   Replaces the old overlapping divergence / canyon-lock / densify /
+   large-gap / rebalance passes.
 6g. **Stage 3 — Final global pin reallocation**: `optimizePinAllocation`
    scores every consecutive anchor interval by
    `max(skippedScenicMeters, twistyGapMeters × 0.45)`. While a worst gap
-   remains large (skipped ≥~4 km or twisty gap ≥~18 km), either (a) place a
+   remains large (skipped ≥~2 km or twisty gap ≥~12 km), either (a) place a
    junction-safe pin when spare slots remain (<9), or (b) at 9/9 **swap**
    the weakest evictable pin (`divergence` / `unique-corridor` / `canyon-lock`
-   — never `force-via` / `far-entrance`) when
+   — never `force-via` / `far-entrance` / Stage-1 mid-spur) when
    `bestGap.score > removalCost × 1.35`. Bounded (≤10 iterations) with
    hysteresis so allocation converges without oscillation.
 7. **No retracing / contiguous routes**: Dijkstra never revisits a node within

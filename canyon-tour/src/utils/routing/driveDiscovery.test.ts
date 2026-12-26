@@ -347,13 +347,15 @@ describe('international border guard (discovery)', () => {
 
     addNode(1, start.lat, start.lon);
 
-    // North US canyon arm (~90 mi of zigzag secondary).
+    // Dense modest zigzags so °/km lands in the flowing-canyon band under
+    // physically true twistiness (sparse huge wobbles score like suburbia).
+    // North US canyon arm (~130 km / ~80 mi of secondary).
     const northIds = [1];
-    for (let i = 1; i <= 30; i++) {
-      const id = 100 + i;
-      const lat = start.lat + i * 0.04 + (i % 2 === 1 ? 0.015 : 0);
-      const lon = start.lon + (i % 2 === 1 ? 0.01 : -0.01);
-      addNode(id, lat, lon);
+    for (let i = 1; i <= 200; i++) {
+      const id = 1000 + i;
+      const distDeg = i * 0.006;
+      const zig = i % 2 === 1 ? 0.0035 : 0;
+      addNode(id, start.lat + distDeg, start.lon + zig);
       northIds.push(id);
     }
     elements.push({
@@ -370,14 +372,15 @@ describe('international border guard (discovery)', () => {
     });
 
     // South arm: US approach → border_control → Mexico highway (Tecate-like).
+    // Dense zigzags so that *without* the border guard this would be a
+    // discoverable 2-hr canyon; the guard must keep it from being selected.
     const BORDER_NODE = 9999;
     const southIds = [1];
-    for (let i = 1; i <= 8; i++) {
-      const id = 200 + i;
-      // Step south toward the border (~32.58).
-      const lat = start.lat - i * 0.02 + (i % 2 === 1 ? 0.008 : 0);
-      const lon = start.lon + 0.3 + i * 0.01;
-      addNode(id, lat, lon);
+    for (let i = 1; i <= 24; i++) {
+      const id = 2000 + i;
+      const lat = start.lat - i * 0.006;
+      const zig = i % 2 === 1 ? 0.003 : 0;
+      addNode(id, lat, start.lon + 0.3 + zig);
       southIds.push(id);
     }
     addNode(BORDER_NODE, 32.576, -116.627, {
@@ -385,12 +388,12 @@ describe('international border guard (discovery)', () => {
       name: 'Test Port of Entry',
     });
     southIds.push(BORDER_NODE);
-    for (let i = 1; i <= 25; i++) {
-      const id = 300 + i;
+    for (let i = 1; i <= 180; i++) {
+      const id = 3000 + i;
       // Deep into Mexico along a Tecate-like corridor.
-      const lat = 32.57 - i * 0.035 + (i % 2 === 1 ? 0.012 : 0);
-      const lon = -116.627 + (i % 2 === 1 ? 0.01 : -0.01);
-      addNode(id, lat, lon);
+      const lat = 32.57 - i * 0.006;
+      const zig = i % 2 === 1 ? 0.0035 : 0;
+      addNode(id, lat, -116.627 + zig);
       southIds.push(id);
     }
     elements.push({
@@ -458,7 +461,7 @@ describe('international border guard (discovery)', () => {
     expect(options.every(o => o.destinationName !== 'Café Tecate, Tecate, CA')).toBe(true);
   });
 
-  test('inland Border Patrol barrier=border_control does not block US corridors', () => {
+  test('inland Border Patrol barrier=border_control does not block US corridors', async () => {
     // CA-79-style: barrier=border_control mid-corridor but both sides still in US.
     const start = { lat: 32.9, lon: -116.85 };
     const elements: any[] = [];
@@ -467,19 +470,21 @@ describe('international border guard (discovery)', () => {
     };
     addNode(1, start.lat, start.lon);
     const ids = [1];
-    for (let i = 1; i <= 28; i++) {
-      const id = 100 + i;
-      const lat = start.lat + i * 0.035 + (i % 2 === 1 ? 0.012 : 0);
-      const lon = start.lon + 0.05;
-      addNode(id, lat, lon);
-      ids.push(id);
-      if (i === 14) {
+    for (let i = 1; i <= 200; i++) {
+      const id = 1000 + i;
+      const distDeg = i * 0.006;
+      const zig = i % 2 === 1 ? 0.0035 : 0;
+      const lat = start.lat + distDeg;
+      const lon = start.lon + 0.05 + zig;
+      if (i === 100) {
         addNode(8888, lat, lon, {
           barrier: 'border_control',
           operator: 'U.S. Border Patrol',
         });
-        // Place barrier ON the chain at this vertex (replace id with barrier id).
-        ids[ids.length - 1] = 8888;
+        ids.push(8888);
+      } else {
+        addNode(id, lat, lon);
+        ids.push(id);
       }
     }
     elements.push({
@@ -495,22 +500,26 @@ describe('international border guard (discovery)', () => {
       },
     });
 
-    const graph = buildRoadGraph(
+    const options = await generateDiscoveredDriveOptions(
       { elements },
+      start,
       {
-        splitAtNodeIds: new Set(), // discovery only severs *international* crossings
+        driveLength: '2hrs',
+        finishMode: 'breakfast',
+        breakfastPois: [],
+        skipBreakfastFetch: true,
+        maxCorridors: 3,
+        originName: 'Inland Meetup',
       }
     );
-    // Without international split, the inland corridor stays connected.
-    expect(graph.edges.size).toBeGreaterThanOrEqual(1);
 
-    const corridors = discoverCanyonCorridors(graph, start, DRIVE_LENGTH_SPECS['2hrs'], {
-      maxCorridors: 3,
-    });
-    // May or may not land in-band depending on geometry; asserting the barrier
-    // did not empty the graph is the key inland-checkpoint regression.
-    expect(graph.adjacency.size).toBeGreaterThan(1);
-    void corridors;
+    expect(options.length).toBeGreaterThanOrEqual(1);
+    expect(options.some(o => (o.prominentRoads ?? []).join(' ').includes('Inland State Highway'))).toBe(
+      true
+    );
+    for (const option of options) {
+      if (option.end) expect(isInUnitedStates(option.end)).toBe(true);
+    }
   });
 });
 

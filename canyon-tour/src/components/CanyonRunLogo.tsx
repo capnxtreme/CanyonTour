@@ -41,34 +41,34 @@ const CanyonRunLogo: React.FC<CanyonRunLogoProps> = ({
       >
         <path fill="#1e293b" d={CANYONRUN_RIDGE_PATH} />
 
-        {/* Wide flat base (~30u ≈ 47% of icon width) */}
-        <path fill="#ea580c" d="M5 49.5 H35.5 V54 H5 Z" />
-
-        {/* Bold tapering S: muscular right belly → medium left → fine tip */}
+        {/*
+          Bold tapering S-curve road ribbon (stacked round strokes):
+          ~30u-wide base, ~14–15u right belly, ~10–11u left curve, fine tip.
+        */}
         <g fill="none" stroke="#ea580c" strokeLinejoin="round">
           <path
-            d="M18 51.7 C40 51.7 54.5 49.2 53.5 41.2"
-            strokeWidth={14.5}
+            d="M8 51.8 C22 51.8 40 51.5 54.5 49 C56 43 52 39.5 48 37"
+            strokeWidth={15}
             strokeLinecap="round"
           />
           <path
-            d="M53.5 41.2 C52.5 35 36 34.2 23.5 31.2"
-            strokeWidth={11.5}
+            d="M50 39 C48 34.5 34 33.8 22 31"
+            strokeWidth={11}
             strokeLinecap="round"
           />
           <path
-            d="M23.5 31.2 C17 29.2 19.5 26.6 33 26"
-            strokeWidth={7.5}
+            d="M22 31 C16 29 18.5 26.4 32 25.8"
+            strokeWidth={7}
             strokeLinecap="round"
           />
           <path
-            d="M33 26 C37.5 25.6 40.5 25.6 42.2 25.7"
-            strokeWidth={2.2}
+            d="M32 25.8 C37 25.4 40.2 25.5 42 25.6"
+            strokeWidth={2}
             strokeLinecap="round"
           />
         </g>
         {/* Sharp tip under valley between center + right peaks */}
-        <path fill="#ea580c" d="M40.6 27 L42.4 25.6 L41.4 27.7 Z" />
+        <path fill="#ea580c" d="M40.5 26.9 L42.3 25.5 L41.3 27.6 Z" />
       </svg>
 
       <div className="canyonrun-logo-text">

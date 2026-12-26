@@ -2936,104 +2936,152 @@ function distanceToSegmentMeters(
   b: Coordinates
 ): number {
   const lat0 = (((a.lat + b.lat) / 2) * Math.PI) / 180;
-  const toXY = (c: Coordinates) => ({
-    x: ((c.lon * Math.PI) / 180) * Math.cos(lat0) * 6371000,
-    y: ((c.lat * Math.PI) / 180) * 6371000,
-  });
-  const p = toXY(point);
-  const pa = toXY(a);
-  const pb = toXY(b);
-  const dx = pb.x - pa.x;
-  const dy = pb.y - pa.y;
+  const cosLat = Math.cos(lat0);
+  const degToM = (Math.PI / 180) * 6371000;
+  const px = point.lon * degToM * cosLat;
+  const py = point.lat * degToM;
+  const ax = a.lon * degToM * cosLat;
+  const ay = a.lat * degToM;
+  const bx = b.lon * degToM * cosLat;
+  const by = b.lat * degToM;
+  const dx = bx - ax;
+  const dy = by - ay;
   const len2 = dx * dx + dy * dy;
   if (len2 < 1) return calculateDistance(point, a);
-  let t = ((p.x - pa.x) * dx + (p.y - pa.y) * dy) / len2;
+  let t = ((px - ax) * dx + (py - ay) * dy) / len2;
   t = Math.max(0, Math.min(1, t));
-  return Math.hypot(p.x - (pa.x + t * dx), p.y - (pa.y + t * dy));
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+}
+
+interface StretchApexSample {
+  polylineIndex: number;
+  edgeIndex: number;
+  distanceAlong: number;
+  deviation: number;
+  edgeLength: number;
 }
 
 /**
- * Path-distance of the maximum-deviation apex on a skipped scenic stretch:
- * the interior point farthest from the stretch-endpoint chord (Google's
- * arterial shortcut), softly weighted by twistiness. Falls back to the
- * geometric midpoint when the stretch is too short for an interior window.
+ * One linear scan of a skipped stretch: peak chord deviation, twist-weighted
+ * apex distance, and interior samples. Junction clearance is deferred so we
+ * never walk every vertex against every snap-risk junction.
  */
-function maxDeviationApexDistance(
+function scanStretchApex(
   path: GraphPath,
   polyline: { point: Coordinates; edgeIndex: number }[],
   cumulative: number[],
   edgeRanges: EdgeDistanceRange[],
   stretch: SkippedStretch
-): number {
+): {
+  apexTarget: number;
+  maxDeviation: number;
+  samples: StretchApexSample[];
+  stretchStart: number;
+  stretchEnd: number;
+} | null {
   const firstRange = edgeRanges[stretch.edgeIndices[0]];
   const lastRange = edgeRanges[stretch.edgeIndices[stretch.edgeIndices.length - 1]];
   if (!firstRange || !lastRange || firstRange.startIndex < 0 || lastRange.endIndex < 0) {
-    return 0;
+    return null;
   }
 
   const stretchStart = firstRange.startDistance;
   const stretchEnd = lastRange.endDistance;
   const rawLength = stretchEnd - stretchStart;
   const geometricMid = (stretchStart + stretchEnd) / 2;
-  if (rawLength < STRETCH_ENDPOINT_INSET_METERS * 2) {
-    return geometricMid;
-  }
-
   const startPt = polyline[firstRange.startIndex]?.point;
   const endPt = polyline[lastRange.endIndex]?.point;
-  if (!startPt || !endPt) return geometricMid;
+  const samples: StretchApexSample[] = [];
 
-  const inset = Math.min(
+  if (!startPt || !endPt || rawLength <= 0) {
+    return {
+      apexTarget: geometricMid,
+      maxDeviation: 0,
+      samples,
+      stretchStart,
+      stretchEnd,
+    };
+  }
+
+  const baseInset = Math.min(
     rawLength * 0.45,
     Math.max(STRETCH_ENDPOINT_INSET_METERS, rawLength * STRETCH_ENDPOINT_INSET_FRACTION)
   );
-  const lo = stretchStart + inset;
-  const hi = stretchEnd - inset;
-  if (hi <= lo) return geometricMid;
+  const strictLo = stretchStart + baseInset;
+  const strictHi = stretchEnd - baseInset;
+  const canUseApexWindow =
+    rawLength >= STRETCH_ENDPOINT_INSET_METERS * 2 && strictHi > strictLo;
+  // Collect the widest interior window (insetFactor 0.5) so later relax
+  // passes still have samples if the strict apex window is junction-blocked.
+  const collectInset = Math.max(1200, baseInset * 0.5);
+  const collectLo = stretchStart + collectInset;
+  const collectHi = stretchEnd - collectInset;
 
-  const edgeIndexSet = new Set(stretch.edgeIndices);
+  let maxDeviation = 0;
   let bestScore = -1;
-  let bestDist = geometricMid;
+  let apexTarget = geometricMid;
+  const edgeIndexSet = new Set(stretch.edgeIndices);
 
   for (let i = firstRange.startIndex; i <= lastRange.endIndex; i++) {
-    const distanceAlong = cumulative[i];
-    if (distanceAlong < lo || distanceAlong > hi) continue;
     const edgeIndex = polyline[i].edgeIndex;
     if (!edgeIndexSet.has(edgeIndex)) continue;
     const edge = path.edges[edgeIndex];
     if (edge.highway === 'residential' && edge.twistiness < 2.5) continue;
 
+    const range = edgeRanges[edgeIndex];
+    if (!range || i <= range.startIndex || i >= range.endIndex) continue;
+
+    const distanceAlong = cumulative[i];
     const deviation = distanceToSegmentMeters(polyline[i].point, startPt, endPt);
-    const score = deviation * (1 + APEX_TWIST_WEIGHT * edge.twistiness);
-    if (score > bestScore) {
-      bestScore = score;
-      bestDist = distanceAlong;
+    if (deviation > maxDeviation) maxDeviation = deviation;
+
+    if (
+      canUseApexWindow &&
+      distanceAlong >= strictLo &&
+      distanceAlong <= strictHi
+    ) {
+      const score = deviation * (1 + APEX_TWIST_WEIGHT * edge.twistiness);
+      if (score > bestScore) {
+        bestScore = score;
+        apexTarget = distanceAlong;
+      }
     }
+
+    if (distanceAlong < collectLo || distanceAlong > collectHi) continue;
+    samples.push({
+      polylineIndex: i,
+      edgeIndex,
+      distanceAlong,
+      deviation,
+      edgeLength: edge.lengthMeters,
+    });
   }
 
-  return bestDist;
+  return { apexTarget, maxDeviation, samples, stretchStart, stretchEnd };
 }
 
 /**
  * Junction-safe pin near a skipped-stretch apex. Unlike pickJunctionSafePin,
- * refuses stem-adjacent endpoints and ranks target proximity (apex) above
- * raw edge length so snap-risk at the apex cannot flee onto long mouth edges.
+ * refuses stem-adjacent endpoints and ranks geometric deviation above raw
+ * edge length so snap-risk at the apex cannot flee onto long mouth edges.
  */
 function pickStretchApexPin(
   path: GraphPath,
   polyline: { point: Coordinates; edgeIndex: number }[],
-  cumulative: number[],
-  edgeRanges: EdgeDistanceRange[],
-  candidateEdgeIndices: number[],
-  targetDistance: number,
-  stretchStart: number,
-  stretchEnd: number,
+  scan: {
+    apexTarget: number;
+    maxDeviation: number;
+    samples: StretchApexSample[];
+    stretchStart: number;
+    stretchEnd: number;
+  },
   existing: DivergencePin[],
   totalLength: number,
   junctions: Coordinates[],
   minSeparationMeters: number,
   skippedStretchMeters: number
 ): DivergencePin | null {
+  const { apexTarget: targetDistance, maxDeviation, samples, stretchStart, stretchEnd } = scan;
   if (tooCloseToEndpoints(targetDistance, totalLength, skippedStretchMeters)) {
     return null;
   }
@@ -3046,39 +3094,6 @@ function pickStretchApexPin(
     rawLength * 0.45,
     Math.max(STRETCH_ENDPOINT_INSET_METERS, rawLength * STRETCH_ENDPOINT_INSET_FRACTION)
   );
-
-  interface Candidate {
-    edgeIndex: number;
-    polylineIndex: number;
-    distanceAlong: number;
-    clearance: number;
-    edgeLength: number;
-    targetDelta: number;
-    deviation: number;
-  }
-
-  const startPt = (() => {
-    const range = edgeRanges[candidateEdgeIndices[0]];
-    return range && range.startIndex >= 0 ? polyline[range.startIndex]?.point : null;
-  })();
-  const endPt = (() => {
-    const range = edgeRanges[candidateEdgeIndices[candidateEdgeIndices.length - 1]];
-    return range && range.endIndex >= 0 ? polyline[range.endIndex]?.point : null;
-  })();
-
-  // Peak deviation on this stretch — used as a hard floor so stem remnants
-  // after an interior pin cannot host a second low-deviation U-turn pin.
-  let maxDeviation = 0;
-  if (startPt && endPt) {
-    for (const edgeIndex of candidateEdgeIndices) {
-      const range = edgeRanges[edgeIndex];
-      if (!range || range.startIndex < 0) continue;
-      for (let i = range.startIndex; i <= range.endIndex; i++) {
-        const d = distanceToSegmentMeters(polyline[i].point, startPt, endPt);
-        if (d > maxDeviation) maxDeviation = d;
-      }
-    }
-  }
   const minDeviation = Math.max(
     APEX_MIN_DEVIATION_METERS,
     maxDeviation * APEX_MIN_DEVIATION_FRACTION
@@ -3092,71 +3107,56 @@ function pickStretchApexPin(
     const hi = stretchEnd - inset;
     if (hi <= lo) continue;
 
-    const candidates: Candidate[] = [];
-    for (const edgeIndex of candidateEdgeIndices) {
-      const edge = path.edges[edgeIndex];
-      const range = edgeRanges[edgeIndex];
-      if (!range || range.startIndex < 0 || range.endIndex <= range.startIndex + 1) continue;
-      if (edge.highway === 'residential' && edge.twistiness < 2.5) continue;
+    interface Ranked {
+      sample: StretchApexSample;
+      clearance: number;
+      targetDelta: number;
+    }
+    const ranked: Ranked[] = [];
 
-      // Keep search centered on the apex — do not wander the full stretch
-      // looking for the longest clear edge (that is the stem-flee bug).
-      const overlapsApexWindow =
-        range.endDistance >= targetDistance - PIN_SEARCH_WINDOW_METERS &&
-        range.startDistance <= targetDistance + PIN_SEARCH_WINDOW_METERS;
-      const overlapsInterior = range.endDistance > lo && range.startDistance < hi;
-      if (!overlapsApexWindow && !overlapsInterior) continue;
-
-      for (let i = range.startIndex + 1; i < range.endIndex; i++) {
-        const distanceAlong = cumulative[i];
-        if (distanceAlong < lo || distanceAlong > hi) continue;
-        if (tooCloseToEndpoints(distanceAlong, totalLength, skippedStretchMeters)) {
-          continue;
-        }
-        if (existing.some(p => Math.abs(p.distanceAlong - distanceAlong) < minSeparationMeters)) {
-          continue;
-        }
-
-        const clearance = clearanceToJunctions(polyline[i].point, junctions);
-        const deviation =
-          startPt && endPt
-            ? distanceToSegmentMeters(polyline[i].point, startPt, endPt)
-            : 0;
-        // Hard reject near-chord stem points even when junction-clear.
-        if (maxDeviation > APEX_MIN_DEVIATION_METERS && deviation < minDeviation) {
-          continue;
-        }
-        candidates.push({
-          edgeIndex,
-          polylineIndex: i,
-          distanceAlong,
-          clearance,
-          edgeLength: edge.lengthMeters,
-          targetDelta: Math.abs(distanceAlong - targetDistance),
-          deviation,
-        });
+    for (const sample of samples) {
+      if (sample.distanceAlong < lo || sample.distanceAlong > hi) continue;
+      if (tooCloseToEndpoints(sample.distanceAlong, totalLength, skippedStretchMeters)) {
+        continue;
       }
+      if (
+        existing.some(
+          p => Math.abs(p.distanceAlong - sample.distanceAlong) < minSeparationMeters
+        )
+      ) {
+        continue;
+      }
+      // Hard reject near-chord stem points even when junction-clear.
+      if (maxDeviation > APEX_MIN_DEVIATION_METERS && sample.deviation < minDeviation) {
+        continue;
+      }
+
+      const clearance = clearanceToJunctions(polyline[sample.polylineIndex].point, junctions);
+      if (clearance < MIN_JUNCTION_CLEARANCE_METERS) continue;
+      ranked.push({
+        sample,
+        clearance,
+        targetDelta: Math.abs(sample.distanceAlong - targetDistance),
+      });
     }
 
-    const safe = candidates.filter(c => c.clearance >= MIN_JUNCTION_CLEARANCE_METERS);
-    if (safe.length === 0) continue;
+    if (ranked.length === 0) continue;
 
-    safe.sort((a, b) => {
-      // Prefer high geometric deviation from the shortcut (true apex), then
-      // proximity to the scored apex target. Edge length is only a tiebreaker
-      // — never let a long stem edge beat a shorter high-deviation arc.
-      if (Math.abs(a.deviation - b.deviation) > 200) {
-        return b.deviation - a.deviation;
+    ranked.sort((a, b) => {
+      if (Math.abs(a.sample.deviation - b.sample.deviation) > 200) {
+        return b.sample.deviation - a.sample.deviation;
       }
       if (Math.abs(a.targetDelta - b.targetDelta) > 120) {
         return a.targetDelta - b.targetDelta;
       }
       if (Math.abs(a.clearance - b.clearance) > 40) return b.clearance - a.clearance;
-      if (Math.abs(a.edgeLength - b.edgeLength) > 200) return b.edgeLength - a.edgeLength;
+      if (Math.abs(a.sample.edgeLength - b.sample.edgeLength) > 200) {
+        return b.sample.edgeLength - a.sample.edgeLength;
+      }
       return a.targetDelta - b.targetDelta;
     });
 
-    const best = safe[0];
+    const best = ranked[0].sample;
     const entryNode = path.nodeIds[best.edgeIndex];
     const exitNode = path.nodeIds[best.edgeIndex + 1];
     const edge = path.edges[best.edgeIndex];
@@ -3197,23 +3197,13 @@ function placePinOnStretch(
   const stretchStart = firstRange.startDistance;
   const stretchEnd = lastRange.endDistance;
   const skippedMeters = stretchEnd - stretchStart;
-  const apexTarget = maxDeviationApexDistance(
-    path,
-    polyline,
-    cumulative,
-    edgeRanges,
-    stretch
-  );
+  const scan = scanStretchApex(path, polyline, cumulative, edgeRanges, stretch);
+  if (!scan) return null;
 
   const apexPin = pickStretchApexPin(
     path,
     polyline,
-    cumulative,
-    edgeRanges,
-    stretch.edgeIndices,
-    apexTarget,
-    stretchStart,
-    stretchEnd,
+    scan,
     existing,
     totalLength,
     junctions,
@@ -3232,7 +3222,7 @@ function placePinOnStretch(
       cumulative,
       edgeRanges,
       stretch.edgeIndices,
-      apexTarget || stretchMidDistance,
+      scan.apexTarget || stretchMidDistance,
       existing,
       totalLength,
       junctions,

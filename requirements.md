@@ -131,7 +131,13 @@ A web application that helps users plan and share scenic canyon drives with frie
      Start → destination through the unified scenic pin / 2-leg / GPX /
      Copy Debug path.
    - Scenic loop: Start → canyon apex → different return corridor → Start
-     (soft edge-penalty diversity; zero retraces).
+     (soft edge-penalty diversity; zero retraces). After
+     `stripOutAndBackSpurs`, reject loops that collapse below a drive-length
+     floor (`minScenicLoopMeters`: ≈0.55× one-way min band, ≥20 km), lose
+     ≥15% of outbound length to spur stripping, or lack meaningful twistiness
+     — so a canyon out-and-back never ships as a 4-mile suburban remnant.
+     Keyless map preview merges coincident Start/End into a single `LOOP`
+     pin when endpoints are within ~50 m.
    - Worker progress: `Scanning canyon corridors…` →
      `Finding local breakfast spots…` / `Building scenic loops…` →
      `Locking Google Maps pins…`.

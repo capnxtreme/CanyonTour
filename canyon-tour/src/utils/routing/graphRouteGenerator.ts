@@ -42,6 +42,12 @@ import {
   summarizeProminentRoads,
 } from './corridorDiversity';
 import { pathToWaypoints, pathToPolyline } from './pinPlacement';
+import {
+  resetPinSession,
+  registerDeferredPinOption,
+  getPinSession,
+  type DeferredPinContext,
+} from './pinSession';
 
 /**
  * Graph-based route generation orchestrator:
@@ -54,6 +60,8 @@ import { pathToWaypoints, pathToPolyline } from './pinPlacement';
  *    multi-pass pipeline: via → spur entrance → divergence → unique corridor
  *    (alts) → canyon locks → densify → refill → large-gap → same-run rebalance
  *    → mid-spur → prune → optimizePinAllocation (≤9 intermediates).
+ *    When `deferPins` is set, step 4 is skipped here and run later via
+ *    `computePinsForOption` / `ensureRoutePins` so cards + polylines paint first.
  * 5. Label each option from the most distinctive named roads on its path.
  * 6. Fetch real directions per option.
  *
@@ -105,6 +113,13 @@ export interface ScenicRoutingOptions extends DirectionsOptions {
    * When omitted, leg URLs fall back to `lat,lng`.
    */
   destinationName?: string;
+  /**
+   * When true, skip `pathToWaypoints` / 2-leg split during generation so route
+   * cards and polylines return immediately. Pins are computed later via
+   * `computePinsForOption` against the retained pin session. Default false
+   * keeps unit tests and scripts on the eager path.
+   */
+  deferPins?: boolean;
 }
 
 export async function generateScenicRouteOptions(
@@ -116,6 +131,7 @@ export async function generateScenicRouteOptions(
   const {
     onProgress,
     skipDirections = false,
+    deferPins = false,
     avoidRoads,
     viaLocations,
     originName,
@@ -189,9 +205,16 @@ export async function generateScenicRouteOptions(
     }
   );
 
-  onProgress?.('Locking Google Maps pins…');
+  if (!deferPins) {
+    onProgress?.('Locking Google Maps pins…');
+  } else {
+    resetPinSession(graph, profile);
+  }
+
   const titles = deriveRouteOptionTitles(keptPaths);
   const options: RouteOption[] = [];
+  const originLabel = mapsPlaceOrCoord(originName, start);
+  const destinationLabel = mapsPlaceOrCoord(destinationName, end);
 
   for (let i = 0; i < keptPaths.length; i++) {
     const path = keptPaths[i];
@@ -199,21 +222,6 @@ export async function generateScenicRouteOptions(
     // divergence check) may follow that short freeway link; pure canyon paths
     // keep avoid=highways so arterials cannot skip Lyons / Sunrise.
     const avoidHighways = scenicPathAvoidsHighways(path);
-    const waypoints = pathToWaypoints(
-      path,
-      profile,
-      graph,
-      destinationSpur,
-      keptPaths.slice(0, i),
-      viaNodeIds
-    );
-    const waypointCoords = waypoints.map(wp => wp.coordinates!);
-    const directions = skipDirections
-      ? null
-      : await getDirections(start, end, waypointCoords, {
-          ...dirOpts,
-          avoidHighways,
-        });
     const title = titles[i] ?? `Scenic option ${i + 1}`;
     const prominentRoads = summarizeProminentRoads(path, 5);
     const roadSummary = prominentRoads.slice(0, 3).join(', ');
@@ -226,6 +234,54 @@ export async function generateScenicRouteOptions(
       path.totalLengthMeters > 0
         ? Math.round((freewayMeters / path.totalLengthMeters) * 1000) / 10
         : 0;
+
+    let waypoints: SuggestedWaypoint[] = [];
+    let googleMapsLegs: RouteOption['googleMapsLegs'];
+    let pinOptionIndex: number | undefined;
+    let pinsStatus: RouteOption['pinsStatus'];
+
+    if (deferPins) {
+      pinOptionIndex = registerDeferredPinOption({
+        path,
+        previousPaths: keptPaths.slice(0, i),
+        destinationSpur,
+        viaNodeIds,
+        originName: originLabel,
+        destinationName: destinationLabel,
+        start,
+        end,
+      });
+      pinsStatus = 'pending';
+    } else {
+      waypoints = pathToWaypoints(
+        path,
+        profile,
+        graph,
+        destinationSpur,
+        keptPaths.slice(0, i),
+        viaNodeIds
+      );
+      googleMapsLegs = buildGoogleMapsLegsForPath({
+        path,
+        graph,
+        profile,
+        waypoints,
+        destinationSpur,
+        viaNodeIds,
+        originName: originLabel,
+        destinationName: destinationLabel,
+      });
+      pinsStatus = 'ready';
+    }
+
+    const waypointCoords = waypoints.map(wp => wp.coordinates!);
+    const directions =
+      skipDirections || deferPins
+        ? null
+        : await getDirections(start, end, waypointCoords, {
+            ...dirOpts,
+            avoidHighways,
+          });
 
     const option: RouteOption = {
       name: title,
@@ -242,21 +298,10 @@ export async function generateScenicRouteOptions(
       pathGeometry: pathToPolyline(path).map(({ point }) => point),
       avoidHighways,
       prominentRoads,
+      pinsStatus,
+      pinOptionIndex,
     };
 
-    // Auto 2-leg Google Maps split when 9 pins are saturated with a large
-    // remaining unpinned scenic stretch (long canyon drives). Short / clean
-    // ≤9-pin routes stay a single link — no extra UI.
-    const googleMapsLegs = buildGoogleMapsLegsForPath({
-      path,
-      graph,
-      profile,
-      waypoints,
-      destinationSpur,
-      viaNodeIds,
-      originName: mapsPlaceOrCoord(originName, start),
-      destinationName: mapsPlaceOrCoord(destinationName, end),
-    });
     if (googleMapsLegs) {
       option.googleMapsLegs = googleMapsLegs;
     }
@@ -270,10 +315,11 @@ export async function generateScenicRouteOptions(
       option.duration =
         directions.routes[0].legs.reduce((sum, leg) => sum + (leg.duration?.value || 0), 0) / 60;
     } else {
-      // Keyless / offline / worker mode: Google Directions is unavailable, but
-      // the graph path itself gives solid estimates and the share URL + QR
-      // (the app's real output) don't need the Directions API at all.
-      if (!skipDirections) {
+      // Keyless / offline / worker / deferred-pin mode: Google Directions is
+      // unavailable (or intentionally skipped until pins exist), but the graph
+      // path itself gives solid estimates and the share URL + QR don't need
+      // the Directions API at all.
+      if (!skipDirections && !deferPins) {
         console.warn(`Could not fetch directions for ${title}; using graph path estimates.`);
       }
       option.distance = path.totalLengthMeters / 1000;
@@ -285,6 +331,69 @@ export async function generateScenicRouteOptions(
 
   // Preserve discovery order: option 1 = optimal scenic, then diverse alts.
   return options;
+}
+
+export interface ComputedPins {
+  waypoints: SuggestedWaypoint[];
+  googleMapsLegs?: RouteOption['googleMapsLegs'];
+}
+
+/**
+ * Run main's exact pinPlacement + optional 2-leg split for one deferred option
+ * against the active pin session (main thread or routing worker).
+ */
+export function computePinsForOption(optionIndex: number): ComputedPins | null {
+  const active = getPinSession();
+  if (!active) return null;
+  const ctx = active.entries[optionIndex];
+  if (!ctx) return null;
+  return computePinsFromContext(active.graph, active.profile, ctx);
+}
+
+function computePinsFromContext(
+  graph: RoadGraph,
+  profile: RouteProfile,
+  ctx: DeferredPinContext
+): ComputedPins {
+  const waypoints = pathToWaypoints(
+    ctx.path,
+    profile,
+    graph,
+    ctx.destinationSpur,
+    ctx.previousPaths,
+    ctx.viaNodeIds
+  );
+  const googleMapsLegs = buildGoogleMapsLegsForPath({
+    path: ctx.path,
+    graph,
+    profile,
+    waypoints,
+    destinationSpur: ctx.destinationSpur,
+    viaNodeIds: ctx.viaNodeIds,
+    originName: ctx.originName,
+    destinationName: ctx.destinationName,
+  });
+  return googleMapsLegs ? { waypoints, googleMapsLegs } : { waypoints };
+}
+
+/**
+ * Materialize deferred pins onto a RouteOption (main-thread pin session).
+ * No-op when pins are already ready or the option was generated eagerly.
+ */
+export function materializeOptionPins(option: RouteOption): RouteOption {
+  if (option.pinsStatus !== 'pending' || option.pinOptionIndex === undefined) {
+    return option.pinsStatus ? option : { ...option, pinsStatus: 'ready' };
+  }
+  const computed = computePinsForOption(option.pinOptionIndex);
+  if (!computed) {
+    return { ...option, pinsStatus: 'error' };
+  }
+  return {
+    ...option,
+    waypoints: computed.waypoints,
+    googleMapsLegs: computed.googleMapsLegs,
+    pinsStatus: 'ready',
+  };
 }
 
 /**

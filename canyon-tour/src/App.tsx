@@ -5,7 +5,7 @@ import CanyonRunLogo from './components/CanyonRunLogo';
 import RouteForm from './components/RouteForm';
 import RouteOptionsPanel from './components/RouteOptionsPanel';
 import RoadOverridesBar from './components/RoadOverridesBar';
-import SharePanel, { WazeSegment } from './components/SharePanel';
+import SharePanel from './components/SharePanel';
 import SavedRoutesPanel from './components/SavedRoutesPanel';
 import { Route, RouteOption, Coordinates } from './types';
 import { geocodeLocation } from './services/googleMapsService';
@@ -13,6 +13,8 @@ import { fetchOsmRoadData, fetchOsmRoadDataAround } from './services/osm';
 import {
   runScenicRouting,
   runDriveDiscovery,
+  ensureRoutePins,
+  clearRoutingPinSession,
   DRIVE_LENGTH_SPECS,
   DISCOVERY_PAGE_SIZE,
   revealNextDiscoveryBatch,
@@ -55,12 +57,14 @@ function App() {
     waypoints: []
   });
 
-  /** Share URLs from a loaded saved route (when no live options are selected). */
-  const [savedShare, setSavedShare] = useState<{ routeUrl: string; wazeUrl: string } | null>(null);
+  /** Share URL from a loaded saved route (when no live options are selected). */
+  const [savedShare, setSavedShare] = useState<{ routeUrl: string } | null>(null);
   const [routeOptions, setRouteOptions] = useState<RouteOption[]>([]);
   const [selectedRouteIndex, setSelectedRouteIndex] = useState<number | null>(null);
   const [isLoadingSuggestions, setIsLoadingSuggestions] = useState(false);
   const [loadingStatus, setLoadingStatus] = useState<string | null>(null);
+  /** True while lazy Google Maps pins are computing for the selected option. */
+  const [pinsPreparing, setPinsPreparing] = useState(false);
   const [startCoords, setStartCoords] = useState<Coordinates | null>(null);
   const [endCoords, setEndCoords] = useState<Coordinates | null>(null);
   const [statusMessage, setStatusMessage] = useState<StatusMessage | null>(null);
@@ -109,6 +113,8 @@ function App() {
 
   const buildOptionUrl = useCallback((option: RouteOption | null | undefined) => {
     if (!route.start || !option) return '';
+    // Never open a pin-less Google Maps URL while deferred pins are still pending.
+    if (option.pinsStatus === 'pending') return '';
     const destination =
       option.destinationName ||
       route.end ||
@@ -239,6 +245,50 @@ function App() {
     return () => window.removeEventListener('hashchange', consumeHash);
   }, [applyDebugPayload]);
 
+  const patchRouteOption = useCallback((index: number, next: RouteOption) => {
+    setRouteOptions(prev => {
+      if (!prev[index]) return prev;
+      const copy = prev.slice();
+      copy[index] = next;
+      return copy;
+    });
+    setAllDiscoveryOptions(prev => {
+      if (!prev[index]) return prev;
+      const copy = prev.slice();
+      copy[index] = next;
+      return copy;
+    });
+  }, []);
+
+  const pinJobsRef = useRef(0);
+
+  const kickOffPinsForOption = useCallback(
+    async (index: number, option: RouteOption, generation: number): Promise<RouteOption | null> => {
+      if (option.pinsStatus !== 'pending') return option;
+
+      pinJobsRef.current += 1;
+      setPinsPreparing(true);
+      try {
+        const withPins = await ensureRoutePins(option);
+        if (generation !== searchGenRef.current) return withPins;
+        patchRouteOption(index, withPins);
+        return withPins;
+      } catch (err) {
+        if (generation === searchGenRef.current) {
+          Logger.error('Failed to compute Google Maps pins', err);
+          patchRouteOption(index, { ...option, pinsStatus: 'error' });
+        }
+        return null;
+      } finally {
+        pinJobsRef.current = Math.max(0, pinJobsRef.current - 1);
+        if (generation === searchGenRef.current && pinJobsRef.current === 0) {
+          setPinsPreparing(false);
+        }
+      }
+    },
+    [patchRouteOption]
+  );
+
   const applyRouteOptions = useCallback((options: RouteOption[], discovery: boolean) => {
     if (options.length === 0) {
       setStatusMessage({
@@ -259,10 +309,9 @@ function App() {
       const visibleCount = Math.min(DISCOVERY_PAGE_SIZE, options.length);
       setDiscoveryVisibleCount(visibleCount);
       setRouteOptions(options.slice(0, visibleCount));
+      // Keep form Destination blank so meetup pills stay available on Edit /
+      // collapsed mode switching. Share URLs use option.destinationName.
       const first = options[0];
-      if (first?.destinationName) {
-        setRoute(prev => ({ ...prev, end: first.destinationName! }));
-      }
       if (first?.end) {
         setEndCoords(first.end);
       }
@@ -273,7 +322,12 @@ function App() {
     }
     setSelectedRouteIndex(0);
     setFormCollapsed(true);
-  }, []);
+    // Default first card is selected as soon as options appear — start pins now.
+    const firstOption = options[0];
+    if (firstOption) {
+      void kickOffPinsForOption(0, firstOption, searchGenRef.current);
+    }
+  }, [kickOffPinsForOption]);
 
   const runRouting = useCallback(async (
     resolvedStart: Coordinates,
@@ -332,13 +386,22 @@ function App() {
     applyRouteOptions(options, true);
   }, [applyRouteOptions]);
 
-  const handleSearch = async (overrideAvoid?: string[], overrideVias?: ViaLocation[]) => {
+  const handleSearch = async (
+    overrideAvoid?: string[],
+    overrideVias?: ViaLocation[],
+    discoveryOverrides?: { driveLength?: DriveLengthPreset; finishMode?: DiscoveryFinishMode }
+  ) => {
     if (!route.start.trim()) {
       return;
     }
+    const lengthPreset = discoveryOverrides?.driveLength ?? driveLength;
+    const finish = discoveryOverrides?.finishMode ?? finishMode;
     const discoveryMode = !route.end.trim();
     // Block duplicate primary searches; allow avoid/via overrides to preempt.
-    const isOverride = overrideAvoid !== undefined || overrideVias !== undefined;
+    const isOverride =
+      overrideAvoid !== undefined ||
+      overrideVias !== undefined ||
+      discoveryOverrides !== undefined;
     if (isLoadingSuggestions && !isOverride) {
       return;
     }
@@ -350,6 +413,8 @@ function App() {
     setDebugReplay(null);
     setDebugHashError(null);
     clearDebugHash();
+    clearRoutingPinSession();
+    setPinsPreparing(false);
     setIsLoadingSuggestions(true);
     setLoadingStatus('Geocoding…');
     setRouteOptions([]);
@@ -360,7 +425,7 @@ function App() {
     setStatusMessage(null);
     Logger.info(
       discoveryMode
-        ? `Discovering canyon drives from "${route.start}" (${driveLength}, ${finishMode})`
+        ? `Discovering canyon drives from "${route.start}" (${lengthPreset}, ${finish})`
         : `Finding scenic routes: "${route.start}" → "${route.end}"`
     );
     Logger.time('Route Discovery');
@@ -404,13 +469,13 @@ function App() {
         const cacheHit =
           cached &&
           cached.mode === 'discovery' &&
-          cached.driveLength === driveLength &&
+          cached.driveLength === lengthPreset &&
           Math.abs(cached.start.lat - resolvedStart.lat) < 1e-7 &&
           Math.abs(cached.start.lon - resolvedStart.lon) < 1e-7;
         roadData = cacheHit ? cached!.data : null;
         if (!roadData) {
           setLoadingStatus('Fetching road network…');
-          const radiusKm = DRIVE_LENGTH_SPECS[driveLength].searchRadiusKm;
+          const radiusKm = DRIVE_LENGTH_SPECS[lengthPreset].searchRadiusKm;
           roadData = await fetchOsmRoadDataAround(resolvedStart, radiusKm);
           if (roadData) {
             osmCacheRef.current = {
@@ -418,11 +483,15 @@ function App() {
               end: null,
               data: roadData,
               mode: 'discovery',
-              driveLength,
+              driveLength: lengthPreset,
             };
           }
         } else {
-          setLoadingStatus('Re-routing with overrides…');
+          setLoadingStatus(
+            discoveryOverrides
+              ? 'Updating canyon drives…'
+              : 'Re-routing with overrides…'
+          );
         }
 
         if (generation !== searchGenRef.current) return;
@@ -435,8 +504,8 @@ function App() {
             roadData,
             roadsToAvoid,
             generation,
-            driveLength,
-            finishMode,
+            lengthPreset,
+            finish,
             route.start
           );
         }
@@ -512,24 +581,32 @@ function App() {
     () => buildOptionUrl(selectedRoute),
     [selectedRoute, buildOptionUrl]
   );
-  const liveWazeUrl = useMemo(() => {
-    if (!selectedRoute) return '';
-    const destination = selectedRoute.destinationName || route.end;
-    if (!destination) return '';
-    return `https://waze.com/ul?q=${encodeURIComponent(destination)}&navigate=yes`;
-  }, [selectedRoute, route.end]);
+
+  const ensurePinsForIndex = useCallback(
+    async (index: number): Promise<RouteOption | null> => {
+      const option = routeOptions[index];
+      if (!option) return null;
+      return kickOffPinsForOption(index, option, searchGenRef.current);
+    },
+    [routeOptions, kickOffPinsForOption]
+  );
 
   const handleSelectRoute = useCallback((index: number) => {
     setSelectedRouteIndex(index);
     const option = routeOptions[index];
     if (!option) return;
-    if (option.destinationName) {
+    // Discovery options keep the form Destination blank so meetup mode
+    // switching stays one tap away; A→B options may sync destinationName.
+    if (option.destinationName && !option.finishKind) {
       setRoute(prev => ({ ...prev, end: option.destinationName! }));
     }
     if (option.end) {
       setEndCoords(option.end);
     }
-  }, [routeOptions]);
+    if (option.pinsStatus === 'pending') {
+      void kickOffPinsForOption(index, option, searchGenRef.current);
+    }
+  }, [routeOptions, kickOffPinsForOption]);
 
   const handleShowMoreDiscovery = useCallback(() => {
     const next = revealNextDiscoveryBatch(
@@ -554,7 +631,6 @@ function App() {
   }, [selectedRoute, route.end]);
 
   const routeUrl = liveRouteUrl || savedShare?.routeUrl || '';
-  const wazeUrl = liveWazeUrl || savedShare?.wazeUrl || '';
 
   useEffect(() => {
     if (!directionsRendererRef.current) {
@@ -593,41 +669,18 @@ function App() {
     }
   }, [selectedRoute]);
 
-  const wazeSegments = useMemo<WazeSegment[]>(() => {
-    const allWaypoints = [
-      ...(selectedRoute?.waypoints.filter(wp => wp.checked && wp.location).map(wp => wp.location) || [])
-    ];
-    if (allWaypoints.length === 0) return [];
-
-    const segments: WazeSegment[] = [];
-    let currentStart = route.start;
-    allWaypoints.forEach((waypoint, index) => {
-      segments.push({
-        url: `https://waze.com/ul?q=${encodeURIComponent(waypoint)}&navigate=yes`,
-        description: `${currentStart.split(',')[0]} → ${waypoint.split(',')[0]}`,
-        segment: index + 1
-      });
-      currentStart = waypoint;
-    });
-    const endLabel = selectedRoute?.destinationName || route.end;
-    if (endLabel) {
-      segments.push({
-        url: `https://waze.com/ul?q=${encodeURIComponent(endLabel)}&navigate=yes`,
-        description: `${currentStart.split(',')[0]} → ${endLabel.split(',')[0]}`,
-        segment: segments.length + 1
-      });
+  const handleSaveRoute = async () => {
+    let option = selectedRoute;
+    let url = routeUrl;
+    if (selectedRouteIndex !== null && option?.pinsStatus === 'pending') {
+      option = await ensurePinsForIndex(selectedRouteIndex);
+      url = buildOptionUrl(option);
     }
-    return segments;
-  }, [selectedRoute, route.start, route.end]);
-
-  const handleSaveRoute = () => {
-    if (!routeUrl) return;
-    const waypointLocations = selectedRoute?.waypoints.filter(wp => wp.checked).map(wp => wp.location) || [];
-    const endLabel = selectedRoute?.destinationName || route.end || 'Scenic drive';
-    const name = selectedRoute
-      ? `${selectedRoute.name}: ${route.start.split(',')[0]} → ${endLabel.split(',')[0]}`
-      : `${route.start.split(',')[0]} → ${endLabel.split(',')[0]}`;
-    saveRoute({ name, start: route.start, end: endLabel, waypointLocations, routeUrl, wazeUrl });
+    if (!url || !option) return;
+    const waypointLocations = option.waypoints.filter(wp => wp.checked).map(wp => wp.location);
+    const endLabel = option.destinationName || route.end || 'Scenic drive';
+    const name = `${option.name}: ${route.start.split(',')[0]} → ${endLabel.split(',')[0]}`;
+    saveRoute({ name, start: route.start, end: endLabel, waypointLocations, routeUrl: url });
     setSavedRoutes(getSavedRoutes());
     setStatusMessage({ type: 'success', text: `Saved "${name}".` });
   };
@@ -642,8 +695,36 @@ function App() {
     setViaStops([]);
     setFormCollapsed(false);
     osmCacheRef.current = null;
-    setSavedShare({ routeUrl: saved.routeUrl, wazeUrl: saved.wazeUrl });
+    setSavedShare({ routeUrl: saved.routeUrl });
     setStatusMessage({ type: 'info', text: `Loaded "${saved.name}". Scan the QR code or press "Generate Scenic Routes" to regenerate options.` });
+  };
+
+  const handleStartOver = () => {
+    searchGenRef.current += 1;
+    clearRoutingPinSession();
+    setRoute({ start: '', end: '', waypoints: [] });
+    setStartCoords(null);
+    setEndCoords(null);
+    setRouteOptions([]);
+    setAllDiscoveryOptions([]);
+    setDiscoveryVisibleCount(DISCOVERY_PAGE_SIZE);
+    setSelectedRouteIndex(null);
+    setAvoidRoads([]);
+    setViaStops([]);
+    setShowViaForm(false);
+    setViaDraft('');
+    setSavedShare(null);
+    setFormCollapsed(false);
+    setPinsPreparing(false);
+    setIsLoadingSuggestions(false);
+    setLoadingStatus(null);
+    setStatusMessage(null);
+    setDebugReplay(null);
+    setDebugHashError(null);
+    clearDebugHash();
+    osmCacheRef.current = null;
+    setDriveLength('2hrs');
+    setFinishMode('breakfast');
   };
 
   const handleStartChange = (start: string) => {
@@ -662,6 +743,21 @@ function App() {
     setDiscoveryVisibleCount(DISCOVERY_PAGE_SIZE);
   };
 
+  const handleStartClear = () => {
+    setRoute(prev => ({ ...prev, start: '' }));
+    setStartCoords(null);
+    osmCacheRef.current = null;
+    setAllDiscoveryOptions([]);
+    setDiscoveryVisibleCount(DISCOVERY_PAGE_SIZE);
+  };
+
+  const handleEndClear = () => {
+    // Immediate clear so meetup discovery pills appear without retyping.
+    setRoute(prev => ({ ...prev, end: '' }));
+    setEndCoords(null);
+    osmCacheRef.current = null;
+  };
+
   const handleStartSelect = (suggestion: LocationSuggestion) => {
     setRoute(prev => ({ ...prev, start: suggestion.label }));
     setStartCoords({ lat: suggestion.lat, lon: suggestion.lon });
@@ -672,6 +768,16 @@ function App() {
     setRoute(prev => ({ ...prev, end: suggestion.label }));
     setEndCoords({ lat: suggestion.lat, lon: suggestion.lon });
     osmCacheRef.current = null;
+  };
+
+  const handleCollapsedDriveLength = (preset: DriveLengthPreset) => {
+    setDriveLength(preset);
+    void handleSearch(undefined, undefined, { driveLength: preset, finishMode });
+  };
+
+  const handleCollapsedFinishMode = (mode: DiscoveryFinishMode) => {
+    setFinishMode(mode);
+    void handleSearch(undefined, undefined, { driveLength, finishMode: mode });
   };
 
   const handleSwap = () => {
@@ -707,7 +813,7 @@ function App() {
 
   const handleViaSelect = (suggestion: LocationSuggestion) => {
     const stop: ViaStop = {
-      id: `via-${Date.now()}`,
+      id: `via-${crypto.randomUUID()}`,
       label: suggestion.label,
       coordinates: { lat: suggestion.lat, lon: suggestion.lon },
     };
@@ -740,6 +846,7 @@ function App() {
 
   const hasRoutes = routeOptions.length > 0;
   const showCollapsedSummary = formCollapsed && hasRoutes && !isLoadingSuggestions;
+  const isDiscoverySession = allDiscoveryOptions.length > 0 && !route.end.trim();
 
   return (
     <div className="app-container">
@@ -768,17 +875,86 @@ function App() {
 
           {showCollapsedSummary ? (
             <div className="route-summary-chip">
-              <span className="route-summary-text">
-                {shortPlaceLabel(route.start)} → {summaryEndLabel}
-                {viaStops.length > 0 ? ` · ${viaStops.length} via` : ''}
-              </span>
-              <button
-                type="button"
-                className="route-summary-edit"
-                onClick={() => setFormCollapsed(false)}
-              >
-                Edit
-              </button>
+              <div className="route-summary-row">
+                <span className="route-summary-text">
+                  {shortPlaceLabel(route.start)} → {summaryEndLabel}
+                  {viaStops.length > 0 ? ` · ${viaStops.length} via` : ''}
+                </span>
+                <div className="route-summary-actions">
+                  <button
+                    type="button"
+                    className="route-summary-edit"
+                    onClick={() => setFormCollapsed(false)}
+                  >
+                    Edit
+                  </button>
+                  <button
+                    type="button"
+                    className="route-summary-restart"
+                    onClick={handleStartOver}
+                  >
+                    Start over
+                  </button>
+                </div>
+              </div>
+              {isDiscoverySession && (
+                <div
+                  className="discovery-bar route-summary-discovery"
+                  role="group"
+                  aria-label="Drive discovery options"
+                >
+                  <div className="discovery-pills" role="radiogroup" aria-label="Drive length">
+                    {(
+                      [
+                        { id: '1hr' as const, label: '~1 hr' },
+                        { id: '2hrs' as const, label: '~2 hrs' },
+                        { id: '3plus' as const, label: '3+ hrs' },
+                      ]
+                    ).map(pill => {
+                      const selected = driveLength === pill.id;
+                      return (
+                        <button
+                          key={pill.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={selected}
+                          className={`discovery-pill${selected ? ' selected' : ''}`}
+                          onClick={() => handleCollapsedDriveLength(pill.id)}
+                          disabled={isLoadingSuggestions}
+                        >
+                          {pill.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div
+                    className="discovery-finish-toggle"
+                    role="radiogroup"
+                    aria-label="Finish style"
+                  >
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={finishMode === 'breakfast'}
+                      className={`discovery-finish-option${finishMode === 'breakfast' ? ' selected' : ''}`}
+                      onClick={() => handleCollapsedFinishMode('breakfast')}
+                      disabled={isLoadingSuggestions}
+                    >
+                      Breakfast / Coffee
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={finishMode === 'scenic_loop'}
+                      className={`discovery-finish-option${finishMode === 'scenic_loop' ? ' selected' : ''}`}
+                      onClick={() => handleCollapsedFinishMode('scenic_loop')}
+                      disabled={isLoadingSuggestions}
+                    >
+                      Scenic loop
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           ) : (
             <RouteForm
@@ -796,6 +972,8 @@ function App() {
               onEndChange={handleEndChange}
               onStartSelect={handleStartSelect}
               onEndSelect={handleEndSelect}
+              onStartClear={handleStartClear}
+              onEndClear={handleEndClear}
               onSwap={handleSwap}
               onSearch={() => void handleSearch()}
               onToggleViaForm={() => setShowViaForm(v => !v)}
@@ -823,7 +1001,7 @@ function App() {
           selectedRoute={selectedRoute}
           startCoords={startCoords}
           endCoords={endCoords}
-          onSelectRoute={setSelectedRouteIndex}
+          onSelectRoute={handleSelectRoute}
         />
       </div>
 
@@ -839,6 +1017,7 @@ function App() {
           startName={route.start}
           endName={selectedRoute?.destinationName || route.end}
           discoveryRemaining={discoveryRemaining}
+          pinsPreparing={pinsPreparing}
           debugReplayBanner={
             debugReplay ? { sha: debugReplay.sha } : null
           }
@@ -848,14 +1027,15 @@ function App() {
           onShowMoreDiscovery={
             discoveryRemaining > 0 ? handleShowMoreDiscovery : undefined
           }
+          onEnsurePins={ensurePinsForIndex}
+          buildOptionUrl={buildOptionUrl}
         />
 
         <SharePanel
           routeUrl={routeUrl}
-          wazeUrl={wazeUrl}
-          wazeSegments={wazeSegments}
           selectedRoute={selectedRoute}
-          onSave={handleSaveRoute}
+          onSave={() => void handleSaveRoute()}
+          pinsPreparing={pinsPreparing && !routeUrl}
         />
 
         <SavedRoutesPanel

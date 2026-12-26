@@ -153,15 +153,25 @@ A web application that helps users plan and share scenic canyon drives with frie
      — so a canyon out-and-back never ships as a 4-mile suburban remnant.
      Keyless map preview merges coincident Start/End into a single `LOOP`
      pin when endpoints are within ~50 m.
-   - Worker progress: `Scanning canyon corridors…` →
-     `Finding local breakfast spots…` / `Building scenic loops…` →
-     `Locking Google Maps pins…`.
+   - Worker progress (corridor discovery): `Scanning canyon corridors…` →
+     `Finding local breakfast spots…` / `Building scenic loops…`. Google
+     Maps pin locking is deferred until a route is selected (see 4d).
+3c. **Form UX polish**:
+   - Collapsed route summary shows **Edit** + **Start over** (clears form,
+     results, vias, avoids, and selection back to a blank initial state).
+   - Start / Destination inputs show a one-tap **×** clear control; clearing
+     Destination immediately clears `end` + `endCoords` so meetup discovery
+     pills appear without retyping.
+   - Meetup discovery results keep Destination blank and expose
+     Breakfast / Coffee vs Scenic loop (and drive-length pills) on the
+     collapsed summary so mode switches re-run against cached OSM tiles.
 4. **1-click share on every route card**: Open in Google Maps, Copy Link
    (with Copied! feedback), QR toggle, **GPX** (GPX 1.1 full-resolution
    download), and **Copy Debug** (self-contained `#route=CT1....` replay
-   URL) — no extra Generate step. No per-waypoint checkbox list on cards
+   URL) — no extra Generate step. No Waze links (deep links cannot carry
+   multi-waypoint routes). No per-waypoint checkbox list on cards
    (pins stay on the map; Avoid-road chips + Force via remain the override
-   controls).
+   controls). Legacy saved routes that still store `wazeUrl` load cleanly.
 4b. **Auto 2-leg Google Maps split**: when a route saturates the 9-pin
    Google Maps cap **and** still has a large remaining unpinned scenic
    stretch (skipped ≥~8 km, or long routes ≥~150 km with twisty gap ≥~22 km
@@ -176,6 +186,18 @@ A web application that helps users plan and share scenic canyon drives with frie
    full-resolution `<trk>` of the intended OSM polyline so companion apps
    (TeamNav, Scenic, Gaia, OsmAnd, Rever) get exact geometry with no 9-pin
    limit. Works on live options and `#route=CT1.` debug replays.
+4d. **Lazy Google Maps pin placement**: `pathToWaypoints` /
+   `buildGoogleMapsLegsForPath` are **not** on the critical path for the
+   initial 3 route cards. Generation returns polylines, distances, scores,
+   and road highlights immediately (`deferPins`); the routing worker (or
+   main-thread fallback) retains the latest road graph for on-demand
+   `computePins` / `ensureRoutePins`. Selecting a route (including the
+   default first card) computes pins in the background and caches them on
+   the option. Open / Copy / GPX / Share await in-flight pin placement and
+   show a brief “Preparing Google Maps pins…” state — never open a pin-less
+   Maps URL. Pin algorithm itself stays identical to main (`pinPlacement.ts`,
+   divergence apex fix, 2-leg split). Unit tests that call
+   `generateScenicRouteOptions` directly keep eager pins by default.
 5. **US miles by default** on cards/map overlays (`57.1 mi · 1h 36m`), with
    singular/plural waypoint copy.
 6. **Road-name dedupe for titles/descriptions**: normalize equivalent OSM
@@ -324,9 +346,13 @@ Requirements that drive the graph router and share-URL pins:
    fallback in tests/Node, and whenever constructing or loading the worker
    fails — e.g. a stale `routingWorker-<hash>.js` 404 after a deploy so an
    open tab never crashes with `Routing worker failed` / `Discovery worker
-   failed`). The UI reports staged progress:
+   failed`).    The UI reports staged progress for the critical path:
    `Fetching road network…` → `Building road graph…` →
-   `Finding canyon routes…` → `Locking Google Maps pins…`.
+   `Finding canyon routes…` (polylines + cards). `Locking Google Maps
+   pins…` runs later via deferred `ensureRoutePins` when a route is
+   selected (or when Open / Copy / GPX is clicked before pins finish).
+   The worker stays alive across a search session so `computePins` reuses
+   the retained graph; a new search replaces the session.
 3d. **CORS-simple Overpass POSTs**: browser `fetch` to Overpass mirrors must
    stay a CORS "simple" request (no `OPTIONS` preflight): `POST` with a
    `URLSearchParams({ data: query })` body and **zero** custom headers.

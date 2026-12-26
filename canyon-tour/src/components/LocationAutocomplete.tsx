@@ -17,6 +17,8 @@ interface LocationAutocompleteProps {
   biasPoint?: LocationBias | null;
   onChange: (value: string) => void;
   onSelect?: (suggestion: LocationSuggestion) => void;
+  /** Optional one-tap clear (×). Defaults to clearing via onChange(''). */
+  onClear?: () => void;
 }
 
 /**
@@ -33,6 +35,7 @@ const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
   biasPoint = null,
   onChange,
   onSelect,
+  onClear,
 }) => {
   const listId = useId();
   const [suggestions, setSuggestions] = useState<LocationSuggestion[]>([]);
@@ -164,6 +167,27 @@ const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
     }
   };
 
+  const handleClear = () => {
+    lastSelectedValueRef.current = null;
+    if (debounceTimerRef.current != null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setIsSearching(false);
+    setSuggestions([]);
+    setOpen(false);
+    setActiveIndex(-1);
+    if (onClear) {
+      onClear();
+    } else {
+      onChange('');
+    }
+  };
+
+  const showClear = Boolean(value) && !disabled;
+
   return (
     <div className="location-input-group">
       <label htmlFor={id}>{label}</label>
@@ -190,7 +214,23 @@ const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
           }}
           onKeyDown={onKeyDown}
           placeholder={placeholder}
+          className={showClear || isSearching ? 'location-input-with-trailing' : undefined}
         />
+        {showClear && !isSearching && (
+          <button
+            type="button"
+            className="location-clear-btn"
+            aria-label={`Clear ${label}`}
+            title={`Clear ${label}`}
+            onMouseDown={e => {
+              // Prevent input blur before click registers.
+              e.preventDefault();
+            }}
+            onClick={handleClear}
+          >
+            ×
+          </button>
+        )}
         {isSearching && (
           <div className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-gray-400">
             Searching…

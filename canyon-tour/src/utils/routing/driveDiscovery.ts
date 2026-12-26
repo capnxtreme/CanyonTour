@@ -54,6 +54,7 @@ import {
   buildGoogleMapsLegsForPath,
   type ScenicRoutingProgressStage,
 } from './graphRouteGenerator';
+import { resetPinSession, registerDeferredPinOption } from './pinSession';
 import { formatMiles } from '../formatRouteCopy';
 import { mapsPlaceOrCoord } from './googleMapsLegs';
 
@@ -178,6 +179,12 @@ export interface DriveDiscoveryOptions {
   skipBreakfastFetch?: boolean;
   /** Cap on corridors to materialize into RouteOptions (default 9). */
   maxCorridors?: number;
+  /**
+   * When true, skip pin placement during discovery so cards + polylines paint
+   * first. Pins are filled later via `ensureRoutePins`. Default false keeps
+   * tests on the eager path.
+   */
+  deferPins?: boolean;
 }
 
 function metersFromMiles(miles: number): number {
@@ -426,6 +433,7 @@ function routeOptionFromDiscoveredPath(params: {
   destinationBadge: string;
   finishKind: 'breakfast' | 'overlook' | 'scenic_loop';
   title?: string;
+  deferPins?: boolean;
 }): RouteOption {
   const {
     path,
@@ -437,11 +445,45 @@ function routeOptionFromDiscoveredPath(params: {
     destinationBadge,
     finishKind,
     title,
+    deferPins = false,
   } = params;
 
   const profile = CORE_SCENIC_PROFILE;
   const avoidHighways = scenicPathAvoidsHighways(path);
-  const waypoints = pathToWaypoints(path, profile, graph, null, [], []);
+  const originLabel = mapsPlaceOrCoord(originName, start);
+  const destinationLabel = mapsPlaceOrCoord(destinationName, end);
+
+  let waypoints: RouteOption['waypoints'] = [];
+  let googleMapsLegs: RouteOption['googleMapsLegs'];
+  let pinOptionIndex: number | undefined;
+  let pinsStatus: RouteOption['pinsStatus'] = 'ready';
+
+  if (deferPins) {
+    pinOptionIndex = registerDeferredPinOption({
+      path,
+      previousPaths: [],
+      destinationSpur: null,
+      viaNodeIds: [],
+      originName: originLabel,
+      destinationName: destinationLabel,
+      start,
+      end,
+    });
+    pinsStatus = 'pending';
+  } else {
+    waypoints = pathToWaypoints(path, profile, graph, null, [], []);
+    googleMapsLegs = buildGoogleMapsLegsForPath({
+      path,
+      graph,
+      profile,
+      waypoints,
+      destinationSpur: null,
+      viaNodeIds: [],
+      originName: originLabel,
+      destinationName: destinationLabel,
+    });
+  }
+
   const prominentRoads = summarizeProminentRoads(path, 5);
   const roadSummary = prominentRoads.slice(0, 3).join(', ');
   const distanceKm = path.totalLengthMeters / 1000;
@@ -475,18 +517,10 @@ function routeOptionFromDiscoveredPath(params: {
     destinationName,
     destinationBadge,
     finishKind,
+    pinsStatus,
+    pinOptionIndex,
   };
 
-  const googleMapsLegs = buildGoogleMapsLegsForPath({
-    path,
-    graph,
-    profile,
-    waypoints,
-    destinationSpur: null,
-    viaNodeIds: [],
-    originName: mapsPlaceOrCoord(originName, start),
-    destinationName: mapsPlaceOrCoord(destinationName, end),
-  });
   if (googleMapsLegs) {
     option.googleMapsLegs = googleMapsLegs;
   }
@@ -512,7 +546,8 @@ function buildScenicLoopOption(
   startNode: GraphNode,
   corridor: DiscoveredCorridor,
   spec: DriveLengthSpec,
-  originName?: string
+  originName?: string,
+  deferPins = false
 ): RouteOption | null {
   const outbound = corridor.path;
   const returnPenalties = buildLoopReturnPenalties(outbound);
@@ -548,6 +583,7 @@ function buildScenicLoopOption(
     destinationBadge: `🔁 Scenic loop · ${viaLabel}`,
     finishKind: 'scenic_loop',
     title: `loop via ${viaLabel}`,
+    deferPins,
   });
 }
 
@@ -566,7 +602,10 @@ async function buildBreakfastOptions(
   // Drop cafés across an international border (addr:country + polygon).
   pois = pois.filter(p => breakfastPoiInStartingCountry(start, p));
 
-  options.onProgress?.('Locking Google Maps pins…');
+  const deferPins = Boolean(options.deferPins);
+  if (!deferPins) {
+    options.onProgress?.('Locking Google Maps pins…');
+  }
   const results: RouteOption[] = [];
   const usedPoiIds = new Set<string>();
 
@@ -608,6 +647,7 @@ async function buildBreakfastOptions(
         destinationBadge: formatBreakfastCardBadge(best),
         finishKind: 'breakfast',
         title: deriveRouteOptionTitles([cleaned])[0],
+        deferPins,
       });
       results.push(option);
       continue;
@@ -625,6 +665,7 @@ async function buildBreakfastOptions(
       destinationBadge: overlook.badge,
       finishKind: 'overlook',
       title: deriveRouteOptionTitles([corridor.path])[0],
+      deferPins,
     });
     results.push(option);
   }
@@ -682,9 +723,16 @@ export async function generateDiscoveredDriveOptions(
     return [];
   }
 
+  const deferPins = Boolean(discoveryOptions.deferPins);
+  if (deferPins) {
+    resetPinSession(graph, CORE_SCENIC_PROFILE);
+  }
+
   if (finishMode === 'scenic_loop') {
     discoveryOptions.onProgress?.('Building scenic loops…');
-    discoveryOptions.onProgress?.('Locking Google Maps pins…');
+    if (!deferPins) {
+      discoveryOptions.onProgress?.('Locking Google Maps pins…');
+    }
     const loops: RouteOption[] = [];
     for (const corridor of corridors) {
       const loop = buildScenicLoopOption(
@@ -693,7 +741,8 @@ export async function generateDiscoveredDriveOptions(
         startNode,
         corridor,
         spec,
-        discoveryOptions.originName
+        discoveryOptions.originName,
+        deferPins
       );
       if (loop) loops.push(loop);
     }

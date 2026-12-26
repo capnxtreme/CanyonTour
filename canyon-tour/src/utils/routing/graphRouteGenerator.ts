@@ -407,6 +407,9 @@ export function estimatePathDurationMinutes(path: GraphPath): number {
 export {
   selectCorridorDiversePaths,
   buildDiversityPenaltyMaps,
+  buildDiversityPenaltySpecs,
+  escalateUntilDistinct,
+  OVERLAP_ESCALATION_MULTIPLIERS,
   arterialSoftPenalties,
   mildDetourSoftPenalties,
   interiorPenalizableEdges,
@@ -415,7 +418,7 @@ export {
   summarizeProminentRoads,
   deriveRouteOptionTitles,
 } from './corridorDiversity';
-export type { CorridorDiversityOptions } from './corridorDiversity';
+export type { CorridorDiversityOptions, DiversityPassOutcome } from './corridorDiversity';
 
 export {
   pathToWaypoints,

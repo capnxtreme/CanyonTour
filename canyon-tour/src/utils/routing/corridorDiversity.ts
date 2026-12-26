@@ -37,6 +37,14 @@ const ENDPOINT_PROTECT_METERS = 4000;
 const FULL_INTERIOR_PENALTY = 3.6;
 /** Slightly stronger when selectively knocking out half / major segments. */
 const SEGMENT_INTERIOR_PENALTY = 3.5;
+/**
+ * When a diversity pass still overlaps an accepted corridor (>75%), retry
+ * that same edge mask at these stronger absolute multipliers. Tuned so a
+ * sticky high-scoring primary half (e.g. CA-79 after °/km twistiness) yields
+ * to a longer scenic alternate (Sunrise-class) without hardcoding names.
+ * Cap the list so we never spin; stop early on scenic-quality failure.
+ */
+export const OVERLAP_ESCALATION_MULTIPLIERS = [4.5, 6.0] as const;
 /** Escalate when stacking penalties from multiple kept options. */
 const STACKED_INTERIOR_PENALTY = 4.5;
 /**
@@ -79,6 +87,48 @@ export interface CorridorDiversityOptions {
   basePenalties?: Map<string, number>;
 }
 
+/** Outcome of evaluating one diversity-pass candidate against filters. */
+export type DiversityPassOutcome =
+  | 'accepted'
+  | 'overlap'
+  | 'quality'
+  | 'retrace'
+  | 'null'
+  | 'duplicate';
+
+/**
+ * Escalate a diversity-pass multiplier while the result is still too similar
+ * to an accepted corridor. Stops immediately on scenic-quality failure so we
+ * never push into a low-scenic shortcut just to force another option.
+ * Returns the multiplier that was accepted, or null if none.
+ */
+export function escalateUntilDistinct(
+  baseMultiplier: number,
+  escalationMultipliers: readonly number[],
+  evaluate: (multiplier: number) => DiversityPassOutcome
+): number | null {
+  const multipliers = [
+    baseMultiplier,
+    ...escalationMultipliers.filter(m => m > baseMultiplier),
+  ];
+  for (const multiplier of multipliers) {
+    const outcome = evaluate(multiplier);
+    if (outcome === 'accepted') return multiplier;
+    // Only overlap/duplicate mean "penalty too weak" — keep escalating.
+    if (outcome === 'overlap' || outcome === 'duplicate') continue;
+    // quality / retrace / null: stop immediately (do not spin further).
+    return null;
+  }
+  return null;
+}
+
+/** One soft-penalty strategy: corridor edge mask + base multiplier + shared soft. */
+interface DiversityPenaltySpec {
+  corridorEdges: GraphEdge[];
+  baseMultiplier: number;
+  sharedSoft: Map<string, number>;
+}
+
 /**
  * Option 1 is `primary`. Options 2–3 come from soft-penalizing interior
  * corridor edges (full interior, half-corridor slices, and major named
@@ -103,7 +153,7 @@ export function selectCorridorDiversePaths(
   const fastestAvoidHw = findFastestPath(graph, startNodeId, endNodeId, {
     avoidHighways: true,
   });
-  const penaltyMaps = buildDiversityPenaltyMaps(
+  const penaltySpecs = buildDiversityPenaltySpecs(
     graph,
     primary,
     destinationSpur,
@@ -125,23 +175,34 @@ export function selectCorridorDiversePaths(
   // candidates (prefers partial-corridor swaps that retain scenic mileage
   // from option 1 over boring full replacements).
   const candidates: GraphPath[] = [];
-  const consider = (candidate: GraphPath | null): void => {
-    if (!candidate) return;
+
+  const classify = (candidate: GraphPath | null): DiversityPassOutcome => {
+    if (!candidate) return 'null';
     // Spur-completed alternates are stripped again here so any residual
     // out-and-back stub is gone before retrace / quality / overlap filters.
     candidate = stripOutAndBackSpurs(candidate);
-    if (!passesScenicQualityBar(candidate, primary)) return;
-    if (hasUndirectedRetrace(candidate)) return;
-    if (pathOverlapFraction(candidate, primary) > MAX_OVERLAP_FRACTION) return;
-    // Dedup against already-collected candidates.
-    if (candidates.some(existing => pathOverlapFraction(candidate, existing) > MAX_OVERLAP_FRACTION)) {
-      return;
+    if (!passesScenicQualityBar(candidate, primary)) return 'quality';
+    if (hasUndirectedRetrace(candidate)) return 'retrace';
+    if (pathOverlapFraction(candidate, primary) > MAX_OVERLAP_FRACTION) return 'overlap';
+    if (candidates.some(existing => pathOverlapFraction(candidate!, existing) > MAX_OVERLAP_FRACTION)) {
+      return 'duplicate';
     }
     candidates.push(candidate);
+    return 'accepted';
   };
 
-  for (const penalties of penaltyMaps) {
-    consider(routeWith(penalties));
+  const runSpec = (spec: DiversityPenaltySpec): void => {
+    escalateUntilDistinct(spec.baseMultiplier, OVERLAP_ESCALATION_MULTIPLIERS, multiplier => {
+      const penalties = mergePenaltyMaps([
+        penaltyMapForEdges(spec.corridorEdges, multiplier),
+        spec.sharedSoft,
+      ]);
+      return classify(routeWith(penalties));
+    });
+  };
+
+  for (const spec of penaltySpecs) {
+    runSpec(spec);
   }
 
   // Rank: high twist, meaningful uniqueness vs primary, but reward sharing
@@ -159,30 +220,38 @@ export function selectCorridorDiversePaths(
   }
 
   // Stack interiors of kept options once more if we still have a free slot.
+  // Same overlap-escalation: bump only the stacked corridor mask when the
+  // base stacked multiplier still collapses onto an accepted option.
   if (kept.length < MAX_ROUTE_OPTIONS && kept.length >= 2) {
-    const stacked = mergePenaltyMaps([
-      (() => {
-        const map = new Map<string, number>();
-        for (const path of kept) {
-          for (const edge of interiorPenalizableEdges(path, destinationSpur)) {
-            map.set(edge.id, STACKED_INTERIOR_PENALTY);
-          }
-        }
-        return map;
-      })(),
+    const stackedEdges: GraphEdge[] = [];
+    const seen = new Set<string>();
+    for (const path of kept) {
+      for (const edge of interiorPenalizableEdges(path, destinationSpur)) {
+        if (seen.has(edge.id)) continue;
+        seen.add(edge.id);
+        stackedEdges.push(edge);
+      }
+    }
+    const stackedSoft = mergePenaltyMaps([
       arterialSoftPenalties(fastestAvoidHw, kept),
       mildDetourSoftPenalties(graph, kept),
     ]);
-    const extraRaw = routeWith(stacked);
-    const extra = extraRaw ? stripOutAndBackSpurs(extraRaw) : null;
-    if (
-      extra &&
-      passesScenicQualityBar(extra, primary) &&
-      !hasUndirectedRetrace(extra) &&
-      kept.every(existing => pathOverlapFraction(extra, existing) <= MAX_OVERLAP_FRACTION)
-    ) {
+    escalateUntilDistinct(STACKED_INTERIOR_PENALTY, OVERLAP_ESCALATION_MULTIPLIERS, multiplier => {
+      const stacked = mergePenaltyMaps([
+        penaltyMapForEdges(stackedEdges, multiplier),
+        stackedSoft,
+      ]);
+      const extraRaw = routeWith(stacked);
+      const extra = extraRaw ? stripOutAndBackSpurs(extraRaw) : null;
+      if (!extra) return 'null';
+      if (!passesScenicQualityBar(extra, primary)) return 'quality';
+      if (hasUndirectedRetrace(extra)) return 'retrace';
+      if (kept.some(existing => pathOverlapFraction(extra, existing) > MAX_OVERLAP_FRACTION)) {
+        return 'overlap';
+      }
       kept.push(extra);
-    }
+      return 'accepted';
+    });
   }
 
   return kept.slice(0, MAX_ROUTE_OPTIONS);
@@ -200,16 +269,20 @@ function diversityScore(candidate: GraphPath, primary: GraphPath): number {
   return candidate.averageTwistiness * 2 + uniqueFraction * partialBonus * 3;
 }
 
-/** Soft-penalty maps that push the router onto partial- and full-corridor variants. */
-export function buildDiversityPenaltyMaps(
+/**
+ * Soft-penalty *specs* (corridor edge mask + base multiplier + shared soft)
+ * that push the router onto partial- and full-corridor variants. Escalation
+ * retries the same mask at stronger multipliers when overlap alone rejects.
+ */
+export function buildDiversityPenaltySpecs(
   graph: RoadGraph,
   primary: GraphPath,
   destinationSpur: ScenicSpur | null,
   fastestAvoidHw: GraphPath | null = null
-): Map<string, number>[] {
-  const maps: Map<string, number>[] = [];
+): DiversityPenaltySpec[] {
+  const specs: DiversityPenaltySpec[] = [];
   const interior = interiorPenalizableEdges(primary, destinationSpur);
-  if (interior.length === 0) return maps;
+  if (interior.length === 0) return specs;
 
   const sharedSoft = mergePenaltyMaps([
     arterialSoftPenalties(fastestAvoidHw, [primary]),
@@ -219,31 +292,48 @@ export function buildDiversityPenaltyMaps(
   // Prefer partial-corridor strategies first in the list (ranking still
   // decides keep order, but this keeps generation intentional).
   const mid = Math.max(1, Math.floor(interior.length / 2));
-  maps.push(
-    mergePenaltyMaps([
-      penaltyMapForEdges(interior.slice(mid), SEGMENT_INTERIOR_PENALTY),
-      sharedSoft,
-    ])
-  );
-  maps.push(
-    mergePenaltyMaps([
-      penaltyMapForEdges(interior.slice(0, mid), SEGMENT_INTERIOR_PENALTY),
-      sharedSoft,
-    ])
-  );
+  specs.push({
+    corridorEdges: interior.slice(mid),
+    baseMultiplier: SEGMENT_INTERIOR_PENALTY,
+    sharedSoft,
+  });
+  specs.push({
+    corridorEdges: interior.slice(0, mid),
+    baseMultiplier: SEGMENT_INTERIOR_PENALTY,
+    sharedSoft,
+  });
 
   for (const segment of majorInteriorSegments(interior)) {
-    maps.push(
-      mergePenaltyMaps([penaltyMapForEdges(segment, SEGMENT_INTERIOR_PENALTY), sharedSoft])
-    );
+    specs.push({
+      corridorEdges: segment,
+      baseMultiplier: SEGMENT_INTERIOR_PENALTY,
+      sharedSoft,
+    });
   }
 
   // Full interior last → completely different canyon corridor.
-  maps.push(
-    mergePenaltyMaps([penaltyMapForEdges(interior, FULL_INTERIOR_PENALTY), sharedSoft])
-  );
+  specs.push({
+    corridorEdges: interior,
+    baseMultiplier: FULL_INTERIOR_PENALTY,
+    sharedSoft,
+  });
 
-  return maps;
+  return specs;
+}
+
+/** Soft-penalty maps at base multipliers (diagnose / legacy callers). */
+export function buildDiversityPenaltyMaps(
+  graph: RoadGraph,
+  primary: GraphPath,
+  destinationSpur: ScenicSpur | null,
+  fastestAvoidHw: GraphPath | null = null
+): Map<string, number>[] {
+  return buildDiversityPenaltySpecs(graph, primary, destinationSpur, fastestAvoidHw).map(spec =>
+    mergePenaltyMaps([
+      penaltyMapForEdges(spec.corridorEdges, spec.baseMultiplier),
+      spec.sharedSoft,
+    ])
+  );
 }
 
 /**

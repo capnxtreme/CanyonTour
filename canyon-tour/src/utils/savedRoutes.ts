@@ -69,9 +69,13 @@ export function getSavedRoutes(): SavedRoute[] {
 }
 
 export function saveRoute(route: Omit<SavedRoute, 'id' | 'savedAt'>): SavedRoute {
-  const { wazeUrl: _ignored, ...rest } = route;
+  // New saves omit legacy `wazeUrl` even if a caller still passes it.
   const saved: SavedRoute = {
-    ...rest,
+    name: route.name,
+    start: route.start,
+    end: route.end,
+    waypointLocations: route.waypointLocations,
+    routeUrl: route.routeUrl,
     // Date.now() alone can collide for rapid saves; UUID guarantees uniqueness.
     id: `route-${crypto.randomUUID()}`,
     savedAt: new Date().toISOString(),

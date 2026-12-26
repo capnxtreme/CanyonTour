@@ -245,6 +245,50 @@ function App() {
     return () => window.removeEventListener('hashchange', consumeHash);
   }, [applyDebugPayload]);
 
+  const patchRouteOption = useCallback((index: number, next: RouteOption) => {
+    setRouteOptions(prev => {
+      if (!prev[index]) return prev;
+      const copy = prev.slice();
+      copy[index] = next;
+      return copy;
+    });
+    setAllDiscoveryOptions(prev => {
+      if (!prev[index]) return prev;
+      const copy = prev.slice();
+      copy[index] = next;
+      return copy;
+    });
+  }, []);
+
+  const pinJobsRef = useRef(0);
+
+  const kickOffPinsForOption = useCallback(
+    async (index: number, option: RouteOption, generation: number): Promise<RouteOption | null> => {
+      if (option.pinsStatus !== 'pending') return option;
+
+      pinJobsRef.current += 1;
+      setPinsPreparing(true);
+      try {
+        const withPins = await ensureRoutePins(option);
+        if (generation !== searchGenRef.current) return withPins;
+        patchRouteOption(index, withPins);
+        return withPins;
+      } catch (err) {
+        if (generation === searchGenRef.current) {
+          Logger.error('Failed to compute Google Maps pins', err);
+          patchRouteOption(index, { ...option, pinsStatus: 'error' });
+        }
+        return null;
+      } finally {
+        pinJobsRef.current = Math.max(0, pinJobsRef.current - 1);
+        if (generation === searchGenRef.current && pinJobsRef.current === 0) {
+          setPinsPreparing(false);
+        }
+      }
+    },
+    [patchRouteOption]
+  );
+
   const applyRouteOptions = useCallback((options: RouteOption[], discovery: boolean) => {
     if (options.length === 0) {
       setStatusMessage({
@@ -278,7 +322,12 @@ function App() {
     }
     setSelectedRouteIndex(0);
     setFormCollapsed(true);
-  }, []);
+    // Default first card is selected as soon as options appear — start pins now.
+    const firstOption = options[0];
+    if (firstOption) {
+      void kickOffPinsForOption(0, firstOption, searchGenRef.current);
+    }
+  }, [kickOffPinsForOption]);
 
   const runRouting = useCallback(async (
     resolvedStart: Coordinates,
@@ -533,50 +582,14 @@ function App() {
     [selectedRoute, buildOptionUrl]
   );
 
-  const patchRouteOption = useCallback((index: number, next: RouteOption) => {
-    setRouteOptions(prev => {
-      if (!prev[index]) return prev;
-      const copy = prev.slice();
-      copy[index] = next;
-      return copy;
-    });
-    setAllDiscoveryOptions(prev => {
-      if (!prev[index]) return prev;
-      const copy = prev.slice();
-      copy[index] = next;
-      return copy;
-    });
-  }, []);
-
   const ensurePinsForIndex = useCallback(
     async (index: number): Promise<RouteOption | null> => {
       const option = routeOptions[index];
       if (!option) return null;
-      if (option.pinsStatus !== 'pending') return option;
-
-      setPinsPreparing(true);
-      try {
-        const withPins = await ensureRoutePins(option);
-        patchRouteOption(index, withPins);
-        return withPins;
-      } catch (err) {
-        Logger.error('Failed to compute Google Maps pins', err);
-        patchRouteOption(index, { ...option, pinsStatus: 'error' });
-        return null;
-      } finally {
-        setPinsPreparing(false);
-      }
+      return kickOffPinsForOption(index, option, searchGenRef.current);
     },
-    [routeOptions, patchRouteOption]
+    [routeOptions, kickOffPinsForOption]
   );
-
-  // Kick off lazy pin placement as soon as a route is selected (incl. default).
-  useEffect(() => {
-    if (selectedRouteIndex === null) return;
-    const option = routeOptions[selectedRouteIndex];
-    if (!option || option.pinsStatus !== 'pending') return;
-    void ensurePinsForIndex(selectedRouteIndex);
-  }, [selectedRouteIndex, routeOptions, ensurePinsForIndex]);
 
   const handleSelectRoute = useCallback((index: number) => {
     setSelectedRouteIndex(index);
@@ -590,7 +603,10 @@ function App() {
     if (option.end) {
       setEndCoords(option.end);
     }
-  }, [routeOptions]);
+    if (option.pinsStatus === 'pending') {
+      void kickOffPinsForOption(index, option, searchGenRef.current);
+    }
+  }, [routeOptions, kickOffPinsForOption]);
 
   const handleShowMoreDiscovery = useCallback(() => {
     const next = revealNextDiscoveryBatch(
@@ -797,7 +813,7 @@ function App() {
 
   const handleViaSelect = (suggestion: LocationSuggestion) => {
     const stop: ViaStop = {
-      id: `via-${Date.now()}`,
+      id: `via-${crypto.randomUUID()}`,
       label: suggestion.label,
       coordinates: { lat: suggestion.lat, lon: suggestion.lon },
     };
@@ -985,7 +1001,7 @@ function App() {
           selectedRoute={selectedRoute}
           startCoords={startCoords}
           endCoords={endCoords}
-          onSelectRoute={setSelectedRouteIndex}
+          onSelectRoute={handleSelectRoute}
         />
       </div>
 

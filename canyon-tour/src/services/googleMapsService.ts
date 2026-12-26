@@ -97,22 +97,24 @@ export const getDirections = async (
   ): Promise<google.maps.DirectionsResult | null> => {
     console.log(`3. Fetching directions from Google with ${waypoints.length} waypoints...`);
     
-    if (!window.google || !window.google.maps || !window.google.maps.DirectionsService) {
+    const maps =
+      typeof window !== 'undefined' ? window.google?.maps : undefined;
+    if (!maps?.DirectionsService) {
       console.error("  - ❌ Google Maps script not loaded or DirectionsService not available.");
       return null;
     }
   
-    const directionsService = new window.google.maps.DirectionsService();
+    const directionsService = new maps.DirectionsService();
   
     const request: google.maps.DirectionsRequest = {
-      origin: new window.google.maps.LatLng(start.lat, start.lon),
-      destination: new window.google.maps.LatLng(end.lat, end.lon),
+      origin: new maps.LatLng(start.lat, start.lon),
+      destination: new maps.LatLng(end.lat, end.lon),
       waypoints: waypoints.map(wp => ({
-        location: new window.google.maps.LatLng(wp.lat, wp.lon),
+        location: new maps.LatLng(wp.lat, wp.lon),
         stopover: true, // This is crucial to force the route through our waypoints
       })),
       optimizeWaypoints: false, // We have already optimized for scenery, not speed
-      travelMode: window.google.maps.TravelMode.DRIVING,
+      travelMode: maps.TravelMode.DRIVING,
       avoidHighways: !!options.avoidHighways,
       avoidTolls: !!options.avoidTolls,
     };

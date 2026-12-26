@@ -6,6 +6,7 @@ import {
   mergeOsmElements,
   OSM_CACHE_MAX_ENTRIES,
   OSM_CACHE_TTL_MS,
+  OSM_TILE_CACHE_MAX_ENTRIES,
   OSM_TILE_SIZE_DEG,
   osmLocalCacheKey,
   osmTileBBox,
@@ -319,6 +320,26 @@ describe('osmCache (fake IndexedDB)', () => {
       false
     );
     expect(await readOsmTileCache('tile:a:33.0,-116.5')).toBeNull();
+  });
+
+  it('caps the tile LRU at 240 so multi-region discovery does not thrash', async () => {
+    expect(OSM_TILE_CACHE_MAX_ENTRIES).toBe(240);
+
+    const base = 1_700_000_000_000;
+    const keys: string[] = [];
+    // One past the cap forces eviction of the oldest (by fetchedAt) entry.
+    for (let i = 0; i < OSM_TILE_CACHE_MAX_ENTRIES + 1; i++) {
+      const key = osmTileKey(10 + i * OSM_TILE_SIZE_DEG + 0.1, -100.1);
+      keys.push(key);
+      await writeOsmTileCache(key, { elements: [{ id: i }] }, base + i, true);
+    }
+
+    expect(new Set(keys).size).toBe(keys.length);
+    expect(stores.tiles.size).toBe(OSM_TILE_CACHE_MAX_ENTRIES);
+    expect(await readOsmTileCache(keys[0], base + 10_000)).toBeNull();
+    expect(
+      await readOsmTileCache(keys[keys.length - 1], base + 10_000)
+    ).toEqual({ elements: [{ id: OSM_TILE_CACHE_MAX_ENTRIES }] });
   });
 
   it('reports missing tiles for partial coverage', async () => {

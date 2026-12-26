@@ -1,3 +1,4 @@
+/** @vitest-environment jsdom */
 import { escapeHtml, plainTextContent } from './leafletSafeContent';
 
 describe('plainTextContent', () => {

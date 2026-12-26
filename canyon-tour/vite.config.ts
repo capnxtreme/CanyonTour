@@ -23,7 +23,9 @@ export default defineConfig({
     port: 3000,
   },
   test: {
-    environment: 'jsdom',
+    // Default to node for routing/OSM unit tests. DOM suites opt into jsdom
+    // via `// @vitest-environment jsdom` (Vitest 4 dropped environmentMatchGlobs).
+    environment: 'node',
     globals: true,
     setupFiles: ['./src/setupTests.ts'],
     css: false,

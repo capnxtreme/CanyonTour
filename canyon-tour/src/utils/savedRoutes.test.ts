@@ -1,3 +1,4 @@
+/** @vitest-environment jsdom */
 import { getSavedRoutes, saveRoute, deleteSavedRoute, renameSavedRoute } from './savedRoutes';
 
 describe('savedRoutes', () => {

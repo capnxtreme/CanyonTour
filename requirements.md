@@ -66,9 +66,13 @@ A web application that helps users plan and share scenic canyon drives with frie
 - Frontend: React 19 + TypeScript + Vite (app in `canyon-tour/`)
 - Maps: **Leaflet + OpenStreetMap tiles** as the first-class keyless map;
   Google Maps JS API remains optional when `VITE_GOOGLE_MAPS_API_KEY` is set
+  (loaded via a thin script tag in `googleMapsLoader.ts` — no
+  `@react-google-maps/api` in the bundle)
 - QR Code: qrcode.react
-- Styling: Tailwind CSS
-- Testing: Vitest + Testing Library
+- Styling: Tailwind CSS; Inter / JetBrains Mono via `@fontsource` **Latin-only**
+  subsets (no Cyrillic/Greek/Vietnamese/latin-ext `.woff2` in `dist/`)
+- Testing: Vitest + Testing Library; retry/debounce suites use fake timers;
+  offline real-OSM snapshot regression in `realMapRegression.test.ts`
 - Lint: ESLint (flat config)
 - CI: GitHub Actions (`.github/workflows/ci.yml`) runs `npm ci`, `lint`, `test`, and `build` on pushes/PRs to `main` (Node 22)
 
@@ -304,11 +308,13 @@ Requirements that drive the graph router and share-URL pins:
    on total mirror failure, and continue if only peripheral tiles fail.
    Persist an in-memory corridor cache plus IndexedDB (7-day TTL): exact
    corridors, reusable **0.5° geographic tiles** keyed by arterial filter
-   tier (`tile:a:…`, complete bbox fills only), endpoint local buffers, and
-   region AABB coverage so a nearby Start→End (e.g. Hooleys→Barona after
-   Hooleys→Wynola) can merge cached tiles / a covering region with **0 network
-   calls** (graceful no-op when `indexedDB` is unavailable). If every mirror
-   fails, the UI must show a clear error (not spin forever).
+   tier (`tile:a:…`, complete bbox fills only; **LRU cap 240 tiles** so a
+   3+ hr discovery (~24–26 tiles) plus a second region like Denver does not
+   thrash), endpoint local buffers, and region AABB coverage so a nearby
+   Start→End (e.g. Hooleys→Barona after Hooleys→Wynola) can merge cached
+   tiles / a covering region with **0 network calls** (graceful no-op when
+   `indexedDB` is unavailable). If every mirror fails, the UI must show a
+   clear error (not spin forever).
 3c. **Non-blocking route generation**: `buildRoadGraph` + scenic option
    generation run in a Vite module Web Worker when available (main-thread
    fallback in tests/Node). The UI reports staged progress:

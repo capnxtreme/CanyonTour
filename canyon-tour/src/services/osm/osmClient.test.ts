@@ -135,41 +135,56 @@ describe('mapWithConcurrency / fetchMissingArterialTiles', () => {
   });
 
   it('runs at most N workers at a time', async () => {
-    let inflight = 0;
-    let maxInflight = 0;
-    const items = [1, 2, 3, 4, 5, 6];
-    const results = await mapWithConcurrency(items, 2, async item => {
-      inflight += 1;
-      maxInflight = Math.max(maxInflight, inflight);
-      await new Promise(r => setTimeout(r, 20));
-      inflight -= 1;
-      return item * 10;
-    });
-    expect(results).toEqual([10, 20, 30, 40, 50, 60]);
-    expect(maxInflight).toBeLessThanOrEqual(2);
+    vi.useFakeTimers();
+    try {
+      let inflight = 0;
+      let maxInflight = 0;
+      const items = [1, 2, 3, 4, 5, 6];
+      const pending = mapWithConcurrency(items, 2, async item => {
+        inflight += 1;
+        maxInflight = Math.max(maxInflight, inflight);
+        await new Promise(r => setTimeout(r, 20));
+        inflight -= 1;
+        return item * 10;
+      });
+      await vi.advanceTimersByTimeAsync(200);
+      const results = await pending;
+      expect(results).toEqual([10, 20, 30, 40, 50, 60]);
+      expect(maxInflight).toBeLessThanOrEqual(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('retries failed tiles with backoff and continues on peripheral failure', async () => {
-    const tiles = [
-      osmTileKey(39.7, -105.0),
-      osmTileKey(40.5, -105.8), // far / peripheral relative to Denver-ish center
-    ];
-    let calls = 0;
-    const executeQuery = async () => {
-      calls += 1;
-      if (calls <= 2) return null; // first tile fails then succeeds
-      return { elements: [{ type: 'way', id: calls, tags: { highway: 'secondary' } }] };
-    };
+    vi.useFakeTimers();
+    try {
+      const tiles = [
+        osmTileKey(39.7, -105.0),
+        osmTileKey(40.5, -105.8), // far / peripheral relative to Denver-ish center
+      ];
+      let calls = 0;
+      const executeQuery = async () => {
+        calls += 1;
+        if (calls <= 2) return null; // first tile fails then succeeds
+        return { elements: [{ type: 'way', id: calls, tags: { highway: 'secondary' } }] };
+      };
 
-    const result = await fetchMissingArterialTiles(tiles, {
-      concurrency: 1,
-      center: { lat: 39.7392, lon: -104.9903 },
-      radiusKm: 100,
-      executeQuery,
-    });
+      const pending = fetchMissingArterialTiles(tiles, {
+        concurrency: 1,
+        center: { lat: 39.7392, lon: -104.9903 },
+        radiusKm: 100,
+        executeQuery,
+      });
+      // Exponential backoff: 1500ms then 3000ms between the first tile's retries.
+      await vi.advanceTimersByTimeAsync(10_000);
+      const result = await pending;
 
-    expect(result.hits.size).toBeGreaterThanOrEqual(1);
-    expect(calls).toBeGreaterThanOrEqual(2);
+      expect(result.hits.size).toBeGreaterThanOrEqual(1);
+      expect(calls).toBeGreaterThanOrEqual(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -603,6 +618,8 @@ describe('osmClient.fetchRoadData', () => {
   });
 
   it('throttles wide missing-tile backfills to ≤2 concurrent Overpass calls', async () => {
+    vi.useFakeTimers();
+    try {
     const corridor = buildRotatedCorridorPolygon(START, END);
     const coverage = tilesCoveringRing(corridor.ring);
     expect(coverage.tileKeys.length).toBeGreaterThan(WIDE_QUERY_TILE_THRESHOLD);
@@ -646,7 +663,9 @@ describe('osmClient.fetchRoadData', () => {
       };
     });
 
-    const result = await osmClient.fetchRoadData(START, END);
+    const pending = osmClient.fetchRoadData(START, END);
+    await vi.advanceTimersByTimeAsync(5_000);
+    const result = await pending;
     expect(result).toBeTruthy();
     expect(fetch).toHaveBeenCalled();
     // One request per missing tile (hedge not needed when first mirror wins fast).
@@ -657,5 +676,8 @@ describe('osmClient.fetchRoadData', () => {
     const query = decodePostedQuery((fetch as ReturnType<typeof vi.fn>).mock.calls[0][1]);
     expect(query).not.toContain('(poly:');
     expect(query).not.toContain('residential');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

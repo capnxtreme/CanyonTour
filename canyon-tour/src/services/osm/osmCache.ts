@@ -19,8 +19,12 @@ export const OSM_IDB_LOCAL_STORE = 'locals';
 export const OSM_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 /** Cap persisted exact-corridor entries; oldest (by fetchedAt) are evicted first. */
 export const OSM_CACHE_MAX_ENTRIES = 10;
-/** Cap persisted 0.5° tiles (regional reuse across nearby Start→End searches). */
-export const OSM_TILE_CACHE_MAX_ENTRIES = 48;
+/**
+ * Cap persisted 0.5° tiles (regional reuse across nearby Start→End searches).
+ * A single 3+ hr discovery search uses ~24–26 tiles; 48 thrashed after two
+ * regions (e.g. San Diego + Denver). 240 holds several metro discovery sets.
+ */
+export const OSM_TILE_CACHE_MAX_ENTRIES = 240;
 /** Cap persisted endpoint local buffers (residential + unclassified near pins). */
 export const OSM_LOCAL_CACHE_MAX_ENTRIES = 24;
 /** Coarse geographic tile size in degrees (~55 km at mid-latitudes). */

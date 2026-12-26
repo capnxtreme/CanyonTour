@@ -16,6 +16,7 @@ import {
   readOsmTileCache,
   readOsmTiles,
   tilesCoveringBBox,
+  tilesCoveringDisk,
   tilesCoveringRing,
   writeOsmCorridorCache,
   writeOsmCorridorCacheWithBBox,
@@ -28,10 +29,17 @@ const START = { lat: 32.7435, lon: -116.9355 };
 const END = { lat: 33.0985, lon: -116.6445 };
 
 describe('osmCache geographic helpers', () => {
-  it('builds stable 0.5° tile keys', () => {
+  it('builds stable 0.5° arterial-tier tile keys', () => {
     expect(OSM_TILE_SIZE_DEG).toBe(0.5);
-    expect(osmTileKey(32.7435, -116.9355)).toBe('tile:32.5,-117.0');
-    expect(osmTileKey(33.0, -116.5)).toBe('tile:33.0,-116.5');
+    expect(osmTileKey(32.7435, -116.9355)).toBe('tile:a:32.5,-117.0');
+    expect(osmTileKey(33.0, -116.5)).toBe('tile:a:33.0,-116.5');
+    expect(osmTileBBox('tile:a:32.5,-117.0')).toEqual({
+      south: 32.5,
+      west: -117,
+      north: 33,
+      east: -116.5,
+    });
+    // Legacy keys still parse for bbox math.
     expect(osmTileBBox('tile:32.5,-117.0')).toEqual({
       south: 32.5,
       west: -117,
@@ -40,11 +48,25 @@ describe('osmCache geographic helpers', () => {
     });
   });
 
+  it('covers a search disk with fewer tiles than the AABB', () => {
+    const denver = { lat: 39.7392, lon: -104.9903 };
+    const disk = tilesCoveringDisk(denver, 110);
+    const aabb = tilesCoveringBBox(
+      denver.lat - 110 / 111.32,
+      denver.lon - 110 / (111.32 * Math.cos((denver.lat * Math.PI) / 180)),
+      denver.lat + 110 / 111.32,
+      denver.lon + 110 / (111.32 * Math.cos((denver.lat * Math.PI) / 180))
+    );
+    expect(disk.length).toBeGreaterThan(0);
+    expect(disk.length).toBeLessThan(aabb.length);
+    expect(disk.every(k => k.startsWith('tile:a:'))).toBe(true);
+  });
+
   it('lists tiles covering a bbox without gaps or duplicates', () => {
     const keys = tilesCoveringBBox(32.6, -117.1, 33.1, -116.4);
-    expect(keys).toContain('tile:32.5,-117.5');
-    expect(keys).toContain('tile:32.5,-117.0');
-    expect(keys).toContain('tile:33.0,-116.5');
+    expect(keys).toContain('tile:a:32.5,-117.5');
+    expect(keys).toContain('tile:a:32.5,-117.0');
+    expect(keys).toContain('tile:a:33.0,-116.5');
     expect(new Set(keys).size).toBe(keys.length);
   });
 
@@ -128,7 +150,7 @@ describe('osmCache (no IndexedDB)', () => {
 
   it('read returns null when indexedDB is unavailable', async () => {
     expect(await readOsmCorridorCache(START, END)).toBeNull();
-    expect(await readOsmTileCache('tile:32.5,-117.0')).toBeNull();
+    expect(await readOsmTileCache('tile:a:32.5,-117.0')).toBeNull();
     expect(await readOsmLocalCache(START)).toBeNull();
   });
 
@@ -137,7 +159,7 @@ describe('osmCache (no IndexedDB)', () => {
       writeOsmCorridorCache(START, END, { elements: [{ id: 1 }] })
     ).resolves.toBeUndefined();
     await expect(
-      writeOsmTileCache('tile:32.5,-117.0', { elements: [{ id: 1 }] })
+      writeOsmTileCache('tile:a:32.5,-117.0', { elements: [{ id: 1 }] })
     ).resolves.toBeUndefined();
     await expect(
       writeOsmLocalCache(START, { elements: [{ id: 1 }] })
@@ -286,33 +308,33 @@ describe('osmCache (fake IndexedDB)', () => {
   });
 
   it('round-trips complete tiles and ignores incomplete ones', async () => {
-    const key = 'tile:32.5,-117.0';
+    const key = 'tile:a:32.5,-117.0';
     await writeOsmTileCache(key, { elements: [{ type: 'way', id: 1 }] }, Date.now(), true);
     expect(await readOsmTileCache(key)).toEqual({ elements: [{ type: 'way', id: 1 }] });
 
     await writeOsmTileCache(
-      'tile:33.0,-116.5',
+      'tile:a:33.0,-116.5',
       { elements: [{ type: 'way', id: 2 }] },
       Date.now(),
       false
     );
-    expect(await readOsmTileCache('tile:33.0,-116.5')).toBeNull();
+    expect(await readOsmTileCache('tile:a:33.0,-116.5')).toBeNull();
   });
 
   it('reports missing tiles for partial coverage', async () => {
     await writeOsmTiles(
       new Map([
-        ['tile:32.5,-117.0', { elements: [{ id: 1 }] }],
+        ['tile:a:32.5,-117.0', { elements: [{ id: 1 }] }],
       ]),
       Date.now(),
       true
     );
     const { hits, missing } = await readOsmTiles([
-      'tile:32.5,-117.0',
-      'tile:33.0,-116.5',
+      'tile:a:32.5,-117.0',
+      'tile:a:33.0,-116.5',
     ]);
     expect(hits.size).toBe(1);
-    expect(missing).toEqual(['tile:33.0,-116.5']);
+    expect(missing).toEqual(['tile:a:33.0,-116.5']);
   });
 
   it('finds a covering region for a nested corridor bbox', async () => {

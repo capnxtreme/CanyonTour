@@ -6,8 +6,12 @@ export interface OsmCacheData {
 }
 
 export const OSM_IDB_NAME = 'canyon-tour-osm';
-/** v2 adds reusable geographic `tiles` (+ `locals`) stores alongside corridors. */
-export const OSM_IDB_VERSION = 2;
+/**
+ * v2 added reusable geographic `tiles` (+ `locals`) stores alongside corridors.
+ * v3 arterial-only tile keys (`tile:a:…`) so slim regional tiles never collide
+ * with older payloads that may have mixed residential into the same cell.
+ */
+export const OSM_IDB_VERSION = 3;
 export const OSM_IDB_STORE = 'corridors';
 export const OSM_IDB_TILE_STORE = 'tiles';
 export const OSM_IDB_LOCAL_STORE = 'locals';
@@ -21,6 +25,11 @@ export const OSM_TILE_CACHE_MAX_ENTRIES = 48;
 export const OSM_LOCAL_CACHE_MAX_ENTRIES = 24;
 /** Coarse geographic tile size in degrees (~55 km at mid-latitudes). */
 export const OSM_TILE_SIZE_DEG = 0.5;
+/**
+ * Road-filter tier embedded in tile keys. `a` = arterials + links only
+ * (no residential / unclassified). Bumping this invalidates the tile namespace.
+ */
+export const OSM_TILE_ROAD_FILTER = 'a';
 /** Round endpoint locals so nearby destinations share a buffer. */
 export const OSM_LOCAL_KEY_DECIMALS = 2;
 
@@ -70,8 +79,9 @@ function openDb(): Promise<IDBDatabase | null> {
 
     request.onerror = () => resolve(null);
     request.onblocked = () => resolve(null);
-    request.onupgradeneeded = () => {
+    request.onupgradeneeded = event => {
       const db = request.result;
+      const oldVersion = event.oldVersion ?? 0;
       if (!db.objectStoreNames.contains(OSM_IDB_STORE)) {
         const store = db.createObjectStore(OSM_IDB_STORE, { keyPath: 'key' });
         store.createIndex('fetchedAt', 'fetchedAt', { unique: false });
@@ -79,6 +89,15 @@ function openDb(): Promise<IDBDatabase | null> {
       if (!db.objectStoreNames.contains(OSM_IDB_TILE_STORE)) {
         const tiles = db.createObjectStore(OSM_IDB_TILE_STORE, { keyPath: 'key' });
         tiles.createIndex('fetchedAt', 'fetchedAt', { unique: false });
+      } else if (oldVersion > 0 && oldVersion < 3) {
+        // Drop legacy `tile:lat,lon` entries so arterial-only `tile:a:…` keys
+        // never mix with older mixed-highway tile payloads.
+        const tx = (event.target as IDBOpenDBRequest).transaction;
+        try {
+          tx?.objectStore(OSM_IDB_TILE_STORE).clear();
+        } catch {
+          /* ignore */
+        }
       }
       if (!db.objectStoreNames.contains(OSM_IDB_LOCAL_STORE)) {
         const locals = db.createObjectStore(OSM_IDB_LOCAL_STORE, { keyPath: 'key' });
@@ -101,17 +120,22 @@ function roundCoord(value: number, decimals: number): number {
   return Math.round(value * f) / f;
 }
 
-/** Floors lat/lon onto the 0.5° grid and returns a stable tile key. */
+/** Floors lat/lon onto the 0.5° grid and returns a stable arterial-tier tile key. */
 export function osmTileKey(lat: number, lon: number, sizeDeg = OSM_TILE_SIZE_DEG): string {
   const tileLat = Math.floor(lat / sizeDeg) * sizeDeg;
   const tileLon = Math.floor(lon / sizeDeg) * sizeDeg;
   // One decimal is enough for 0.5° steps and keeps keys stable.
-  return `tile:${tileLat.toFixed(1)},${tileLon.toFixed(1)}`;
+  return `tile:${OSM_TILE_ROAD_FILTER}:${tileLat.toFixed(1)},${tileLon.toFixed(1)}`;
 }
 
-/** Parses `tile:lat,lon` back to the tile's south-west corner. */
+/**
+ * Parses `tile:a:lat,lon` (v3+) or legacy `tile:lat,lon` back to the tile's
+ * south-west corner. Legacy keys are accepted for bbox math only — they are
+ * never written after the v3 arterial-tier bump.
+ */
 export function parseOsmTileKey(key: string): { south: number; west: number } | null {
-  const match = /^tile:(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)$/.exec(key);
+  const match =
+    /^tile:(?:[a-z]+:)?(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)$/.exec(key);
   if (!match) return null;
   return { south: Number(match[1]), west: Number(match[2]) };
 }
@@ -154,6 +178,76 @@ export function tilesCoveringBBox(
     }
   }
   return keys;
+}
+
+/** Great-circle distance in km between two lat/lon points (WGS84 sphere). */
+export function haversineKm(
+  a: { lat: number; lon: number },
+  b: { lat: number; lon: number }
+): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(b.lat - a.lat);
+  const dLon = toRad(b.lon - a.lon);
+  const lat1 = toRad(a.lat);
+  const lat2 = toRad(b.lat);
+  const h =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) ** 2;
+  return 2 * 6371.0088 * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+
+/**
+ * True when the tile rectangle intersects a disk of `radiusKm` around `center`
+ * (closest-point-on-rect distance ≤ radius).
+ */
+export function tileIntersectsDisk(
+  tileKey: string,
+  center: Coordinates,
+  radiusKm: number,
+  sizeDeg = OSM_TILE_SIZE_DEG
+): boolean {
+  const bbox = osmTileBBox(tileKey, sizeDeg);
+  if (!bbox || !(radiusKm > 0)) return false;
+  const clampedLat = Math.min(Math.max(center.lat, bbox.south), bbox.north);
+  const clampedLon = Math.min(Math.max(center.lon, bbox.west), bbox.east);
+  return haversineKm(center, { lat: clampedLat, lon: clampedLon }) <= radiusKm;
+}
+
+/** Distance from `center` to the tile's geographic midpoint (km). */
+export function tileCenterDistanceKm(
+  tileKey: string,
+  center: Coordinates,
+  sizeDeg = OSM_TILE_SIZE_DEG
+): number {
+  const bbox = osmTileBBox(tileKey, sizeDeg);
+  if (!bbox) return Infinity;
+  return haversineKm(center, {
+    lat: (bbox.south + bbox.north) / 2,
+    lon: (bbox.west + bbox.east) / 2,
+  });
+}
+
+/**
+ * 0.5° tiles that intersect a search disk — drops AABB corner tiles that
+ * never touch the discovery radius (keeps 3+ hrs metro dumps sane).
+ */
+export function tilesCoveringDisk(
+  center: Coordinates,
+  radiusKm: number,
+  sizeDeg = OSM_TILE_SIZE_DEG
+): string[] {
+  if (!(radiusKm > 0) || !Number.isFinite(radiusKm)) return [];
+  const latDelta = radiusKm / 111.32;
+  const lonDelta =
+    radiusKm / (111.32 * Math.max(0.2, Math.cos((center.lat * Math.PI) / 180)));
+  const aabb = tilesCoveringBBox(
+    center.lat - latDelta,
+    center.lon - lonDelta,
+    center.lat + latDelta,
+    center.lon + lonDelta,
+    sizeDeg
+  );
+  return aabb.filter(key => tileIntersectsDisk(key, center, radiusKm, sizeDeg));
 }
 
 /** Tile coverage for a corridor ring (rotated polygon → AABB → 0.5° tiles). */
@@ -586,7 +680,8 @@ export async function readOsmTiles(
   const missing: string[] = [];
   for (const key of tileKeys) {
     const hit = await readOsmTileCache(key, now);
-    if (hit && Array.isArray(hit.elements) && hit.elements.length > 0) {
+    // Complete empty tiles count as hits (ocean / desert cells).
+    if (hit && Array.isArray(hit.elements)) {
       hits.set(key, hit);
     } else {
       missing.push(key);
@@ -602,7 +697,10 @@ export async function writeOsmTiles(
   complete = true
 ): Promise<void> {
   for (const [key, data] of tiles) {
-    if (!data?.elements?.length) continue;
+    if (!data || !Array.isArray(data.elements)) continue;
+    // Complete empty tiles (ocean / desert) are worth caching so coastal
+    // discovery does not re-query them; incomplete empties are skipped.
+    if (data.elements.length === 0 && !complete) continue;
     await writeOsmTileCache(key, data, now, complete);
   }
 }

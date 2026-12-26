@@ -15,7 +15,8 @@ import {
   readOsmCorridorCache,
   readOsmLocalCache,
   readOsmTiles,
-  tilesCoveringBBox,
+  tileCenterDistanceKm,
+  tilesCoveringDisk,
   tilesCoveringRing,
   writeOsmCorridorCacheWithBBox,
   writeOsmLocalCache,
@@ -67,6 +68,30 @@ export const OVERPASS_ATTEMPT_TIMEOUT_MS = 60_000;
  * (or failed fast), launch mirror N+1 in parallel.
  */
 export const OVERPASS_HEDGE_DELAY_MS = 7_000;
+
+/**
+ * Max in-flight Overpass tile fetches. Public mirrors rate-limit hard when
+ * cold metro discovery fans out 8–16+ bbox queries at once (429 / 504).
+ */
+export const OVERPASS_TILE_CONCURRENCY = 2;
+
+/**
+ * When more than this many 0.5° tiles are missing, fetch them individually
+ * under OVERPASS_TILE_CONCURRENCY instead of one giant multi-bbox union.
+ */
+export const WIDE_QUERY_TILE_THRESHOLD = 4;
+
+/** Per-tile retries after a full hedged mirror failure (429/504/timeout). */
+export const OVERPASS_TILE_MAX_ATTEMPTS = 3;
+
+/** Base backoff (ms) between tile retries; doubles each attempt. */
+export const OVERPASS_TILE_BACKOFF_MS = 1_500;
+
+/**
+ * Tiles farther than this fraction of the discovery radius from Start are
+ * treated as peripheral: failure after retries does not abort the search.
+ */
+export const PERIPHERAL_TILE_RADIUS_FRACTION = 0.72;
 
 /** Server-side Overpass query budget (seconds). */
 const SERVER_TIMEOUT_SECONDS = 45;
@@ -122,10 +147,11 @@ function borderControlAroundClause(center: Coordinates, radiusMeters: number): s
 }
 
 /**
- * Lean regional Overpass query for meetup-only discovery cold starts:
- * arterials within `radiusKm` of Start + local residential/unclassified near
- * Start + international border-control features (same round-trip). Same
- * highway filter as corridor routing (no wide unclassified bloat).
+ * Lean regional Overpass query for small meetup discovery cold starts
+ * (≤ WIDE_QUERY_TILE_THRESHOLD tiles): arterials within `radiusKm` of Start +
+ * local residential/unclassified near Start + international border-control
+ * features (same round-trip). Wide/metro discovery uses throttled per-tile
+ * fetches instead — a single around: over a cold metro dumps too much.
  */
 export function buildDiscoveryAroundOverpassQuery(
   center: Coordinates,
@@ -144,6 +170,42 @@ out skel qt;
   ${borderControlAroundClause(center, radiusMeters)}
 );
 out body;`;
+}
+
+/**
+ * Tiny discovery companion query: residential/unclassified near Start plus
+ * border-control features across the search radius. Used when regional roads
+ * come from throttled arterial tiles (no residential in those tiles).
+ */
+export function buildDiscoveryLocalsAndBordersQuery(
+  center: Coordinates,
+  radiusKm: number
+): string {
+  const radiusMeters = Math.max(1_000, Math.round(radiusKm * 1000));
+  return `[out:json][timeout:${SERVER_TIMEOUT_SECONDS}];
+(
+  ${localAroundClause(center)}
+);
+out body;
+>;
+out skel qt;
+(
+  ${borderControlAroundClause(center, radiusMeters)}
+);
+out body;`;
+}
+
+/** Single 0.5° arterial-only bbox query (no residential / unclassified). */
+export function buildArterialTileOverpassQuery(tileKey: string): string | null {
+  const bbox = osmTileBBox(tileKey);
+  if (!bbox) return null;
+  return `[out:json][timeout:${SERVER_TIMEOUT_SECONDS}];
+(
+  ${arterialBBoxClause(bbox)}
+);
+out body;
+>;
+out skel qt;`;
 }
 
 /**
@@ -212,6 +274,142 @@ out body;
 out skel qt;`;
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+/**
+ * Run async work over `items` with at most `concurrency` in flight.
+ * Deterministic order of results matches input order.
+ */
+export async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  const limit = Math.max(1, Math.floor(concurrency));
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+
+  async function runOne(): Promise<void> {
+    while (nextIndex < items.length) {
+      const index = nextIndex++;
+      results[index] = await worker(items[index], index);
+    }
+  }
+
+  const runners = Array.from({ length: Math.min(limit, items.length) }, () => runOne());
+  await Promise.all(runners);
+  return results;
+}
+
+export type TileFetchOutcome =
+  | { key: string; ok: true; data: OsmData }
+  | { key: string; ok: false; peripheral: boolean; reason: string };
+
+/**
+ * Fetch one arterial tile with hedged mirrors + exponential backoff on total
+ * failure. Empty ocean/desert tiles (0 elements) count as success with [].
+ */
+export async function fetchArterialTileWithRetry(
+  tileKey: string,
+  options?: {
+    maxAttempts?: number;
+    backoffMs?: number;
+    executeQuery?: (query: string) => Promise<OsmData | null>;
+  }
+): Promise<{ ok: true; data: OsmData } | { ok: false; reason: string }> {
+  const query = buildArterialTileOverpassQuery(tileKey);
+  if (!query) return { ok: false, reason: 'invalid tile key' };
+
+  const maxAttempts = options?.maxAttempts ?? OVERPASS_TILE_MAX_ATTEMPTS;
+  const backoffMs = options?.backoffMs ?? OVERPASS_TILE_BACKOFF_MS;
+  const execute =
+    options?.executeQuery ??
+    ((q: string) => executeHedgedOverpassQuery(q, { acceptEmpty: true }));
+
+  let lastReason = 'unknown';
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const data = await execute(query);
+    if (data && Array.isArray(data.elements)) {
+      // Empty is valid (ocean / unmapped desert cell).
+      return { ok: true, data };
+    }
+    lastReason = data == null ? 'mirror failure' : 'invalid payload';
+    if (attempt < maxAttempts) {
+      const delay = backoffMs * 2 ** (attempt - 1);
+      console.log(
+        `  - Tile ${tileKey} attempt ${attempt}/${maxAttempts} failed (${lastReason}); ` +
+          `backing off ${delay}ms…`
+      );
+      await sleep(delay);
+    }
+  }
+  return { ok: false, reason: lastReason };
+}
+
+/**
+ * Throttled arterial tile fan-out for wide discovery / long corridors.
+ * Peripheral tiles may fail without aborting the whole search.
+ */
+export async function fetchMissingArterialTiles(
+  tileKeys: readonly string[],
+  options?: {
+    concurrency?: number;
+    center?: Coordinates;
+    radiusKm?: number;
+    executeQuery?: (query: string) => Promise<OsmData | null>;
+  }
+): Promise<{
+  hits: Map<string, OsmData>;
+  failed: string[];
+  outcomes: TileFetchOutcome[];
+}> {
+  const concurrency = options?.concurrency ?? OVERPASS_TILE_CONCURRENCY;
+  // Fetch nearer tiles first so a mid-search abort still has a usable core.
+  const ordered = [...tileKeys].sort((a, b) => {
+    if (!options?.center) return 0;
+    return (
+      tileCenterDistanceKm(a, options.center) - tileCenterDistanceKm(b, options.center)
+    );
+  });
+
+  const peripheralRadius =
+    options?.center && options.radiusKm != null && options.radiusKm > 0
+      ? options.radiusKm * PERIPHERAL_TILE_RADIUS_FRACTION
+      : null;
+
+  const outcomes = await mapWithConcurrency(ordered, concurrency, async key => {
+    const result = await fetchArterialTileWithRetry(key, {
+      executeQuery: options?.executeQuery,
+    });
+    const peripheral =
+      peripheralRadius != null && options?.center
+        ? tileCenterDistanceKm(key, options.center) > peripheralRadius
+        : false;
+
+    if (result.ok) {
+      return { key, ok: true as const, data: result.data };
+    }
+    console.log(
+      `  - ⚠️ Tile ${key} failed after retries (${result.reason})` +
+        `${peripheral ? ' [peripheral — continuing]' : ''}`
+    );
+    return { key, ok: false as const, peripheral, reason: result.reason };
+  });
+
+  const hits = new Map<string, OsmData>();
+  const failed: string[] = [];
+  for (const outcome of outcomes) {
+    if (outcome.ok) {
+      hits.set(outcome.key, outcome.data);
+    } else {
+      failed.push(outcome.key);
+    }
+  }
+  return { hits, failed, outcomes };
+}
+
 const roadDataCache = new Map<string, CacheEntry>();
 
 /** Clears the in-memory Overpass response cache (tests + live benchmarks). */
@@ -239,6 +437,11 @@ function isRetryableStatus(status: number): boolean {
 
 function isValidOsmPayload(data: OsmData | null | undefined): data is OsmData {
   return !!data && Array.isArray(data.elements) && data.elements.length > 0;
+}
+
+function mergeBundled(a: OsmData | null, b: OsmData | null): OsmData | null {
+  if (!a && !b) return null;
+  return { elements: mergeOsmElements(a?.elements, b?.elements) };
 }
 
 type HedgeAttemptResult =
@@ -316,11 +519,17 @@ export async function executeHedgedOverpassQuery(
     endpoints?: readonly string[];
     hedgeDelayMs?: number;
     attemptTimeoutMs?: number;
+    /**
+     * When true, HTTP 200 with `elements: []` wins (ocean / empty desert
+     * arterial tiles). Default false so stub/empty planet mirrors still fail.
+     */
+    acceptEmpty?: boolean;
   }
 ): Promise<OsmData | null> {
   const endpoints = options?.endpoints ?? OVERPASS_ENDPOINTS;
   const hedgeDelayMs = options?.hedgeDelayMs ?? OVERPASS_HEDGE_DELAY_MS;
   const attemptTimeoutMs = options?.attemptTimeoutMs ?? OVERPASS_ATTEMPT_TIMEOUT_MS;
+  const acceptEmpty = options?.acceptEmpty === true;
   const body = `data=${encodeURIComponent(query)}`;
 
   if (endpoints.length === 0) return null;
@@ -403,6 +612,15 @@ export async function executeHedgedOverpassQuery(
             return;
           }
 
+          // Ocean / empty desert tile: accept an explicit empty JSON body.
+          if (acceptEmpty && result.reason === '0 elements') {
+            console.log(
+              `  - ✅ Overpass empty tile via ${endpoint} (accepted as complete).`
+            );
+            finish({ elements: [] });
+            return;
+          }
+
           if (result.reason !== 'aborted') {
             console.log(
               `  - Overpass ${endpoint} failed (${result.reason}); ` +
@@ -451,7 +669,11 @@ class OsmClient {
    * Regional arterial fetch around a meetup point for destination-optional
    * drive discovery. Reuses the same 0.5° IndexedDB tile cache as corridor
    * routing (complete bbox tiles only) plus a local residential/unclassified
-   * buffer at Start — no wide unclassified bloat.
+   * buffer at Start — no wide residential / unclassified bloat.
+   *
+   * Wide/metro radii (> WIDE_QUERY_TILE_THRESHOLD disk tiles) fetch arterials
+   * per-tile with OVERPASS_TILE_CONCURRENCY and continue when peripheral tiles
+   * fail after backoff. Small radii still use a single around: query.
    */
   async fetchRoadDataAround(
     center: Coordinates,
@@ -472,11 +694,11 @@ class OsmClient {
       return memHit.data;
     }
 
-    const bbox = bboxAroundPoint(center, radiusKm);
-    const tileKeys = tilesCoveringBBox(bbox.south, bbox.west, bbox.north, bbox.east);
+    const tileKeys = tilesCoveringDisk(center, radiusKm);
     const { hits: tileHits, missing: missingTileKeys } = await readOsmTiles(tileKeys);
     const cachedLocal = await readOsmLocalCache(center);
-    const needLocal = !cachedLocal;
+    const needLocal = !(cachedLocal && cachedLocal.elements.length > 0);
+    const wideQuery = tileKeys.length > WIDE_QUERY_TILE_THRESHOLD;
 
     if (missingTileKeys.length === 0 && !needLocal) {
       const mergedElements = mergeOsmElements(
@@ -485,7 +707,7 @@ class OsmClient {
       );
       if (mergedElements.length > 0) {
         console.log(
-          `  - ✅ Discovery tile cache hit (${tileKeys.length} tiles, ` +
+          `  - ✅ Discovery tile cache hit (${tileKeys.length} disk tiles, ` +
             `${mergedElements.length} elements, 0 network).`
         );
         const data: OsmData = { elements: mergedElements };
@@ -498,72 +720,111 @@ class OsmClient {
 
     console.log(
       `  - Discovery radius ${radiusKm.toFixed(0)} km; ` +
-        `tiles=${tileKeys.length} cached=${tileHits.size} missing=${missingTileKeys.length}` +
-        `${coldStart ? ' (cold around:)' : ''}`
+        `diskTiles=${tileKeys.length} cached=${tileHits.size} missing=${missingTileKeys.length}` +
+        `${coldStart ? ' (cold)' : ''}` +
+        `${wideQuery ? ' [throttled tiles]' : ''}`
     );
 
-    let fetched: OsmData | null = null;
-    if (coldStart) {
-      // Prefer a single around: arterial query on true cold starts — much
-      // leaner than unioning every 0.5° tile AABB (coastal circles otherwise
-      // pull million-element payloads). Partition into tiles afterward so
-      // nearby Start→End searches still reuse the cache.
+    const partitionedFresh = new Map<string, OsmCacheData>();
+    let freshLocals: OsmCacheData = { elements: [] };
+    let bundledFetch: OsmData | null = null;
+
+    if (!wideQuery && coldStart) {
+      // Small radius: one around: query is leaner than N tile round-trips.
       const aroundQuery = buildDiscoveryAroundOverpassQuery(center, radiusKm);
       console.log('  - Executing discovery Overpass query (around: arterials + start locals)...');
-      fetched = await executeHedgedOverpassQuery(aroundQuery);
+      bundledFetch = await executeHedgedOverpassQuery(aroundQuery);
+      if (isValidOsmPayload(bundledFetch)) {
+        const partitioned = partitionArterialsIntoTiles(bundledFetch.elements, tileKeys);
+        for (const [k, v] of partitioned) partitionedFresh.set(k, v);
+        // around: fills are incomplete relative to each tile AABB.
+        await writeOsmTiles(partitioned, Date.now(), false);
+        freshLocals = extractLocalElements(bundledFetch.elements);
+        if (freshLocals.elements.length > 0) {
+          await writeOsmLocalCache(center, freshLocals);
+        }
+      } else if (tileHits.size === 0) {
+        return null;
+      }
     } else {
-      const partialQuery = buildPartialOverpassQuery({
-        missingTileKeys,
-        fetchLocalStart: needLocal,
-        fetchLocalEnd: false,
-        startCoords: center,
-        endCoords: center,
-      });
-      if (partialQuery) {
-        console.log(
-          `  - Executing discovery Overpass query ` +
-            `(${missingTileKeys.length} missing tiles` +
-            `${needLocal ? ' + start locals' : ''})...`
-        );
-        fetched = await executeHedgedOverpassQuery(partialQuery);
-      }
-    }
-
-    if (isValidOsmPayload(fetched)) {
-      const tilesToWrite = coldStart ? tileKeys : missingTileKeys;
-      if (tilesToWrite.length > 0) {
-        const partitioned = partitionArterialsIntoTiles(fetched.elements, tilesToWrite);
-        // around: fills are incomplete relative to each tile AABB; bbox
-        // backfills are complete and safe to reuse across corridors.
-        await writeOsmTiles(partitioned, Date.now(), !coldStart);
-      }
-      if (coldStart || needLocal) {
-        const locals = extractLocalElements(fetched.elements);
-        if (locals.elements.length > 0) {
-          await writeOsmLocalCache(center, locals);
+      // Wide / partial: throttle arterial tiles; locals+borders are a tiny extra.
+      if (missingTileKeys.length > 0) {
+        if (missingTileKeys.length > WIDE_QUERY_TILE_THRESHOLD || wideQuery) {
+          console.log(
+            `  - Fetching ${missingTileKeys.length} arterial tiles ` +
+              `(concurrency ${OVERPASS_TILE_CONCURRENCY})…`
+          );
+          const tileFetch = await fetchMissingArterialTiles(missingTileKeys, {
+            center,
+            radiusKm,
+          });
+          for (const [tileKey, data] of tileFetch.hits) {
+            if (data.elements.length === 0) {
+              partitionedFresh.set(tileKey, { elements: [] });
+              await writeOsmTiles(new Map([[tileKey, { elements: [] }]]), Date.now(), true);
+              continue;
+            }
+            const partitioned = partitionArterialsIntoTiles(data.elements, [tileKey]);
+            for (const [k, v] of partitioned) partitionedFresh.set(k, v);
+            await writeOsmTiles(partitioned, Date.now(), true);
+          }
+          const criticalFailures = tileFetch.outcomes.filter(
+            o => !o.ok && !o.peripheral
+          );
+          if (
+            tileHits.size === 0 &&
+            partitionedFresh.size === 0 &&
+            criticalFailures.length > 0
+          ) {
+            console.log('  - ❌ Critical discovery tiles failed; aborting.');
+            return null;
+          }
+        } else {
+          const partialQuery = buildPartialOverpassQuery({
+            missingTileKeys,
+            fetchLocalStart: false,
+            fetchLocalEnd: false,
+            startCoords: center,
+            endCoords: center,
+          });
+          if (partialQuery) {
+            console.log(
+              `  - Executing discovery Overpass query (${missingTileKeys.length} missing tiles)...`
+            );
+            bundledFetch = await executeHedgedOverpassQuery(partialQuery);
+            if (isValidOsmPayload(bundledFetch)) {
+              const partitioned = partitionArterialsIntoTiles(
+                bundledFetch.elements,
+                missingTileKeys
+              );
+              for (const [k, v] of partitioned) partitionedFresh.set(k, v);
+              await writeOsmTiles(partitioned, Date.now(), true);
+            }
+          }
         }
       }
-    } else if (tileHits.size === 0) {
-      return null;
+
+      if (needLocal || coldStart) {
+        const localQuery = buildDiscoveryLocalsAndBordersQuery(center, radiusKm);
+        console.log('  - Fetching start locals + border-control features…');
+        const localFetch = await executeHedgedOverpassQuery(localQuery);
+        if (isValidOsmPayload(localFetch)) {
+          freshLocals = extractLocalElements(localFetch.elements);
+          if (freshLocals.elements.length > 0) {
+            await writeOsmLocalCache(center, freshLocals);
+          }
+          // Border-control nodes/ways (not local highways) still needed in merge.
+          bundledFetch = mergeBundled(bundledFetch, localFetch);
+        }
+      }
     }
-
-    const tilesForPartition = coldStart ? tileKeys : missingTileKeys;
-    const partitionedFresh =
-      isValidOsmPayload(fetched) && tilesForPartition.length > 0
-        ? partitionArterialsIntoTiles(fetched.elements, tilesForPartition)
-        : new Map<string, OsmCacheData>();
-
-    const freshLocals =
-      isValidOsmPayload(fetched) && (coldStart || needLocal)
-        ? extractLocalElements(fetched.elements)
-        : { elements: [] as any[] };
 
     const mergedElements = mergeOsmElements(
       ...[...tileHits.values()].map(t => t.elements),
       ...[...partitionedFresh.values()].map(t => t.elements),
       cachedLocal?.elements,
       freshLocals.elements,
-      isValidOsmPayload(fetched) ? fetched.elements : null
+      isValidOsmPayload(bundledFetch) ? bundledFetch.elements : null
     );
 
     if (mergedElements.length === 0) return null;
@@ -700,13 +961,86 @@ class OsmClient {
     const coldStart =
       tileHits.size === 0 && missingTileKeys.length === coverage.tileKeys.length;
 
-    let fetched: OsmData | null;
+    let fetched: OsmData | null = null;
+    const partitionedFresh = new Map<string, OsmCacheData>();
+    let usedThrottledTiles = false;
+
     if (coldStart) {
       const overpassQuery = buildScenicOverpassQuery(startCoords, endCoords, corridor);
       console.log(
         '  - Executing Overpass query (rotated corridor + scoped residential/unclassified)...'
       );
       fetched = await executeHedgedOverpassQuery(overpassQuery);
+      if (isValidOsmPayload(fetched)) {
+        await this.persistFetchedPieces({
+          fetched,
+          tileKeysToFill: coverage.tileKeys,
+          startCoords,
+          endCoords,
+          writeLocalStart: true,
+          writeLocalEnd: true,
+          tilesComplete: false,
+        });
+        const partitioned = partitionArterialsIntoTiles(fetched.elements, coverage.tileKeys);
+        for (const [k, v] of partitioned) partitionedFresh.set(k, v);
+      }
+    } else if (missingTileKeys.length > WIDE_QUERY_TILE_THRESHOLD) {
+      // Long corridors: never blast 8–16 tile bboxes in one Overpass POST.
+      usedThrottledTiles = true;
+      console.log(
+        `  - Fetching ${missingTileKeys.length} missing arterial tiles ` +
+          `(concurrency ${OVERPASS_TILE_CONCURRENCY})…`
+      );
+      const mid = {
+        lat: (startCoords.lat + endCoords.lat) / 2,
+        lon: (startCoords.lon + endCoords.lon) / 2,
+      };
+      const tileFetch = await fetchMissingArterialTiles(missingTileKeys, {
+        center: mid,
+        radiusKm: Math.max(
+          1,
+          (corridor.chordMeters / 1000) * 0.5 + corridor.halfWidthMeters / 1000
+        ),
+      });
+      for (const [tileKey, data] of tileFetch.hits) {
+        if (data.elements.length === 0) {
+          partitionedFresh.set(tileKey, { elements: [] });
+          await writeOsmTiles(new Map([[tileKey, { elements: [] }]]), Date.now(), true);
+          continue;
+        }
+        const partitioned = partitionArterialsIntoTiles(data.elements, [tileKey]);
+        for (const [k, v] of partitioned) partitionedFresh.set(k, v);
+        await writeOsmTiles(partitioned, Date.now(), true);
+      }
+
+      if (needLocalStart || needLocalEnd) {
+        const localQuery = buildPartialOverpassQuery({
+          missingTileKeys: [],
+          fetchLocalStart: needLocalStart,
+          fetchLocalEnd: needLocalEnd,
+          startCoords,
+          endCoords,
+        });
+        if (localQuery) {
+          console.log('  - Fetching endpoint locals…');
+          fetched = await executeHedgedOverpassQuery(localQuery);
+          if (isValidOsmPayload(fetched)) {
+            await this.persistFetchedPieces({
+              fetched,
+              tileKeysToFill: [],
+              startCoords,
+              endCoords,
+              writeLocalStart: needLocalStart,
+              writeLocalEnd: needLocalEnd,
+              tilesComplete: true,
+            });
+          }
+        }
+      }
+
+      if (tileHits.size === 0 && partitionedFresh.size === 0) {
+        return null;
+      }
     } else {
       const partialQuery = buildPartialOverpassQuery({
         missingTileKeys,
@@ -725,9 +1059,22 @@ class OsmClient {
           `${needLocalStart || needLocalEnd ? ' + endpoint locals' : ''})...`
       );
       fetched = await executeHedgedOverpassQuery(partialQuery);
+      if (isValidOsmPayload(fetched)) {
+        await this.persistFetchedPieces({
+          fetched,
+          tileKeysToFill: missingTileKeys,
+          startCoords,
+          endCoords,
+          writeLocalStart: needLocalStart,
+          writeLocalEnd: needLocalEnd,
+          tilesComplete: true,
+        });
+        const partitioned = partitionArterialsIntoTiles(fetched.elements, missingTileKeys);
+        for (const [k, v] of partitioned) partitionedFresh.set(k, v);
+      }
     }
 
-    if (!isValidOsmPayload(fetched)) {
+    if (!isValidOsmPayload(fetched) && partitionedFresh.size === 0) {
       // Partial network failure: still return whatever cached tiles we have.
       if (tileHits.size > 0) {
         const fallback = mergeOsmElements(
@@ -744,38 +1091,23 @@ class OsmClient {
       return null;
     }
 
-    await this.persistFetchedPieces({
-      fetched,
-      tileKeysToFill: coldStart ? coverage.tileKeys : missingTileKeys,
-      startCoords,
-      endCoords,
-      writeLocalStart: coldStart || needLocalStart,
-      writeLocalEnd: coldStart || needLocalEnd,
-      // Polygon cold fills are incomplete; bbox backfills are complete.
-      tilesComplete: !coldStart,
-    });
-
-    // Assemble the response from cache hits + the fresh fetch (works with or
-    // without IndexedDB — Node benchmarks / private browsing get the raw fetch).
-    const partitionedFresh =
-      (coldStart ? coverage.tileKeys : missingTileKeys).length > 0
-        ? partitionArterialsIntoTiles(
-            fetched.elements,
-            coldStart ? coverage.tileKeys : missingTileKeys
-          )
-        : new Map<string, OsmCacheData>();
-
-    const freshLocals = extractLocalElements(fetched.elements);
+    const freshLocals = isValidOsmPayload(fetched)
+      ? extractLocalElements(fetched.elements)
+      : { elements: [] as unknown[] };
     const mergedElements = mergeOsmElements(
       coveringRegion?.elements,
       ...[...tileHits.values()].map(t => t.elements),
       ...[...partitionedFresh.values()].map(t => t.elements),
       cachedLocalStart?.elements,
       cachedLocalEnd?.elements,
-      coldStart || needLocalStart || needLocalEnd ? freshLocals.elements : null,
+      coldStart || needLocalStart || needLocalEnd || usedThrottledTiles
+        ? freshLocals.elements
+        : null,
       // Absolute fallback: never drop a successful Overpass payload in Node.
-      fetched.elements
+      isValidOsmPayload(fetched) ? fetched.elements : null
     );
+
+    if (mergedElements.length === 0) return null;
 
     const data: OsmData = { elements: mergedElements };
     rememberMemoryCache(key, data);

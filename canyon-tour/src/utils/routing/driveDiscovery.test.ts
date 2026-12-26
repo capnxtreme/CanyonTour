@@ -19,6 +19,7 @@ import {
   scoreBreakfastPoi,
   type BreakfastPoi,
 } from '../../services/osm/breakfastPois';
+import { isInUnitedStates } from '../../services/osm/internationalBorder';
 import { buildRoadGraph } from './roadGraph';
 import type { GraphPath } from './graphRouter';
 import type { Coordinates } from '../../types';
@@ -332,6 +333,196 @@ describe('DRIVE_LENGTH_SPECS', () => {
   });
 });
 
+describe('international border guard (discovery)', () => {
+  test('excludes corridors that cross barrier=border_control into another country', async () => {
+    // Meetup start in the US (Hooleys-like). Two long twisty arms:
+    //   • North — stays in the US (should be discoverable)
+    //   • South — crosses a border_control node then continues into Mexico
+    //     (must never be selected as a discovery route or breakfast dest)
+    const start = { lat: 32.737, lon: -116.94 };
+    const elements: any[] = [];
+    const addNode = (id: number, lat: number, lon: number, tags?: Record<string, string>) => {
+      elements.push({ type: 'node', id, lat, lon, ...(tags ? { tags } : {}) });
+    };
+
+    addNode(1, start.lat, start.lon);
+
+    // Dense modest zigzags so °/km lands in the flowing-canyon band under
+    // physically true twistiness (sparse huge wobbles score like suburbia).
+    // North US canyon arm (~130 km / ~80 mi of secondary).
+    const northIds = [1];
+    for (let i = 1; i <= 200; i++) {
+      const id = 1000 + i;
+      const distDeg = i * 0.006;
+      const zig = i % 2 === 1 ? 0.0035 : 0;
+      addNode(id, start.lat + distDeg, start.lon + zig);
+      northIds.push(id);
+    }
+    elements.push({
+      type: 'way',
+      id: 10,
+      nodes: northIds,
+      tags: {
+        highway: 'secondary',
+        lanes: '2',
+        surface: 'asphalt',
+        maxspeed: '50 mph',
+        name: 'North Canyon Rd',
+      },
+    });
+
+    // South arm: US approach → border_control → Mexico highway (Tecate-like).
+    // Dense zigzags so that *without* the border guard this would be a
+    // discoverable 2-hr canyon; the guard must keep it from being selected.
+    const BORDER_NODE = 9999;
+    const southIds = [1];
+    for (let i = 1; i <= 24; i++) {
+      const id = 2000 + i;
+      const lat = start.lat - i * 0.006;
+      const zig = i % 2 === 1 ? 0.003 : 0;
+      addNode(id, lat, start.lon + 0.3 + zig);
+      southIds.push(id);
+    }
+    addNode(BORDER_NODE, 32.576, -116.627, {
+      barrier: 'border_control',
+      name: 'Test Port of Entry',
+    });
+    southIds.push(BORDER_NODE);
+    for (let i = 1; i <= 180; i++) {
+      const id = 3000 + i;
+      // Deep into Mexico along a Tecate-like corridor.
+      const lat = 32.57 - i * 0.006;
+      const zig = i % 2 === 1 ? 0.0035 : 0;
+      addNode(id, lat, -116.627 + zig);
+      southIds.push(id);
+    }
+    elements.push({
+      type: 'way',
+      id: 20,
+      nodes: southIds,
+      tags: {
+        highway: 'primary',
+        lanes: '2',
+        surface: 'asphalt',
+        maxspeed: '55 mph',
+        name: 'Foreign Border Highway',
+      },
+    });
+
+    const mexicoCafe: BreakfastPoi = {
+      id: 'mx-cafe',
+      name: 'Café Tecate',
+      coordinates: { lat: 32.567, lon: -116.628 },
+      kind: 'cafe',
+      cuisine: 'coffee',
+      addrCountry: 'MX',
+      addrCity: 'Tecate',
+    };
+    const usCafe: BreakfastPoi = {
+      id: 'us-cafe',
+      name: 'Canyon Coffee',
+      coordinates: { lat: 33.1, lon: -116.9 },
+      kind: 'cafe',
+      cuisine: 'coffee;breakfast',
+      addrCountry: 'US',
+      addrCity: 'Julian',
+    };
+
+    const options = await generateDiscoveredDriveOptions(
+      { elements },
+      start,
+      {
+        driveLength: '2hrs',
+        finishMode: 'breakfast',
+        breakfastPois: [mexicoCafe, usCafe],
+        skipBreakfastFetch: true,
+        maxCorridors: 6,
+        originName: 'Hooleys Test',
+      }
+    );
+
+    expect(options.length).toBeGreaterThanOrEqual(1);
+
+    for (const option of options) {
+      // Never route onto the foreign highway or finish in Mexico.
+      expect(option.prominentRoads?.join(' ') ?? '').not.toMatch(/Foreign Border Highway/i);
+      expect(option.destinationName ?? '').not.toMatch(/Tecate/i);
+      expect(option.destinationBadge ?? '').not.toMatch(/Tecate/i);
+      expect(option.end).toBeDefined();
+      if (option.end) {
+        expect(isInUnitedStates(option.end)).toBe(true);
+      }
+      for (const pt of option.pathGeometry ?? []) {
+        expect(isInUnitedStates(pt)).toBe(true);
+      }
+    }
+
+    // Mexico café must never be chosen; US café or overlook only.
+    expect(options.every(o => o.destinationName !== 'Café Tecate, Tecate, CA')).toBe(true);
+  });
+
+  test('inland Border Patrol barrier=border_control does not block US corridors', async () => {
+    // CA-79-style: barrier=border_control mid-corridor but both sides still in US.
+    const start = { lat: 32.9, lon: -116.85 };
+    const elements: any[] = [];
+    const addNode = (id: number, lat: number, lon: number, tags?: Record<string, string>) => {
+      elements.push({ type: 'node', id, lat, lon, ...(tags ? { tags } : {}) });
+    };
+    addNode(1, start.lat, start.lon);
+    const ids = [1];
+    for (let i = 1; i <= 200; i++) {
+      const id = 1000 + i;
+      const distDeg = i * 0.006;
+      const zig = i % 2 === 1 ? 0.0035 : 0;
+      const lat = start.lat + distDeg;
+      const lon = start.lon + 0.05 + zig;
+      if (i === 100) {
+        addNode(8888, lat, lon, {
+          barrier: 'border_control',
+          operator: 'U.S. Border Patrol',
+        });
+        ids.push(8888);
+      } else {
+        addNode(id, lat, lon);
+        ids.push(id);
+      }
+    }
+    elements.push({
+      type: 'way',
+      id: 50,
+      nodes: ids,
+      tags: {
+        highway: 'primary',
+        lanes: '2',
+        surface: 'asphalt',
+        maxspeed: '55 mph',
+        name: 'Inland State Highway',
+      },
+    });
+
+    const options = await generateDiscoveredDriveOptions(
+      { elements },
+      start,
+      {
+        driveLength: '2hrs',
+        finishMode: 'breakfast',
+        breakfastPois: [],
+        skipBreakfastFetch: true,
+        maxCorridors: 3,
+        originName: 'Inland Meetup',
+      }
+    );
+
+    expect(options.length).toBeGreaterThanOrEqual(1);
+    expect(options.some(o => (o.prominentRoads ?? []).join(' ').includes('Inland State Highway'))).toBe(
+      true
+    );
+    for (const option of options) {
+      if (option.end) expect(isInUnitedStates(option.end)).toBe(true);
+    }
+  });
+});
+
 describe('discoverCanyonCorridors on a star network', () => {
   test('returns angularly distinct corridors when multiple arms exist', () => {
     const elements: any[] = [];
@@ -340,11 +531,13 @@ describe('discoverCanyonCorridors on a star network', () => {
     };
     addNode(1, 32.7, -116.9);
 
+    // Stay inside the US polygon (a due-south arm from 32.7°N near San Diego
+    // would cross into Mexico and be correctly rejected by the border guard).
     const arms: Array<{ bearing: number; wayId: number; name: string }> = [
       { bearing: 0, wayId: 10, name: 'North Canyon' },
-      { bearing: 90, wayId: 20, name: 'East Canyon' },
-      { bearing: 180, wayId: 30, name: 'South Canyon' },
-      { bearing: 270, wayId: 40, name: 'West Canyon' },
+      { bearing: 45, wayId: 20, name: 'Northeast Canyon' },
+      { bearing: 90, wayId: 30, name: 'East Canyon' },
+      { bearing: 315, wayId: 40, name: 'Northwest Canyon' },
     ];
 
     for (const arm of arms) {

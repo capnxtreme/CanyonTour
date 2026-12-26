@@ -2,6 +2,7 @@ import { Coordinates } from '../../types';
 import { calculateDistance } from './geoUtils';
 import { getRoadSuitability } from '../../services/osm/roadSuitability';
 import { twistinessCalculator } from '../../services/osm/twistinessCalculator';
+import { splitNodeChainAtBarriers } from '../../services/osm/internationalBorder';
 
 /**
  * Topology-based road graph built from raw OSM (Overpass) data.
@@ -67,10 +68,23 @@ const DRIVABLE_HIGHWAYS = new Set([
   'motorway_link', 'trunk_link', 'primary_link', 'secondary_link', 'tertiary_link',
 ]);
 
-export function buildRoadGraph(osmData: { elements: any[] }): RoadGraph {
+export interface BuildRoadGraphOptions {
+  /**
+   * Node IDs that sever connectivity (international border crossings).
+   * Ways are split and the barrier node is dropped so each side becomes its
+   * own disconnected chain — Dijkstra cannot cross.
+   */
+  splitAtNodeIds?: Set<number>;
+}
+
+export function buildRoadGraph(
+  osmData: { elements: any[] },
+  options: BuildRoadGraphOptions = {}
+): RoadGraph {
   const nodes = new Map<number, GraphNode>();
   const edges = new Map<string, GraphEdge>();
   const adjacency = new Map<number, AdjacencyEntry[]>();
+  const splitAt = options.splitAtNodeIds ?? new Set<number>();
 
   const nodeCoords = new Map<number, Coordinates>();
   for (const element of osmData.elements) {
@@ -87,11 +101,21 @@ export function buildRoadGraph(osmData: { elements: any[] }): RoadGraph {
     return !getRoadSuitability(element.tags).exclude;
   });
 
-  // Junction detection: a node used by 2+ suitable ways, or used twice within
-  // one way (self-intersection/loop), is a graph vertex. Way endpoints always are.
-  const nodeUsage = new Map<number, number>();
+  // Expand ways into barrier-severed chains before junction detection so
+  // foreign-side stubs never share connectivity with the start side.
+  const wayChains: Array<{ way: any; nodes: number[] }> = [];
   for (const way of suitableWays) {
-    for (const nodeId of way.nodes) {
+    const raw = (way.nodes as number[]).filter((id: number) => nodeCoords.has(id));
+    for (const chain of splitNodeChainAtBarriers(raw, splitAt)) {
+      if (chain.length >= 2) wayChains.push({ way, nodes: chain });
+    }
+  }
+
+  // Junction detection: a node used by 2+ chains, or used twice within
+  // one chain (self-intersection/loop), is a graph vertex. Way endpoints always are.
+  const nodeUsage = new Map<number, number>();
+  for (const { nodes: chain } of wayChains) {
+    for (const nodeId of chain) {
       nodeUsage.set(nodeId, (nodeUsage.get(nodeId) || 0) + 1);
     }
   }
@@ -103,20 +127,19 @@ export function buildRoadGraph(osmData: { elements: any[] }): RoadGraph {
     adjacency.get(from)!.push({ edgeId, neighbor: to });
   };
 
-  for (const way of suitableWays) {
-    const wayNodes: number[] = way.nodes.filter((id: number) => nodeCoords.has(id));
-    if (wayNodes.length < 2) continue;
+  for (const { way, nodes: chainNodes } of wayChains) {
+    if (chainNodes.length < 2) continue;
 
     const suitability = getRoadSuitability(way.tags);
     const oneway = parseOneway(way.tags);
 
-    // Split the way into segments at junction nodes.
+    // Split the chain into segments at junction nodes.
     let segmentStart = 0;
-    for (let i = 1; i < wayNodes.length; i++) {
-      const isLast = i === wayNodes.length - 1;
-      if (!isLast && !isJunction(wayNodes[i])) continue;
+    for (let i = 1; i < chainNodes.length; i++) {
+      const isLast = i === chainNodes.length - 1;
+      if (!isLast && !isJunction(chainNodes[i])) continue;
 
-      const segmentNodeIds = wayNodes.slice(segmentStart, i + 1);
+      const segmentNodeIds = chainNodes.slice(segmentStart, i + 1);
       segmentStart = i;
       if (segmentNodeIds.length < 2) continue;
 

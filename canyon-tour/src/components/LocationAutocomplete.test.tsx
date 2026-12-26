@@ -1,8 +1,19 @@
+/** @vitest-environment jsdom */
 import React from 'react';
-import { render, screen, waitFor, fireEvent } from '@testing-library/react';
+import { act, render, screen, fireEvent } from '@testing-library/react';
 import LocationAutocomplete from './LocationAutocomplete';
 
+/** Debounce in LocationAutocomplete is 350ms — advance past it under fake timers. */
+const DEBOUNCE_MS = 400;
+
+async function flushDebounce(): Promise<void> {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(DEBOUNCE_MS);
+  });
+}
+
 beforeEach(() => {
+  vi.useFakeTimers();
   vi.stubGlobal(
     'fetch',
     vi.fn().mockResolvedValue({
@@ -29,6 +40,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 describe('LocationAutocomplete', () => {
@@ -43,14 +55,10 @@ describe('LocationAutocomplete', () => {
     rerender(
       <LocationAutocomplete id="start" label="Start" value="Jamul" onChange={onChange} />
     );
+    await flushDebounce();
 
-    await waitFor(
-      () => {
-        expect(fetch).toHaveBeenCalled();
-        expect(screen.getByRole('listbox')).toBeInTheDocument();
-      },
-      { timeout: 2000 }
-    );
+    expect(fetch).toHaveBeenCalled();
+    expect(screen.getByRole('listbox')).toBeInTheDocument();
 
     const requestedUrl = (fetch as ReturnType<typeof vi.fn>).mock.calls[0][0] as string;
     expect(requestedUrl).toContain('nominatim.openstreetmap.org');
@@ -67,10 +75,7 @@ describe('LocationAutocomplete', () => {
     rerender(
       <LocationAutocomplete id="start" label="Start" value="Jamul" onChange={vi.fn()} />
     );
-
-    await waitFor(() => {
-      expect(screen.getByRole('listbox')).toBeInTheDocument();
-    }, { timeout: 2000 });
+    await flushDebounce();
 
     const listbox = screen.getByRole('listbox');
     const input = screen.getByRole('combobox');
@@ -103,14 +108,9 @@ describe('LocationAutocomplete', () => {
         onChange={onChange}
       />
     );
+    await flushDebounce();
 
-    await waitFor(
-      () => {
-        expect(fetch).toHaveBeenCalled();
-      },
-      { timeout: 2000 }
-    );
-
+    expect(fetch).toHaveBeenCalled();
     const requestedUrl = (fetch as ReturnType<typeof vi.fn>).mock.calls[0][0] as string;
     expect(requestedUrl).toContain('countrycodes=us');
     expect(requestedUrl).toContain('viewbox=');
@@ -127,7 +127,7 @@ describe('LocationAutocomplete', () => {
       />
     );
 
-    await new Promise(resolve => setTimeout(resolve, 500));
+    await flushDebounce();
     expect(fetch).not.toHaveBeenCalled();
     expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
     unmount();
@@ -140,7 +140,7 @@ describe('LocationAutocomplete', () => {
         onChange={vi.fn()}
       />
     );
-    await new Promise(resolve => setTimeout(resolve, 500));
+    await flushDebounce();
     expect(fetch).not.toHaveBeenCalled();
     expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
   });
@@ -187,14 +187,9 @@ describe('LocationAutocomplete', () => {
         onChange={vi.fn()}
       />
     );
+    await flushDebounce();
 
-    await waitFor(
-      () => {
-        expect(screen.getByRole('listbox')).toBeInTheDocument();
-      },
-      { timeout: 2000 }
-    );
-
+    expect(screen.getByRole('listbox')).toBeInTheDocument();
     expect(screen.getByText(/Hooley's Public House/)).toBeInTheDocument();
     const photonUrl = (fetch as ReturnType<typeof vi.fn>).mock.calls[1][0] as string;
     expect(photonUrl).toContain('photon.komoot.io');
@@ -232,23 +227,23 @@ describe('LocationAutocomplete', () => {
     const { rerender } = render(
       <LocationAutocomplete id="start" label="Start" value="" onChange={vi.fn()} />
     );
+    // Let the geolocation effect run, then type.
+    await act(async () => {
+      await Promise.resolve();
+    });
     rerender(
       <LocationAutocomplete id="start" label="Start" value="Julian" onChange={vi.fn()} />
     );
+    await flushDebounce();
 
-    await waitFor(
-      () => {
-        expect(getCurrentPosition).toHaveBeenCalled();
-        const urls = (fetch as ReturnType<typeof vi.fn>).mock.calls.map(
-          (call) => call[0] as string
-        );
-        // Geolocation may resolve after the first keystroke search; a later
-        // request should include the soft proximity viewbox.
-        expect(urls.some((url) => url.includes('viewbox=') && url.includes('bounded=0'))).toBe(
-          true
-        );
-      },
-      { timeout: 2000 }
+    expect(getCurrentPosition).toHaveBeenCalled();
+    const urls = (fetch as ReturnType<typeof vi.fn>).mock.calls.map(
+      (call) => call[0] as string
+    );
+    // Geolocation may resolve after the first keystroke search; a later
+    // request should include the soft proximity viewbox.
+    expect(urls.some((url) => url.includes('viewbox=') && url.includes('bounded=0'))).toBe(
+      true
     );
   });
 
@@ -275,13 +270,7 @@ describe('LocationAutocomplete', () => {
         onSelect={onSelect}
       />
     );
-
-    await waitFor(
-      () => {
-        expect(screen.getByRole('listbox')).toBeInTheDocument();
-      },
-      { timeout: 2000 }
-    );
+    await flushDebounce();
 
     fireEvent.mouseDown(screen.getByText('Jamul, CA'));
 
@@ -313,13 +302,7 @@ describe('LocationAutocomplete', () => {
         onChange={onChange}
       />
     );
-
-    await waitFor(
-      () => {
-        expect(screen.getByRole('listbox')).toBeInTheDocument();
-      },
-      { timeout: 2000 }
-    );
+    await flushDebounce();
 
     const fetchCallsBeforeSelect = (fetch as ReturnType<typeof vi.fn>).mock.calls.length;
     fireEvent.mouseDown(screen.getByText(selectedLabel));
@@ -347,7 +330,7 @@ describe('LocationAutocomplete', () => {
       />
     );
 
-    await new Promise((r) => setTimeout(r, 500));
+    await flushDebounce();
 
     expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
     expect((fetch as ReturnType<typeof vi.fn>).mock.calls.length).toBe(fetchCallsBeforeSelect);

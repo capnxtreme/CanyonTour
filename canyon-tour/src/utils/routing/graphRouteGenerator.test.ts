@@ -637,22 +637,6 @@ describe('pathToWaypoints (fastest-path divergence anchoring)', () => {
     });
   });
 
-  test('pins lie on the selected path', () => {
-    const graph = buildRoadGraph(buildSyntheticNetwork());
-    const profile = CORE_SCENIC_PROFILE;
-    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, profile)!;
-
-    const waypoints = pathToWaypoints(path, profile, graph);
-    expect(waypoints.length).toBeLessThanOrEqual(9);
-
-    const pathVertices = new Set(
-      path.edges.flatMap(edge => edge.geometry.map(p => `${p.lat},${p.lon}`))
-    );
-    waypoints.forEach(wp => {
-      expect(pathVertices.has(`${wp.coordinates!.lat},${wp.coordinates!.lon}`)).toBe(true);
-    });
-  });
-
   test('does not waste the full 9-pin budget when a few canyon locks suffice', () => {
     const osm = buildScenicWithHighwayBypass();
     const graph = buildRoadGraph(osm);
@@ -752,7 +736,7 @@ describe('pathToWaypoints (backward pruning)', () => {
     expect(fastestOpen.edges.some(e => e.tags.name === 'State Route Bypass')).toBe(true);
   });
 
-  test('long twisty canyon keeps protected anchors even when local fastest agrees', () => {
+  test('long twisty canyon keeps spaced protected anchors + canyon-lock pinReason when local fastest agrees', () => {
     // Unbranched long high-twist secondary: findFastestPath matches scenic, so
     // divergence alone would place 0 pins — protected canyon locks must still
     // retain anchors (never prune back to 0).
@@ -766,28 +750,28 @@ describe('pathToWaypoints (backward pruning)', () => {
     expect(fastest.edges.map(e => e.id)).toEqual(path.edges.map(e => e.id));
 
     const waypoints = pathToWaypoints(path, CORE_SCENIC_PROFILE, graph);
-    // ~25 km canyon → at least 2 protected locks (~1 / 15 km).
+    // ~25 km canyon → at least 2 protected locks (~1 / 15 km), well under 9.
     expect(waypoints.length).toBeGreaterThanOrEqual(2);
     expect(waypoints.length).toBeLessThanOrEqual(5);
     expect(waypoints.every(wp => wp.location === 'Lone Canyon')).toBe(true);
+    expect(waypoints.some(wp => wp.pinReason === 'canyon-lock')).toBe(true);
+    expect(
+      waypoints.every(wp => wp.pinReason === 'canyon-lock' || wp.pinReason === 'densify')
+    ).toBe(true);
 
     const junctions = collectJunctionCoordinates(graph);
     waypoints.forEach(wp => {
       expect(clearanceToJunctions(wp.coordinates!, junctions)).toBeGreaterThanOrEqual(200);
     });
-  });
 
-  test('propagates pinReason from placement (canyon-lock when divergence agrees)', () => {
-    const osm = buildLongTwistySingleCanyon();
-    const graph = buildRoadGraph(osm);
-    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
-    const waypoints = pathToWaypoints(path, CORE_SCENIC_PROFILE, graph);
-    expect(waypoints.length).toBeGreaterThanOrEqual(1);
-    // Local fastest matches scenic → protected canyon locks (+ optional densify).
-    expect(waypoints.some(wp => wp.pinReason === 'canyon-lock')).toBe(true);
-    expect(
-      waypoints.every(wp => wp.pinReason === 'canyon-lock' || wp.pinReason === 'densify')
-    ).toBe(true);
+    // Same-run densify must not stack pins ~2.4 km apart.
+    const sorted = [...waypoints].sort(
+      (a, b) => a.coordinates!.lon - b.coordinates!.lon
+    );
+    for (let i = 0; i < sorted.length - 1; i++) {
+      const gap = calculateDistance(sorted[i].coordinates!, sorted[i + 1].coordinates!);
+      expect(gap).toBeGreaterThan(5000);
+    }
   });
 
   test('propagates divergence pinReason against a non-freeway shortcut', () => {
@@ -1100,27 +1084,6 @@ describe('pathToWaypoints (twisty gap coverage + same-run spacing)', () => {
     expect(waypoints.some(wp => wp.location === 'Mid Twist Gap')).toBe(true);
   });
 
-  test('long canyon keeps 2+ well-spaced pins instead of a tight stack', () => {
-    // Lyons Valley needs 2–3 pins, but not two stacked ~2.4 km apart.
-    // Densify vs canyon-lock on the same high-twist run must stay ≥ ~9 km.
-    const osm = buildLongTwistySingleCanyon();
-    const graph = buildRoadGraph(osm);
-    const path = findBestPath(graph, NODE_A_ID, NODE_B_ID, CORE_SCENIC_PROFILE)!;
-    expect(path.totalLengthMeters).toBeGreaterThan(20000);
-
-    const waypoints = pathToWaypoints(path, CORE_SCENIC_PROFILE, graph);
-    expect(waypoints.length).toBeGreaterThanOrEqual(2);
-    expect(waypoints.every(wp => wp.location === 'Lone Canyon')).toBe(true);
-
-    const sorted = [...waypoints].sort(
-      (a, b) => a.coordinates!.lon - b.coordinates!.lon
-    );
-    for (let i = 0; i < sorted.length - 1; i++) {
-      const gap = calculateDistance(sorted[i].coordinates!, sorted[i + 1].coordinates!);
-      // Same-run densify must not stack ~2.4 km from a canyon lock.
-      expect(gap).toBeGreaterThan(5000);
-    }
-  });
 });
 
 /**

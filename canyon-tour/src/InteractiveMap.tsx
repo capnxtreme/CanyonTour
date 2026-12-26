@@ -1,6 +1,6 @@
-import React from 'react';
-import { GoogleMap, useJsApiLoader } from '@react-google-maps/api';
+import React, { useEffect, useRef, useState } from 'react';
 import { getGoogleMapsApiKey } from './utils/env';
+import { loadGoogleMapsApi } from './services/googleMapsLoader';
 import RoutePreview from './components/RoutePreview';
 import { Coordinates, RouteOption } from './types';
 
@@ -14,7 +14,7 @@ interface MapProps {
   onSelectRoute?: (index: number) => void;
 }
 
-const containerStyle = {
+const containerStyle: React.CSSProperties = {
   width: '100%',
   height: '100%',
 };
@@ -26,6 +26,7 @@ const defaultCenter = {
 
 /**
  * Map surface: Leaflet (keyless, first-class) or Google Maps when an API key is set.
+ * Google Maps loads via a thin script tag (no `@react-google-maps/api` in the bundle).
  */
 const InteractiveMap: React.FC<MapProps> = ({
   onLoad,
@@ -58,26 +59,40 @@ const LoadedMap: React.FC<{ apiKey: string; onLoad: (map: google.maps.Map) => vo
   apiKey,
   onLoad,
 }) => {
-  const { isLoaded } = useJsApiLoader({
-    id: 'google-map-script',
-    googleMapsApiKey: apiKey,
-  });
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const mapRef = useRef<google.maps.Map | null>(null);
+  const [failed, setFailed] = useState(false);
 
-  return isLoaded ? (
-    <GoogleMap
-      mapContainerStyle={containerStyle}
-      center={defaultCenter}
-      zoom={8}
-      onLoad={onLoad}
-      options={{
-        mapTypeControl: false,
-        streetViewControl: false,
-        fullscreenControl: false,
-      }}
-    />
-  ) : (
-    <div />
-  );
+  useEffect(() => {
+    let cancelled = false;
+
+    loadGoogleMapsApi(apiKey)
+      .then(maps => {
+        if (cancelled || !containerRef.current || mapRef.current) return;
+        const map = new maps.Map(containerRef.current, {
+          center: defaultCenter,
+          zoom: 8,
+          mapTypeControl: false,
+          streetViewControl: false,
+          fullscreenControl: false,
+        });
+        mapRef.current = map;
+        onLoad(map);
+      })
+      .catch(() => {
+        if (!cancelled) setFailed(true);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [apiKey, onLoad]);
+
+  if (failed) {
+    return <div />;
+  }
+
+  return <div ref={containerRef} style={containerStyle} />;
 };
 
 export default InteractiveMap;

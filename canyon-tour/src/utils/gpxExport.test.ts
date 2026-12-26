@@ -1,3 +1,4 @@
+/** @vitest-environment jsdom */
 import { buildRouteGpx, downloadRouteGpx, gpxFilename, routeToGpx } from './gpxExport';
 import { RouteOption } from '../types';
 

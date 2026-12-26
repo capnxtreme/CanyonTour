@@ -93,8 +93,11 @@ Custom OpenStreetMap data fetching:
 - **`corridorPolygon.ts`** - Rotated corridor `poly:"…"` math + point-in-polygon
 - **`routingWorker.ts` / `runScenicRouting.ts`** - Off-main-thread graph build +
  scenic options with staged progress; main-thread fallback in tests/Node
-- **`twistinessCalculator.ts`** - Calculates road curvature/twistiness from
-  node geometry
+- **`twistinessCalculator.ts`** - Physically true °/km curvature (local-tangent
+  bearings, ~18 m spacing + `<~2.5°` jitter filter) mapped to the 0–8 scenic
+  scale; no per-way length/node-density factors. `roadGraph` then re-scores
+  contiguous same-`name`/`ref` chains so split-way junction bends and sustained
+  corridor length are captured
 - **`roadSuitability.ts`** - Hard exclusions and soft penalties from OSM tags
 - **`index.ts`** - `fetchOsmRoadData` entry point returning raw OSM data
 

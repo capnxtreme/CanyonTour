@@ -309,8 +309,14 @@ const FASTEST_ARTERIAL_PENALTY = 2.6;
 const MILD_DETOUR_TWIST_THRESHOLD = 1.6;
 const MILD_DETOUR_MIN_LENGTH_METERS = 300;
 const MILD_DETOUR_PENALTY = 6;
-/** Quality bar: reject alts that add this much new sustained low-twist mileage. */
-const MAX_NEW_LOW_TWIST_METERS = 2500;
+/**
+ * Quality bar: reject alts that add this much new sustained low-twist mileage.
+ * Raised from 2.5→4.0 km after degrees/km twistiness: suburban approaches that
+ * previously false-scored ≥1.2 (node-density bias) now correctly sit below the
+ * garbage floor, and short canyon-mouth connectors must not veto an otherwise
+ * high-twist alternate corridor.
+ */
+const MAX_NEW_LOW_TWIST_METERS = 4000;
 const LOW_TWIST_GARBAGE_THRESHOLD = 1.2;
 /** Ignore short junction stubs when scoring new low-twist garbage. */
 const LOW_TWIST_GARBAGE_MIN_EDGE_METERS = 800;

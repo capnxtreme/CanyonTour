@@ -1,4 +1,34 @@
-import { buildRoutePreviewView } from './routePreviewGeometry';
+import {
+  buildRoutePreviewView,
+  LOOP_ENDPOINT_MERGE_METERS,
+  shouldMergeLoopEndpoints,
+} from './routePreviewGeometry';
+
+describe('shouldMergeLoopEndpoints', () => {
+  const meetup = { lat: 32.7371474, lon: -116.939942 };
+
+  test('merges when start and end are the same scenic-loop meetup', () => {
+    expect(shouldMergeLoopEndpoints(meetup, meetup)).toBe(true);
+  });
+
+  test('merges when start and end are within ~50 m', () => {
+    // ~11 m north of meetup (still a loop pin).
+    const near = { lat: meetup.lat + 0.0001, lon: meetup.lon };
+    expect(shouldMergeLoopEndpoints(meetup, near)).toBe(true);
+    expect(LOOP_ENDPOINT_MERGE_METERS).toBe(50);
+  });
+
+  test('keeps separate START/END when endpoints are far apart', () => {
+    const destination = { lat: 32.85, lon: -116.7 };
+    expect(shouldMergeLoopEndpoints(meetup, destination)).toBe(false);
+  });
+
+  test('does not merge when either endpoint is missing', () => {
+    expect(shouldMergeLoopEndpoints(meetup, null)).toBe(false);
+    expect(shouldMergeLoopEndpoints(null, meetup)).toBe(false);
+    expect(shouldMergeLoopEndpoints(undefined, undefined)).toBe(false);
+  });
+});
 
 describe('buildRoutePreviewView', () => {
   test('returns null for empty input', () => {

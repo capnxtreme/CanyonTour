@@ -3,6 +3,7 @@ import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { Coordinates, RouteOption } from '../types';
 import { formatRouteStats } from '../utils/formatRouteCopy';
+import { shouldMergeLoopEndpoints } from './routePreviewGeometry';
 
 const OSM_TILES = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
 
@@ -181,19 +182,27 @@ const RoutePreview: React.FC<RoutePreviewProps> = ({
         });
     }
 
-    if (start) {
+    if (shouldMergeLoopEndpoints(start, end) && start) {
       bounds.extend([start.lat, start.lon]);
       L.marker([start.lat, start.lon], {
-        icon: endpointIcon('START', '#2a9d8f'),
-        title: 'Start',
+        icon: endpointIcon('LOOP', '#2a9d8f'),
+        title: 'Scenic loop start / end',
       }).addTo(layers);
-    }
-    if (end) {
-      bounds.extend([end.lat, end.lon]);
-      L.marker([end.lat, end.lon], {
-        icon: endpointIcon('END', '#264653'),
-        title: 'End',
-      }).addTo(layers);
+    } else {
+      if (start) {
+        bounds.extend([start.lat, start.lon]);
+        L.marker([start.lat, start.lon], {
+          icon: endpointIcon('START', '#2a9d8f'),
+          title: 'Start',
+        }).addTo(layers);
+      }
+      if (end) {
+        bounds.extend([end.lat, end.lon]);
+        L.marker([end.lat, end.lon], {
+          icon: endpointIcon('END', '#264653'),
+          title: 'End',
+        }).addTo(layers);
+      }
     }
 
     if (bounds.isValid()) {

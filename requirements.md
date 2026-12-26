@@ -97,7 +97,19 @@ A web application that helps users plan and share scenic canyon drives with frie
    vs **Scenic loop**). Algorithm is canyons-first, food-second:
    - Regional arterial Overpass fetch around Start (radii ~45 / 75 / 110 km)
      reusing the 0.5° IndexedDB tile cache (same highway filter as corridor
-     routing — no wide unclassified/residential bloat).
+     routing — no wide unclassified/residential bloat). The same Overpass
+     round-trip also pulls `barrier=border_control`, `amenity=customs`, and
+     `border_type=nation` features (tags printed after `out skel qt`) so the
+     discovery graph can sever true international crossings with **zero extra
+     network hops**.
+   - **International-border guard** (general — never street names): discovery
+     drops highway ways whose geometry leaves the starting country (compact
+     US polygon when Start is in the US), severs the graph only at
+     border-control nodes that actually cross out of that country (inland
+     Border Patrol checkpoints on US highways stay connected), and rejects
+     canyon apexes / path geometry / breakfast POIs outside the starting
+     country (`addr:country` + polygon). Drives starting in the US never
+     finish in Mexico or Canada.
    - Single outbound scenic Dijkstra (`CORE_SCENIC_PROFILE`) scores canyon
      corridor endpoints in the target distance band by cumulative twistiness,
      sustained rural canyon mileage, and low freeway share; angular sector
@@ -172,7 +184,7 @@ build metadata.
    live** (clears hash, runs a fresh live search). Malformed hashes show a
    non-crashing error notice.
 4. **Pin reasons**: `SuggestedWaypoint.pinReason` is set by
-   `graphRouteGenerator` (`divergence`, `canyon-lock`, `far-entrance`,
+   `pinPlacement.ts` (`divergence`, `canyon-lock`, `far-entrance`,
    `unique-corridor`, `densify`, `force-via`, `fallback`) — optional so older
    callers/tests stay compatible.
 
@@ -225,6 +237,24 @@ Requirements that drive the graph router and share-URL pins:
    Motorways stay in the graph with a calibrated scenic cost so a **short**
    freeway bridge between two canyon corridors can beat a rough frontage, while
    a long I-8 / CA-94 run still loses to Lyons Valley–class secondaries.
+2b. **Physically true twistiness (°/km)**: curvature is total absolute heading
+   change per kilometre using local-tangent bearings (cos(lat)-scaled longitude),
+   ignoring sub-threshold jitter (`<~2.5°`) and vertices closer than ~18 m so
+   OSM node-density / collinear densification cannot inflate scores. Map
+   `degreesPerKm` onto the existing **0–8** scale (straight ~0–15°/km → ~0.0–0.4;
+   suburban ~30–60°/km → ~0.8–1.4; flowing canyon ~100–180°/km → ~2.0–3.5;
+   technical switchbacks ~250–500+°/km → ~4.5–8.0). **Do not** apply per-way
+   `lengthFactor` / `nodeCountFactor` — OSM routinely splits one canyon into
+   many short ways. After graph build, **contiguous same-road chains** (adjacent
+   edges sharing normalized OSM `name` or `ref` + compatible highway class
+   through unique continuations) re-score on concatenated geometry so junction
+   bends between splits are not lost, and apply a **modest sustained-corridor
+   bonus** from the chain’s total length (isolated ~300 m streets unboosted;
+   5–20+ km corridors up to ~1.25×). Name/ref equality is for chain continuity
+   only — never prefer specific street names or regions. Corridor-diversity
+   quality bar allows up to ~4 km of new sustained low-twist connector mileage
+   (was ~2.5 km) so short canyon-mouth approaches that now correctly score
+   below 1.2 do not veto an otherwise high-twist alternate.
 3. **Rotated Overpass corridor polygon**: arterials are fetched inside a
    rotated rectangle oriented along the start→end chord (not an axis-aligned
    county-scale bbox). Half-width is a fraction of chord length (clamped
@@ -257,11 +287,13 @@ Requirements that drive the graph router and share-URL pins:
    `Fetching road network…` → `Building road graph…` →
    `Finding canyon routes…` → `Locking Google Maps pins…`.
 4. **Google Maps pin budget**: at most **9** intermediate waypoints in the
-   share URL. Place pins via **iterative fastest-path divergence anchoring**:
-   only add a mid-segment pin where a travel-time shortest path on the OSM
-   graph would skip the scenic corridor (avoiding ambiguous junctions). Use
-   fewer than 9 — including zero — when Google would already stay on-route
-   **and** no substantial twisty canyon corridor needs a protected lock.
+   share URL. Place pins via **iterative fastest-path divergence anchoring**
+   (implemented in `pinPlacement.ts`, orchestrated by
+   `graphRouteGenerator.ts`): only add a mid-segment pin where a travel-time
+   shortest path on the OSM graph would skip the scenic corridor (avoiding
+   ambiguous junctions). Use fewer than 9 — including zero — when Google would
+   already stay on-route **and** no substantial twisty canyon corridor needs a
+   protected lock.
 4b. **Realistic travel-time model for pin divergence**: `findFastestPath`
    estimates Google-like drive time with (a) OSM maxspeed / class defaults
    and (b) a **class-aware twistiness speed factor**: high-curve secondary /
@@ -307,18 +339,18 @@ Requirements that drive the graph router and share-URL pins:
    packed short suburban peels.
 5b. **Unified scenic options (not personality profiles)**: one core scenic
    cost profile generates Option 1. Up to two more corridor-diverse options
-   are produced by soft-penalizing *interior* edges of earlier winners
-   (never approach edges within ~4 km of start/end, never destination-spur
-   edges), including full-interior, half-corridor, and major-segment
-   penalties so both partial swaps (same first leg, different second) and
-   full canyon swaps can surface. Diversity search also soft-penalizes
-   avoid=highways fastest arterials and unused mild/low-twist connectors
-   (name-free) so alternatives do not collapse to Route-67-style shortcuts
-   or Alpine suburban peels. Candidates are ranked to prefer partial
-   corridor swaps, then kept at ≤3 options with ≤75% edge-length overlap
-   under the same scenic quality bar. Labels are auto-derived from the
-   2–3 most distinctive OSM `name`/`ref` roads (`via A & B`) — never
-   Balanced / Twisty / Direct personality names.
+   (`corridorDiversity.ts`) are produced by soft-penalizing *interior*
+   edges of earlier winners (never approach edges within ~4 km of start/end,
+   never destination-spur edges), including full-interior, half-corridor,
+   and major-segment penalties so both partial swaps (same first leg,
+   different second) and full canyon swaps can surface. Diversity search
+   also soft-penalizes avoid=highways fastest arterials and unused
+   mild/low-twist connectors (name-free) so alternatives do not collapse to
+   Route-67-style shortcuts or Alpine suburban peels. Candidates are ranked
+   to prefer partial corridor swaps, then kept at ≤3 options with ≤75%
+   edge-length overlap under the same scenic quality bar. Labels are
+   auto-derived from the 2–3 most distinctive OSM `name`/`ref` roads
+   (`via A & B`) — never Balanced / Twisty / Direct personality names.
 5c. **Anti-suburban zig-zag (continuity + junction friction)**: scenic
    `findBestPath` charges corridor-continuity and junction friction on
    expansion while still settling each node once (avoids undirected
@@ -352,7 +384,7 @@ Requirements that drive the graph router and share-URL pins:
    retracing. Logic must be direction-agnostic (west→east, east→west,
    south→north, etc.). Pin divergence stays tight (up to 9 pins) with an
    extra canyon-coverage pass after the first divergence pin.
-6b. **Junction-clearance pins**: waypoints are placed at midpoints of long
+6b. **Junction-clearance pins** (`pinPlacement.ts`): waypoints are placed at midpoints of long
    uninterrupted edges with ≥200 m clearance from snap-risk junctions
    (degree≥3 nodes that touch residential / tertiary / unclassified side
    streets) so Google Maps cannot snap onto nearby side streets. Pure primary

@@ -108,9 +108,24 @@ function arterialAroundClause(center: Coordinates, radiusMeters: number): string
 }
 
 /**
+ * Border-control / customs features inside the discovery radius.
+ * Queried in the same Overpass round-trip (after skel geometry) so node tags
+ * survive `out skel qt` overwrites and the discovery graph can sever true
+ * international crossings without an extra network hop.
+ */
+function borderControlAroundClause(center: Coordinates, radiusMeters: number): string {
+  const around = `(around:${Math.round(radiusMeters)},${center.lat},${center.lon})`;
+  return `node["barrier"="border_control"]${around};
+  node["amenity"="customs"]${around};
+  way["barrier"="border_control"]${around};
+  way["border_type"="nation"]${around};`;
+}
+
+/**
  * Lean regional Overpass query for meetup-only discovery cold starts:
  * arterials within `radiusKm` of Start + local residential/unclassified near
- * Start. Same highway filter as corridor routing (no wide unclassified bloat).
+ * Start + international border-control features (same round-trip). Same
+ * highway filter as corridor routing (no wide unclassified bloat).
  */
 export function buildDiscoveryAroundOverpassQuery(
   center: Coordinates,
@@ -124,7 +139,11 @@ export function buildDiscoveryAroundOverpassQuery(
 );
 out body;
 >;
-out skel qt;`;
+out skel qt;
+(
+  ${borderControlAroundClause(center, radiusMeters)}
+);
+out body;`;
 }
 
 /**

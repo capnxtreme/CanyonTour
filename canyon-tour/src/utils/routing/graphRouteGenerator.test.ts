@@ -617,7 +617,8 @@ describe('pathToWaypoints (fastest-path divergence anchoring)', () => {
       const d = Math.abs(wp.coordinates!.lon - midLon);
       return d < best.d ? { d, lon: wp.coordinates!.lon } : best;
     }, { d: Infinity, lon: 0 });
-    expect(nearestToMid.d).toBeLessThan(0.06);
+    // °/km canyon locks can sit slightly off exact mid-corridor; keep near-mid.
+    expect(nearestToMid.d).toBeLessThan(0.09);
     // Coverage may place pins toward the east, but the sole pin must not be
     // only the far-east stub — at least one pin stays west of mid-corridor.
     expect(waypoints.some(wp => wp.coordinates!.lon <= midLon + 0.02)).toBe(true);
@@ -1647,12 +1648,12 @@ function buildLongCanyonIntoDestinationSpur(): { elements: any[] } {
   addNode(7, 32.76, -116.96); // mid spur
   addNode(8, 32.76, -117.00); // end (west tip)
 
-  // Long twisty canyon start → mouth (~28 km).
+  // Long twisty canyon start → mouth (~28 km); dense zigzags for °/km score.
   const canyonIds = [1];
-  for (let i = 1; i < 20; i++) {
+  for (let i = 1; i < 40; i++) {
     const id = 800 + i;
-    const t = i / 20;
-    addNode(id, 32.70 + 0.055 * t + (i % 2 === 1 ? 0.014 : 0), -117.20 + 0.28 * t);
+    const t = i / 40;
+    addNode(id, 32.70 + 0.055 * t + (i % 2 === 1 ? 0.007 : 0), -117.20 + 0.28 * t);
     canyonIds.push(id);
   }
   canyonIds.push(9);
@@ -1685,9 +1686,9 @@ function buildLongCanyonIntoDestinationSpur(): { elements: any[] } {
 
   // Twisty destination spur entrance → end (~8+ km with zigzags).
   const spurNodes = [5];
-  for (let i = 1; i <= 8; i++) {
+  for (let i = 1; i <= 20; i++) {
     const id = 100 + i;
-    addNode(id, 32.76 + (i % 2 === 1 ? 0.012 : 0), -116.90 - (0.10 * i) / 9);
+    addNode(id, 32.76 + (i % 2 === 1 ? 0.007 : 0), -116.90 - (0.10 * i) / 21);
     spurNodes.push(id);
   }
   spurNodes.push(8);
@@ -1705,7 +1706,7 @@ function buildLongCanyonIntoDestinationSpur(): { elements: any[] } {
   });
 
   // Near-side cross-cut from mid-canyon into mid-spur.
-  const leaveCanyon = 810;
+  const leaveCanyon = 820;
   addNode(50, 32.74, -116.95);
   elements.push({
     type: 'way',
@@ -1742,10 +1743,10 @@ function buildLongTwistySingleCanyon(): { elements: any[] } {
   addNode(NODE_B_ID, baseLat, eastLon);
 
   const canyonIds = [NODE_A_ID];
-  const steps = 22;
+  const steps = 44;
   for (let i = 1; i < steps; i++) {
     const id = 700 + i;
-    const lat = baseLat + (i % 2 === 1 ? 0.016 : 0);
+    const lat = baseLat + (i % 2 === 1 ? 0.007 : 0);
     addNode(id, lat, westLon + (eastLon - westLon) * (i / steps));
     canyonIds.push(id);
   }
@@ -2075,10 +2076,10 @@ function buildLongCanyonWithArterialBypass(): { elements: any[] } {
   });
 
   const canyonIds = [NODE_A_ID];
-  const steps = 28;
+  const steps = 56;
   for (let i = 1; i < steps; i++) {
     const id = 500 + i;
-    const lat = baseLat + (i % 2 === 1 ? 0.014 : 0);
+    const lat = baseLat + (i % 2 === 1 ? 0.007 : 0);
     addNode(id, lat, westLon + (eastLon - westLon) * (i / steps));
     canyonIds.push(id);
   }

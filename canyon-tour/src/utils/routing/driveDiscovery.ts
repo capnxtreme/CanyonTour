@@ -16,6 +16,13 @@ import {
   formatBreakfastDestinationLabel,
   pickBestBreakfastNear,
 } from '../../services/osm/breakfastPois';
+import {
+  breakfastPoiInStartingCountry,
+  collectInternationalCrossingNodeIds,
+  filterOsmToStartingCountry,
+  isInStartingCountry,
+  pathStaysInStartingCountry,
+} from '../../services/osm/internationalBorder';
 import { calculateDistance } from './geoUtils';
 import {
   CORE_SCENIC_PROFILE,
@@ -275,6 +282,9 @@ function sampleCandidatesInBand(
     const node = graph.nodes.get(nodeId);
     if (!node) continue;
     const apex: Coordinates = { lat: node.lat, lon: node.lon };
+    // International-border guard: never finish a discovery corridor abroad.
+    if (!isInStartingCountry(startCoord, apex)) continue;
+
     const bearingDeg = bearingDegrees(startCoord, apex);
     const sector = Math.floor(bearingDeg / 8);
     const score = scoreCorridorCandidate(stats);
@@ -285,6 +295,9 @@ function sampleCandidatesInBand(
     if (!path || path.edges.length === 0) continue;
     const cleaned = stripOutAndBackSpurs(path);
     if (hasUndirectedRetrace(cleaned)) continue;
+
+    const pathPoints = cleaned.edges.flatMap(e => e.geometry);
+    if (!pathStaysInStartingCountry(startCoord, pathPoints)) continue;
 
     sectorBest.set(sector, {
       apexNodeId: nodeId,
@@ -513,6 +526,8 @@ async function buildBreakfastOptions(
   if (!options.skipBreakfastFetch && options.breakfastPois === undefined) {
     pois = await fetchBreakfastPoisNear(corridors.map(c => c.apex));
   }
+  // Drop cafés across an international border (addr:country + polygon).
+  pois = pois.filter(p => breakfastPoiInStartingCountry(start, p));
 
   options.onProgress?.('Locking Google Maps pins…');
   const results: RouteOption[] = [];
@@ -595,7 +610,15 @@ export async function generateDiscoveredDriveOptions(
   const maxCorridors = discoveryOptions.maxCorridors ?? DISCOVERY_CORRIDOR_TARGET;
 
   discoveryOptions.onProgress?.('Building road graph…');
-  const graph = buildRoadGraph(osmData);
+  // International-border guard (discovery only): drop foreign-side ways and
+  // sever true border-control crossings so corridors cannot leave the
+  // starting country. Zero extra network — barriers arrive in the same
+  // Overpass payload; the country check is an in-memory polygon.
+  const crossingNodeIds = collectInternationalCrossingNodeIds(osmData, start);
+  const countryFiltered = filterOsmToStartingCountry(osmData, start);
+  const graph = buildRoadGraph(countryFiltered, {
+    splitAtNodeIds: crossingNodeIds,
+  });
   if (graph.edges.size === 0) {
     console.warn('Discovery: road graph is empty.');
     return [];

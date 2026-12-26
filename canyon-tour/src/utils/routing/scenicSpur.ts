@@ -551,3 +551,42 @@ export function concatenatePaths(a: GraphPath, b: GraphPath): GraphPath {
     averageTwistiness: totalLengthMeters > 0 ? twistSum / totalLengthMeters : 0,
   };
 }
+
+/**
+ * Scenic path Start → optional vias → End. Each leg uses corridor completion;
+ * destination-spur logic applies only on the final leg. Soft penalties
+ * (avoid-roads / diversity) apply on every leg.
+ */
+export function findScenicPathThroughVias(
+  graph: RoadGraph,
+  startNodeId: number,
+  endNodeId: number,
+  profile: RouteProfile,
+  destinationSpur: ScenicSpur | null,
+  viaNodeIds: number[] = [],
+  edgePenalties?: Map<string, number>
+): GraphPath | null {
+  const stops = [startNodeId, ...viaNodeIds.filter(id => id !== startNodeId && id !== endNodeId), endNodeId];
+  // Drop consecutive duplicates after filtering.
+  const uniqueStops = stops.filter((id, i) => i === 0 || id !== stops[i - 1]);
+  if (uniqueStops.length < 2) return null;
+
+  let combined: GraphPath | null = null;
+  for (let i = 0; i < uniqueStops.length - 1; i++) {
+    const from = uniqueStops[i];
+    const to = uniqueStops[i + 1];
+    const isLast = i === uniqueStops.length - 2;
+    const leg =
+      findScenicPathWithCorridorCompletion(
+        graph,
+        from,
+        to,
+        profile,
+        isLast ? destinationSpur : null,
+        edgePenalties
+      ) ?? findBestPath(graph, from, to, profile, edgePenalties);
+    if (!leg) return null;
+    combined = combined ? concatenatePaths(combined, leg) : leg;
+  }
+  return combined ? stripOutAndBackSpurs(combined) : null;
+}

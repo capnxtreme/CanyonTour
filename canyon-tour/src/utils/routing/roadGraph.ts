@@ -2,16 +2,32 @@ import { Coordinates } from '../../types';
 import { calculateDistance } from './geoUtils';
 import { getRoadSuitability } from '../../services/osm/roadSuitability';
 import { twistinessCalculator } from '../../services/osm/twistinessCalculator';
+import { splitNodeChainAtBarriers } from '../../services/osm/internationalBorder';
 
 /**
  * Topology-based road graph built from raw OSM (Overpass) data.
  *
  * OSM ways share node IDs at intersections, so connectivity comes from the
- * data itself — no street-name matching. Each way is split into edges at
- * junction nodes (nodes used by more than one way, or way endpoints), and
- * every edge carries the metadata the routing rules key on: road class,
- * lanes, speed limit, surface, and geometry-derived twistiness.
+ * data itself — no street-name preference for routing costs. Each way is
+ * split into edges at junction nodes (nodes used by more than one way, or
+ * way endpoints), and every edge carries the metadata the routing rules key
+ * on: road class, lanes, speed limit, surface, and geometry-derived
+ * twistiness. After edges are built, contiguous same-road chains (shared
+ * normalized OSM `name`/`ref` + compatible highway class) re-score curvature
+ * on concatenated geometry so junction bends between split ways are not lost,
+ * and sustained rural corridors earn a modest length bonus.
  */
+
+/** Soft cap matching TwistinessCalculator. */
+const TWISTINESS_CAP = 8.0;
+
+/** Highway families that may continue across a tagged class change on one corridor. */
+const COMPATIBLE_CANYON_HIGHWAYS = new Set([
+  'primary',
+  'secondary',
+  'tertiary',
+  'unclassified',
+]);
 
 export interface GraphNode {
   id: number;
@@ -52,10 +68,23 @@ const DRIVABLE_HIGHWAYS = new Set([
   'motorway_link', 'trunk_link', 'primary_link', 'secondary_link', 'tertiary_link',
 ]);
 
-export function buildRoadGraph(osmData: { elements: any[] }): RoadGraph {
+export interface BuildRoadGraphOptions {
+  /**
+   * Node IDs that sever connectivity (international border crossings).
+   * Ways are split and the barrier node is dropped so each side becomes its
+   * own disconnected chain — Dijkstra cannot cross.
+   */
+  splitAtNodeIds?: Set<number>;
+}
+
+export function buildRoadGraph(
+  osmData: { elements: any[] },
+  options: BuildRoadGraphOptions = {}
+): RoadGraph {
   const nodes = new Map<number, GraphNode>();
   const edges = new Map<string, GraphEdge>();
   const adjacency = new Map<number, AdjacencyEntry[]>();
+  const splitAt = options.splitAtNodeIds ?? new Set<number>();
 
   const nodeCoords = new Map<number, Coordinates>();
   for (const element of osmData.elements) {
@@ -72,11 +101,21 @@ export function buildRoadGraph(osmData: { elements: any[] }): RoadGraph {
     return !getRoadSuitability(element.tags).exclude;
   });
 
-  // Junction detection: a node used by 2+ suitable ways, or used twice within
-  // one way (self-intersection/loop), is a graph vertex. Way endpoints always are.
-  const nodeUsage = new Map<number, number>();
+  // Expand ways into barrier-severed chains before junction detection so
+  // foreign-side stubs never share connectivity with the start side.
+  const wayChains: Array<{ way: any; nodes: number[] }> = [];
   for (const way of suitableWays) {
-    for (const nodeId of way.nodes) {
+    const raw = (way.nodes as number[]).filter((id: number) => nodeCoords.has(id));
+    for (const chain of splitNodeChainAtBarriers(raw, splitAt)) {
+      if (chain.length >= 2) wayChains.push({ way, nodes: chain });
+    }
+  }
+
+  // Junction detection: a node used by 2+ chains, or used twice within
+  // one chain (self-intersection/loop), is a graph vertex. Way endpoints always are.
+  const nodeUsage = new Map<number, number>();
+  for (const { nodes: chain } of wayChains) {
+    for (const nodeId of chain) {
       nodeUsage.set(nodeId, (nodeUsage.get(nodeId) || 0) + 1);
     }
   }
@@ -88,20 +127,19 @@ export function buildRoadGraph(osmData: { elements: any[] }): RoadGraph {
     adjacency.get(from)!.push({ edgeId, neighbor: to });
   };
 
-  for (const way of suitableWays) {
-    const wayNodes: number[] = way.nodes.filter((id: number) => nodeCoords.has(id));
-    if (wayNodes.length < 2) continue;
+  for (const { way, nodes: chainNodes } of wayChains) {
+    if (chainNodes.length < 2) continue;
 
     const suitability = getRoadSuitability(way.tags);
     const oneway = parseOneway(way.tags);
 
-    // Split the way into segments at junction nodes.
+    // Split the chain into segments at junction nodes.
     let segmentStart = 0;
-    for (let i = 1; i < wayNodes.length; i++) {
-      const isLast = i === wayNodes.length - 1;
-      if (!isLast && !isJunction(wayNodes[i])) continue;
+    for (let i = 1; i < chainNodes.length; i++) {
+      const isLast = i === chainNodes.length - 1;
+      if (!isLast && !isJunction(chainNodes[i])) continue;
 
-      const segmentNodeIds = wayNodes.slice(segmentStart, i + 1);
+      const segmentNodeIds = chainNodes.slice(segmentStart, i + 1);
       segmentStart = i;
       if (segmentNodeIds.length < 2) continue;
 
@@ -151,6 +189,7 @@ export function buildRoadGraph(osmData: { elements: any[] }): RoadGraph {
     }
   }
 
+  applyContiguousRoadChainTwistiness(edges);
   return { nodes, edges, adjacency };
 }
 
@@ -159,6 +198,143 @@ function parseOneway(tags: Record<string, any>): 'no' | 'forward' | 'reverse' {
   if (oneway === 'yes' || oneway === 'true' || oneway === '1') return 'forward';
   if (oneway === '-1' || oneway === 'reverse') return 'reverse';
   return 'no';
+}
+
+/** Normalize OSM name/ref for equality-only chain matching (not preference). */
+export function normalizeRoadLabel(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const normalized = value.trim().toLowerCase().replace(/\s+/g, ' ');
+  return normalized.length > 0 ? normalized : null;
+}
+
+/**
+ * Contiguous-chain identity: prefer `name`, else `ref`. Unnamed / unref'd
+ * edges keep their per-segment intrinsic twistiness and are never chained.
+ */
+export function roadChainKey(tags: Record<string, any>): string | null {
+  return normalizeRoadLabel(tags?.name) ?? normalizeRoadLabel(tags?.ref);
+}
+
+function baseHighwayClass(highway: string): string {
+  return highway.endsWith('_link') ? highway.slice(0, -5) : highway;
+}
+
+/** Same class, or both canyon-family arterials continuing one named corridor. */
+export function highwaysCompatibleForChain(a: string, b: string): boolean {
+  const baseA = baseHighwayClass(a);
+  const baseB = baseHighwayClass(b);
+  if (baseA === baseB) return true;
+  return COMPATIBLE_CANYON_HIGHWAYS.has(baseA) && COMPATIBLE_CANYON_HIGHWAYS.has(baseB);
+}
+
+/**
+ * Modest sustained-corridor bonus from *chain* length (not OSM way fragments).
+ * Isolated ~300 m streets stay at 1.0; 5–20+ km rural canyons get up to ~1.25×.
+ */
+export function sustainedCorridorBonus(chainLengthMeters: number): number {
+  const km = chainLengthMeters / 1000;
+  if (!Number.isFinite(km) || km < 3) return 1.0;
+  if (km < 5) return 1.0 + 0.05 * ((km - 3) / 2);
+  if (km < 12) return 1.05 + 0.1 * ((km - 5) / 7);
+  if (km < 20) return 1.15 + 0.07 * ((km - 12) / 8);
+  return 1.25;
+}
+
+function otherEndpoint(edge: GraphEdge, nodeId: number): number {
+  return edge.from === nodeId ? edge.to : edge.from;
+}
+
+function concatenateChainGeometry(chain: GraphEdge[], startNodeId: number): Coordinates[] {
+  let current = startNodeId;
+  const geom: Coordinates[] = [];
+  for (const edge of chain) {
+    const forward = edge.from === current;
+    const pts = forward ? edge.geometry : edge.geometry.slice().reverse();
+    if (geom.length === 0) {
+      geom.push(...pts);
+    } else {
+      geom.push(...pts.slice(1));
+    }
+    current = otherEndpoint(edge, current);
+  }
+  return geom;
+}
+
+/**
+ * Re-score twistiness across contiguous same-road chains so:
+ * 1) junction bends between consecutive OSM way splits are not lost, and
+ * 2) sustained corridor length (5–20+ km) can apply a modest bonus.
+ */
+function applyContiguousRoadChainTwistiness(edges: Map<string, GraphEdge>): void {
+  const undirectedAdj = new Map<number, GraphEdge[]>();
+  const addUndirected = (nodeId: number, edge: GraphEdge) => {
+    if (!undirectedAdj.has(nodeId)) undirectedAdj.set(nodeId, []);
+    undirectedAdj.get(nodeId)!.push(edge);
+  };
+  for (const edge of edges.values()) {
+    addUndirected(edge.from, edge);
+    addUndirected(edge.to, edge);
+  }
+
+  const visited = new Set<string>();
+
+  const extend = (
+    startNode: number,
+    prevEdge: GraphEdge,
+    key: string
+  ): GraphEdge[] => {
+    const grown: GraphEdge[] = [];
+    let node = startNode;
+    let previous = prevEdge;
+    while (true) {
+      const candidates = (undirectedAdj.get(node) || []).filter(
+        candidate =>
+          candidate.id !== previous.id &&
+          !visited.has(candidate.id) &&
+          roadChainKey(candidate.tags) === key &&
+          highwaysCompatibleForChain(previous.highway, candidate.highway)
+      );
+      // Degree-2 / unique continuation only — ambiguous same-name junctions break.
+      if (candidates.length !== 1) break;
+      const next = candidates[0];
+      visited.add(next.id);
+      grown.push(next);
+      node = otherEndpoint(next, node);
+      previous = next;
+    }
+    return grown;
+  };
+
+  for (const seed of edges.values()) {
+    if (visited.has(seed.id)) continue;
+    const key = roadChainKey(seed.tags);
+    if (!key) {
+      visited.add(seed.id);
+      continue;
+    }
+
+    visited.add(seed.id);
+    // Grow outward from each end of the seed, then reverse the left wing so
+    // the ordered chain runs far-left → seed → far-right.
+    const leftOutward = extend(seed.from, seed, key);
+    const rightOutward = extend(seed.to, seed, key);
+    const chain = [...leftOutward.slice().reverse(), seed, ...rightOutward];
+
+    // Far end of the left wing (or seed.from when there is no left wing).
+    let chainStart = seed.from;
+    for (const edge of leftOutward) {
+      chainStart = otherEndpoint(edge, chainStart);
+    }
+
+    const chainLength = chain.reduce((sum, edge) => sum + edge.lengthMeters, 0);
+    const geometry = concatenateChainGeometry(chain, chainStart);
+    const { twistiness: intrinsic } = twistinessCalculator.calculateGeometryTwistiness(geometry);
+    const bonus = sustainedCorridorBonus(chainLength);
+    const scored = Math.min(TWISTINESS_CAP, intrinsic * bonus);
+    for (const edge of chain) {
+      edge.twistiness = scored;
+    }
+  }
 }
 
 /**

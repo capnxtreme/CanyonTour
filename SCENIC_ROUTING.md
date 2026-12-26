@@ -1,6 +1,25 @@
 # Scenic Route Optimization
 
+## Current twistiness model (graph engine)
+
+Implemented in `canyon-tour/src/services/osm/twistinessCalculator.ts` and
+applied during `buildRoadGraph`:
+
+1. **Degrees/km curvature** — sum of absolute local-tangent heading changes
+   (cos(lat)-adjusted lon) per path kilometre; drop turns `<~2.5°` and vertices
+   closer than ~18 m so OSM node density cannot inflate scores.
+2. **0–8 scale mapping** — piecewise-linear from °/km bands (straight →
+   suburban → flowing canyon → technical switchbacks) so
+   `graphRouter` / `pinPlacement` / `corridorDiversity` thresholds stay calibrated.
+3. **No per-way length / node-count factors** — short OSM way slices of a
+   hairpin score like long slices of the same curve.
+4. **Contiguous same-road chains** — after edges are built, chains sharing
+   normalized `name`/`ref` + compatible highway class re-score on concatenated
+   geometry (junction bends preserved) and apply a modest sustained-corridor
+   length bonus (chain length, not way fragments).
+
 ## Roads API Features for Scenic Routing
+(Historical / exploratory notes below — production routing uses the OSM graph engine.)
 
 ### 1. Road Geometry Analysis
 ```javascript

@@ -10,11 +10,15 @@ import {
   executeHedgedOverpassQuery,
   fetchMissingArterialTiles,
   mapWithConcurrency,
+  orderOverpassEndpoints,
   osmClient,
   OVERPASS_ATTEMPT_TIMEOUT_MS,
   OVERPASS_ENDPOINTS,
   OVERPASS_HEDGE_DELAY_MS,
+  OVERPASS_MIRROR_COOLDOWN_MS,
   OVERPASS_TILE_CONCURRENCY,
+  OVERPASS_TILE_MAX_ATTEMPTS,
+  resetMirrorCooldowns,
   RESIDENTIAL_AROUND_METERS,
   WIDE_QUERY_TILE_THRESHOLD,
 } from './osmClient';
@@ -162,9 +166,10 @@ describe('buildDiscoveryLocalsAndBordersQuery', () => {
 });
 
 describe('mapWithConcurrency / fetchMissingArterialTiles', () => {
-  it('caps Overpass tile concurrency at 2', () => {
+  it('caps Overpass tile concurrency at 2 and retries at most twice', () => {
     expect(OVERPASS_TILE_CONCURRENCY).toBe(2);
     expect(WIDE_QUERY_TILE_THRESHOLD).toBe(4);
+    expect(OVERPASS_TILE_MAX_ATTEMPTS).toBe(2);
   });
 
   it('runs at most N workers at a time', async () => {
@@ -189,7 +194,7 @@ describe('mapWithConcurrency / fetchMissingArterialTiles', () => {
     }
   });
 
-  it('retries failed tiles with backoff and continues on peripheral failure', async () => {
+  it('retries failed tiles once with backoff and continues on peripheral failure', async () => {
     vi.useFakeTimers();
     try {
       const tiles = [
@@ -199,7 +204,8 @@ describe('mapWithConcurrency / fetchMissingArterialTiles', () => {
       let calls = 0;
       const executeQuery = async () => {
         calls += 1;
-        if (calls <= 2) return null; // first tile fails then succeeds
+        // Tile 0: attempt 1 fails, attempt 2 succeeds. Tile 1: succeeds first try.
+        if (calls === 1) return null;
         return { elements: [{ type: 'way', id: calls, tags: { highway: 'secondary' } }] };
       };
 
@@ -209,14 +215,109 @@ describe('mapWithConcurrency / fetchMissingArterialTiles', () => {
         radiusKm: 100,
         executeQuery,
       });
-      // Exponential backoff: 1500ms then 3000ms between the first tile's retries.
-      await vi.advanceTimersByTimeAsync(10_000);
+      // Single backoff between the two attempts on the first tile (1.5s).
+      await vi.advanceTimersByTimeAsync(5_000);
       const result = await pending;
 
-      expect(result.hits.size).toBeGreaterThanOrEqual(1);
-      expect(calls).toBeGreaterThanOrEqual(2);
+      expect(result.hits.size).toBe(2);
+      expect(calls).toBe(3); // fail + retry on tile0, one success on tile1
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it('round-robins starting mirrors across concurrent tiles', async () => {
+    resetMirrorCooldowns();
+    vi.stubGlobal('fetch', vi.fn());
+    try {
+      const tiles = [
+        osmTileKey(32.75, -116.9),
+        osmTileKey(33.25, -116.9),
+        osmTileKey(32.75, -116.4),
+      ];
+      const firstUrlByTile: string[] = [];
+      (fetch as ReturnType<typeof vi.fn>).mockImplementation((url: string) => {
+        firstUrlByTile.push(url as string);
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            elements: [{ type: 'way', id: firstUrlByTile.length, tags: { highway: 'secondary' } }],
+          }),
+        });
+      });
+
+      await fetchMissingArterialTiles(tiles, { concurrency: 1 });
+
+      // concurrency 1 → tiles run in index order; each wins on its rotated first mirror.
+      expect(firstUrlByTile).toEqual([
+        OVERPASS_ENDPOINTS[0],
+        OVERPASS_ENDPOINTS[1],
+        OVERPASS_ENDPOINTS[2],
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+      resetMirrorCooldowns();
+    }
+  });
+});
+
+describe('orderOverpassEndpoints / mirror cooldowns', () => {
+  beforeEach(() => {
+    resetMirrorCooldowns();
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    resetMirrorCooldowns();
+    vi.useRealTimers();
+  });
+
+  it('rotates the starting mirror by startOffset', () => {
+    expect(orderOverpassEndpoints(OVERPASS_ENDPOINTS, 0)).toEqual([...OVERPASS_ENDPOINTS]);
+    expect(orderOverpassEndpoints(OVERPASS_ENDPOINTS, 1)).toEqual([
+      OVERPASS_ENDPOINTS[1],
+      OVERPASS_ENDPOINTS[2],
+      OVERPASS_ENDPOINTS[0],
+    ]);
+    expect(orderOverpassEndpoints(OVERPASS_ENDPOINTS, 2)).toEqual([
+      OVERPASS_ENDPOINTS[2],
+      OVERPASS_ENDPOINTS[0],
+      OVERPASS_ENDPOINTS[1],
+    ]);
+  });
+
+  it('keeps cooled-down mirrors last while preserving round-robin within groups', async () => {
+    vi.stubGlobal('fetch', vi.fn());
+    try {
+      // Fail mirror #0 immediately, succeed on #1 → #0 enters cooldown.
+      (fetch as ReturnType<typeof vi.fn>)
+        .mockResolvedValueOnce({ ok: false, status: 504, json: async () => ({}) })
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({ elements: [{ type: 'way', id: 1 }] }),
+        });
+
+      await executeHedgedOverpassQuery('cool-first', { startOffset: 0 });
+
+      // Offset 0 rotate [0,1,2] → healthy [1,2] ahead of cooled [0].
+      expect(orderOverpassEndpoints(OVERPASS_ENDPOINTS, 0)).toEqual([
+        OVERPASS_ENDPOINTS[1],
+        OVERPASS_ENDPOINTS[2],
+        OVERPASS_ENDPOINTS[0],
+      ]);
+      // Offset 2 rotate [2,0,1] → healthy [2,1] ahead of cooled [0].
+      expect(orderOverpassEndpoints(OVERPASS_ENDPOINTS, 2)).toEqual([
+        OVERPASS_ENDPOINTS[2],
+        OVERPASS_ENDPOINTS[1],
+        OVERPASS_ENDPOINTS[0],
+      ]);
+
+      await vi.advanceTimersByTimeAsync(OVERPASS_MIRROR_COOLDOWN_MS);
+      expect(orderOverpassEndpoints(OVERPASS_ENDPOINTS, 0)).toEqual([...OVERPASS_ENDPOINTS]);
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 });
@@ -258,10 +359,12 @@ describe('buildPartialOverpassQuery', () => {
 
 describe('executeHedgedOverpassQuery', () => {
   beforeEach(() => {
+    resetMirrorCooldowns();
     vi.stubGlobal('fetch', vi.fn());
   });
 
   afterEach(() => {
+    resetMirrorCooldowns();
     vi.unstubAllGlobals();
     vi.useRealTimers();
   });
@@ -313,6 +416,32 @@ describe('executeHedgedOverpassQuery', () => {
     expect((fetch as ReturnType<typeof vi.fn>).mock.calls[1][0]).toBe(OVERPASS_ENDPOINTS[1]);
   });
 
+  it('does not prematurely hedge when mirror #1 responds under the 18s hedge delay', async () => {
+    vi.useFakeTimers();
+    const payload = { elements: [{ type: 'way', id: 1 }] };
+
+    (fetch as ReturnType<typeof vi.fn>).mockImplementation(() => {
+      return new Promise(resolve => {
+        setTimeout(() => {
+          resolve({
+            ok: true,
+            status: 200,
+            json: async () => payload,
+          });
+        }, 12_000);
+      });
+    });
+
+    const pending = executeHedgedOverpassQuery('query');
+    // Typical metro tile latency — still below OVERPASS_HEDGE_DELAY_MS.
+    await vi.advanceTimersByTimeAsync(12_000);
+    const result = await pending;
+
+    expect(result).toEqual(payload);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect((fetch as ReturnType<typeof vi.fn>).mock.calls[0][0]).toBe(OVERPASS_ENDPOINTS[0]);
+  });
+
   it('launches mirror #2 after the hedge delay when mirror #1 headers stall, then aborts #1', async () => {
     vi.useFakeTimers();
     const payload = { elements: [{ type: 'way', id: 7 }] };
@@ -341,7 +470,10 @@ describe('executeHedgedOverpassQuery', () => {
     });
 
     const pending = executeHedgedOverpassQuery('query');
-    await vi.advanceTimersByTimeAsync(OVERPASS_HEDGE_DELAY_MS + 20);
+    // Still alone just before the hedge fires.
+    await vi.advanceTimersByTimeAsync(OVERPASS_HEDGE_DELAY_MS - 1);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(20);
     const result = await pending;
 
     expect(result).toEqual(payload);
@@ -387,9 +519,50 @@ describe('executeHedgedOverpassQuery', () => {
     expect(accepted).toEqual({ elements: [] });
   });
 
-  it('keeps a 60s client abort budget and a ~7s hedge delay', () => {
+  it('deprioritizes a mirror after 429/504 for 60s, then restores it', async () => {
+    vi.useFakeTimers();
+    const payload = { elements: [{ type: 'way', id: 3 }] };
+    (fetch as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce({ ok: false, status: 429, json: async () => ({}) })
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => payload })
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => payload })
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => payload });
+
+    await executeHedgedOverpassQuery('q1');
+    const calls = (fetch as ReturnType<typeof vi.fn>).mock.calls;
+    expect(calls[0][0]).toBe(OVERPASS_ENDPOINTS[0]);
+    expect(calls[1][0]).toBe(OVERPASS_ENDPOINTS[1]);
+
+    // Cooldown still active — next query should skip maps.mail.ru.
+    await executeHedgedOverpassQuery('q2');
+    expect(calls[2][0]).toBe(OVERPASS_ENDPOINTS[1]);
+
+    await vi.advanceTimersByTimeAsync(OVERPASS_MIRROR_COOLDOWN_MS);
+    await executeHedgedOverpassQuery('q3');
+    expect(calls[3][0]).toBe(OVERPASS_ENDPOINTS[0]);
+  });
+
+  it('still tries cooled-down mirrors when every host is degraded', async () => {
+    const payload = { elements: [{ type: 'way', id: 5 }] };
+    (fetch as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce({ ok: false, status: 504, json: async () => ({}) })
+      .mockResolvedValueOnce({ ok: false, status: 503, json: async () => ({}) })
+      .mockResolvedValueOnce({ ok: false, status: 429, json: async () => ({}) })
+      // All three cooled — next query still falls back to them in round-robin order.
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => payload });
+
+    expect(await executeHedgedOverpassQuery('all-fail')).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(3);
+
+    const recovered = await executeHedgedOverpassQuery('fallback');
+    expect(recovered).toEqual(payload);
+    expect((fetch as ReturnType<typeof vi.fn>).mock.calls[3][0]).toBe(OVERPASS_ENDPOINTS[0]);
+  });
+
+  it('keeps a 60s client abort budget and an 18s hedge delay', () => {
     expect(OVERPASS_ATTEMPT_TIMEOUT_MS).toBe(60_000);
-    expect(OVERPASS_HEDGE_DELAY_MS).toBe(7_000);
+    expect(OVERPASS_HEDGE_DELAY_MS).toBe(18_000);
+    expect(OVERPASS_MIRROR_COOLDOWN_MS).toBe(60_000);
   });
 });
 
@@ -490,6 +663,7 @@ describe('osmClient.fetchRoadData', () => {
 
   beforeEach(async () => {
     clearOsmRoadCache();
+    resetMirrorCooldowns();
     installFakeIdb();
     await clearAllOsmCaches();
     vi.stubGlobal('fetch', vi.fn());
@@ -497,6 +671,7 @@ describe('osmClient.fetchRoadData', () => {
 
   afterEach(async () => {
     clearOsmRoadCache();
+    resetMirrorCooldowns();
     await clearAllOsmCaches();
     Object.defineProperty(globalThis, 'indexedDB', {
       configurable: true,

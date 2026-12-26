@@ -65,6 +65,8 @@ export interface BreakfastPoi {
   addrStreet?: string;
   addrCity?: string;
   addrHousenumber?: string;
+  /** OSM `addr:country` when present (ISO or name) — used by border guard. */
+  addrCountry?: string;
   kind: BreakfastPoiKind;
 }
 
@@ -243,6 +245,7 @@ function elementToPoi(element: any): BreakfastPoi | null {
     addrStreet: tags['addr:street'],
     addrCity: tags['addr:city'] || tags['addr:town'] || tags['addr:place'],
     addrHousenumber: tags['addr:housenumber'],
+    addrCountry: tags['addr:country'] || tags['addr:country_code'],
     kind,
   };
 }

@@ -97,7 +97,19 @@ A web application that helps users plan and share scenic canyon drives with frie
    vs **Scenic loop**). Algorithm is canyons-first, food-second:
    - Regional arterial Overpass fetch around Start (radii ~45 / 75 / 110 km)
      reusing the 0.5° IndexedDB tile cache (same highway filter as corridor
-     routing — no wide unclassified/residential bloat).
+     routing — no wide unclassified/residential bloat). The same Overpass
+     round-trip also pulls `barrier=border_control`, `amenity=customs`, and
+     `border_type=nation` features (tags printed after `out skel qt`) so the
+     discovery graph can sever true international crossings with **zero extra
+     network hops**.
+   - **International-border guard** (general — never street names): discovery
+     drops highway ways whose geometry leaves the starting country (compact
+     US polygon when Start is in the US), severs the graph only at
+     border-control nodes that actually cross out of that country (inland
+     Border Patrol checkpoints on US highways stay connected), and rejects
+     canyon apexes / path geometry / breakfast POIs outside the starting
+     country (`addr:country` + polygon). Drives starting in the US never
+     finish in Mexico or Canada.
    - Single outbound scenic Dijkstra (`CORE_SCENIC_PROFILE`) scores canyon
      corridor endpoints in the target distance band by cumulative twistiness,
      sustained rural canyon mileage, and low freeway share; angular sector

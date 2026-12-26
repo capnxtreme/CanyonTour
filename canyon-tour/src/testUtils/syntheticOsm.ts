@@ -3,14 +3,24 @@
  * shared west endpoint (A) and east endpoint (B):
  *
  *  - "Straight Road": ~9.3 km direct secondary road with no curves.
- *  - "Twisty Road": ~14.5 km zigzag secondary road with high twistiness.
+ *  - "Twisty Road": zigzag secondary with flowing-canyon °/km twistiness.
  *
  * Node IDs: A = 1, B = 2, straight road interior = 100.., twisty = 200..
+ *
+ * Zigzag note: under physically true °/km scoring, frequent modest turns beat
+ * sparse huge zigzags (which inflate path length more than heading change).
  */
 
 const WEST_LON = -116.9;
 const EAST_LON = -116.8;
 const BASE_LAT = 32.7;
+
+/** Default amplitude (° lat) for flowing-canyon synthetic zigzags. */
+export const CANYON_ZIG_AMP = 0.007;
+
+export function zigLat(baseLat: number, index: number, amplitudeDeg = CANYON_ZIG_AMP): number {
+  return baseLat + (index % 2 === 1 ? amplitudeDeg : 0);
+}
 
 export const NODE_A_ID = 1;
 export const NODE_B_ID = 2;
@@ -47,13 +57,12 @@ export function buildSyntheticNetwork(): { elements: any[] } {
     },
   });
 
-  // Twisty road: zigzag between BASE_LAT and BASE_LAT + 0.01 every 0.01 lon.
+  // Twisty road: frequent modest zigzags → ~110–140 °/km (flowing canyon).
   const twistyNodeIds = [NODE_A_ID];
-  const steps = 10;
+  const steps = 20;
   for (let i = 1; i < steps; i++) {
     const id = 200 + i;
-    const lat = BASE_LAT + (i % 2 === 1 ? 0.01 : 0);
-    addNode(id, lat, WEST_LON + (EAST_LON - WEST_LON) * (i / steps));
+    addNode(id, zigLat(BASE_LAT, i), WEST_LON + (EAST_LON - WEST_LON) * (i / steps));
     twistyNodeIds.push(id);
   }
   twistyNodeIds.push(NODE_B_ID);
@@ -108,12 +117,11 @@ export function buildSyntheticNetworkWithAlternatives(): { elements: any[] } {
     },
   });
 
-  // Medium corridor: gentle north offset.
+  // Medium corridor: gentler than twisty but still above alt quality floor.
   const mediumNodeIds = [NODE_A_ID];
-  for (let i = 1; i < 8; i++) {
+  for (let i = 1; i < 16; i++) {
     const id = 300 + i;
-    const lat = BASE_LAT + (i % 2 === 1 ? 0.004 : 0);
-    addNode(id, lat, WEST_LON + (EAST_LON - WEST_LON) * (i / 8));
+    addNode(id, zigLat(BASE_LAT, i, 0.0045), WEST_LON + (EAST_LON - WEST_LON) * (i / 16));
     mediumNodeIds.push(id);
   }
   mediumNodeIds.push(NODE_B_ID);
@@ -130,13 +138,12 @@ export function buildSyntheticNetworkWithAlternatives(): { elements: any[] } {
     },
   });
 
-  // High-twistiness corridor: large zigzag.
+  // High-twistiness corridor: denser zigzags than medium.
   const twistyNodeIds = [NODE_A_ID];
-  const steps = 10;
+  const steps = 22;
   for (let i = 1; i < steps; i++) {
     const id = 200 + i;
-    const lat = BASE_LAT + (i % 2 === 1 ? 0.012 : 0);
-    addNode(id, lat, WEST_LON + (EAST_LON - WEST_LON) * (i / steps));
+    addNode(id, zigLat(BASE_LAT, i, 0.008), WEST_LON + (EAST_LON - WEST_LON) * (i / steps));
     twistyNodeIds.push(id);
   }
   twistyNodeIds.push(NODE_B_ID);
@@ -156,10 +163,6 @@ export function buildSyntheticNetworkWithAlternatives(): { elements: any[] } {
   return { elements };
 }
 
-/**
- * Single paved corridor with no alternate. Fastest path == scenic path, so
- * divergence-based Google Maps pinning should emit zero waypoints.
- */
 /**
  * Short, nearly-straight single corridor (~3.5 km) with no alternate.
  * Stays under protected-canyon lock thresholds so pathToWaypoints emits 0
@@ -269,11 +272,10 @@ export function buildScenicWithHighwayBypass(): { elements: any[] } {
 
   // Slower twisty canyon (scenic choice).
   const canyonIds = [NODE_A_ID];
-  const steps = 16;
+  const steps = 28;
   for (let i = 1; i < steps; i++) {
     const id = 200 + i;
-    const lat = baseLat + (i % 2 === 1 ? 0.015 : 0);
-    addNode(id, lat, westLon + (eastLon - westLon) * (i / steps));
+    addNode(id, zigLat(baseLat, i), westLon + (eastLon - westLon) * (i / steps));
     canyonIds.push(id);
   }
   canyonIds.push(NODE_B_ID);
@@ -326,10 +328,9 @@ export function buildMultiCorridorSwapNetwork(): { elements: any[] } {
 
   // Shared first leg: twisty secondary A → J.
   const sharedIds = [NODE_A_ID];
-  for (let i = 1; i < 10; i++) {
+  for (let i = 1; i < 20; i++) {
     const id = 100 + i;
-    const lat = baseLat + (i % 2 === 1 ? 0.012 : 0);
-    addNode(id, lat, westLon + (midLon - westLon) * (i / 10));
+    addNode(id, zigLat(baseLat, i), westLon + (midLon - westLon) * (i / 20));
     sharedIds.push(id);
   }
   sharedIds.push(junctionId);
@@ -349,10 +350,9 @@ export function buildMultiCorridorSwapNetwork(): { elements: any[] } {
   // South second leg (optimal): shorter high-twist J → B — wins under the
   // scenic cost floor where cost ≈ length for high-twist secondaries.
   const southIds = [junctionId];
-  for (let i = 1; i < 10; i++) {
+  for (let i = 1; i < 20; i++) {
     const id = 300 + i;
-    const lat = baseLat - (i % 2 === 1 ? 0.012 : 0);
-    addNode(id, lat, midLon + (eastLon - midLon) * (i / 10));
+    addNode(id, zigLat(baseLat, i, -CANYON_ZIG_AMP), midLon + (eastLon - midLon) * (i / 20));
     southIds.push(id);
   }
   southIds.push(NODE_B_ID);
@@ -371,10 +371,9 @@ export function buildMultiCorridorSwapNetwork(): { elements: any[] } {
 
   // North second leg (partial-swap alternative): longer high-twist detour.
   const northIds = [junctionId];
-  for (let i = 1; i < 14; i++) {
+  for (let i = 1; i < 28; i++) {
     const id = 200 + i;
-    const lat = baseLat + (i % 2 === 1 ? 0.018 : 0);
-    addNode(id, lat, midLon + (eastLon - midLon) * (i / 14));
+    addNode(id, zigLat(baseLat, i, 0.008), midLon + (eastLon - midLon) * (i / 28));
     northIds.push(id);
   }
   northIds.push(NODE_B_ID);
@@ -393,10 +392,9 @@ export function buildMultiCorridorSwapNetwork(): { elements: any[] } {
 
   // Full alternate corridor A → B (never uses the shared junction).
   const altIds = [NODE_A_ID];
-  for (let i = 1; i < 18; i++) {
+  for (let i = 1; i < 36; i++) {
     const id = 400 + i;
-    const lat = baseLat + 0.05 + (i % 2 === 1 ? 0.015 : 0);
-    addNode(id, lat, westLon + (eastLon - westLon) * (i / 18));
+    addNode(id, zigLat(baseLat + 0.05, i), westLon + (eastLon - westLon) * (i / 36));
     altIds.push(id);
   }
   altIds.push(NODE_B_ID);
@@ -562,11 +560,10 @@ export function buildRuralCanyonVsHighwayNetwork(): { elements: any[] } {
   });
 
   const canyonIds = [NODE_A_ID];
-  const steps = 18;
+  const steps = 40;
   for (let i = 1; i < steps; i++) {
     const id = 200 + i;
-    const lat = baseLat + (i % 2 === 1 ? 0.018 : 0);
-    addNode(id, lat, westLon + (eastLon - westLon) * (i / steps));
+    addNode(id, zigLat(baseLat, i, 0.008), westLon + (eastLon - westLon) * (i / steps));
     canyonIds.push(id);
   }
   canyonIds.push(NODE_B_ID);
@@ -607,12 +604,12 @@ export function buildTravelTimeCompetitiveAltNetwork(): { elements: any[] } {
   addNode(NODE_A_ID, baseLat, westLon);
   addNode(NODE_B_ID, baseLat, eastLon);
 
-  // Scenic winner: shorter high-twist secondary (cost floor ≈ length), slower.
+  // Scenic winner: dense modest zigzags → high °/km without ballooning length;
+  // posted 35 mph so travel-time still prefers Fast Alt.
   const scenicIds = [NODE_A_ID];
-  for (let i = 1; i < 12; i++) {
+  for (let i = 1; i < 36; i++) {
     const id = 200 + i;
-    const lat = baseLat + (i % 2 === 1 ? 0.014 : 0);
-    addNode(id, lat, westLon + (eastLon - westLon) * (i / 12));
+    addNode(id, zigLat(baseLat, i, 0.0035), westLon + (eastLon - westLon) * (i / 36));
     scenicIds.push(id);
   }
   scenicIds.push(NODE_B_ID);
@@ -633,11 +630,12 @@ export function buildTravelTimeCompetitiveAltNetwork(): { elements: any[] } {
   // prefers Twisty Scenic Rd, but travel-time routing prefers this corridor,
   // so Option 2 can look "already locked" to the OSM model unless a unique-
   // corridor pin is forced.
+  // Above mild-detour soft-penalty floor (1.6) so diversity search can use it,
+  // but still worse scenic cost than Twisty Scenic (and faster travel-time).
   const altIds = [NODE_A_ID];
-  for (let i = 1; i < 18; i++) {
+  for (let i = 1; i < 22; i++) {
     const id = 300 + i;
-    const lat = baseLat - 0.02 - (i % 2 === 1 ? 0.01 : 0);
-    addNode(id, lat, westLon + (eastLon - westLon) * (i / 18));
+    addNode(id, zigLat(baseLat - 0.02, i, 0.0055), westLon + (eastLon - westLon) * (i / 22));
     altIds.push(id);
   }
   altIds.push(NODE_B_ID);

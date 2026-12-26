@@ -744,10 +744,10 @@ function App() {
     <div className="app-container">
       <div className="app-top">
         <header className="sidebar-header">
-          <h1 className="sidebar-brand">Canyon Tour</h1>
+          <h1 className="sidebar-brand">CanyonRun</h1>
           {!showCollapsedSummary && (
             <p className="sidebar-tagline">
-              Twisty canyon drives, ready for Google Maps
+              Twisty Drive Planner
             </p>
           )}
         </header>

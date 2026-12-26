@@ -1,4 +1,4 @@
-# Canyon Tour App Requirements
+# CanyonRun App Requirements
 
 ## Overview
 A web application that helps users plan and share scenic canyon drives with friends through QR codes that link to Google Maps navigation with waypoints.

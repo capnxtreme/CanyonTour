@@ -1,6 +1,6 @@
-# 🏔️ Canyon Tour
+# CanyonRun — Twisty Drive Planner
 
-Plan and share twisty, scenic canyon drives. Canyon Tour analyzes OpenStreetMap
+Plan and share twisty, scenic canyon drives. CanyonRun analyzes OpenStreetMap
 road data to find genuinely curvy 2-lane roads between two locations, builds
 optimized routes, and produces a Google Maps link + QR code (and GPX file) so
 you and your friends can navigate them.

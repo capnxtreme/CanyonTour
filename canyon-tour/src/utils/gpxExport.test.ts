@@ -84,24 +84,24 @@ describe('buildRouteGpx', () => {
 });
 
 describe('gpxFilename', () => {
-  test('builds canyontour-start-to-end-optN.gpx slugs', () => {
+  test('builds canyonrun-start-to-end-optN.gpx slugs', () => {
     expect(
       gpxFilename(makeOption(), {
         startName: 'Bird Rock Coffee',
         endName: 'Palomar Mountain',
         optionIndex: 3,
       })
-    ).toBe('canyontour-bird-rock-coffee-to-palomar-mountain-opt3.gpx');
+    ).toBe('canyonrun-bird-rock-coffee-to-palomar-mountain-opt3.gpx');
   });
 
   test('slugifies the route name when start/end are missing', () => {
     expect(gpxFilename(makeOption({ name: 'via Lyons Valley Rd & Sunrise Hwy' }))).toBe(
-      'canyontour-via-lyons-valley-rd-sunrise-hwy.gpx'
+      'canyonrun-via-lyons-valley-rd-sunrise-hwy.gpx'
     );
   });
 
   test('falls back for empty names', () => {
-    expect(gpxFilename(makeOption({ name: '!!!' }))).toBe('canyontour-route.gpx');
+    expect(gpxFilename(makeOption({ name: '!!!' }))).toBe('canyonrun-route.gpx');
   });
 });
 

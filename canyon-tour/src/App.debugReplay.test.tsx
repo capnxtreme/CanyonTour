@@ -99,6 +99,6 @@ describe('App debug hash replay', () => {
       ).toBeInTheDocument();
     });
 
-    expect(screen.getByText(/Canyon Tour/i)).toBeInTheDocument();
+    expect(screen.getByText(/CanyonRun/i)).toBeInTheDocument();
   });
 });

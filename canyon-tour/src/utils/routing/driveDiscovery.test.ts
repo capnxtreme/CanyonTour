@@ -4,10 +4,13 @@ import {
   bearingDegrees,
   discoverCanyonCorridors,
   generateDiscoveredDriveOptions,
+  isViableScenicLoopAfterStrip,
+  minScenicLoopMeters,
   revealNextDiscoveryBatch,
   scoreCorridorCandidate,
   selectDiverseCorridors,
   DRIVE_LENGTH_SPECS,
+  MIN_SCENIC_LOOP_AVG_TWIST,
   type DiscoveredCorridor,
 } from './driveDiscovery';
 import {
@@ -330,6 +333,72 @@ describe('DRIVE_LENGTH_SPECS', () => {
     expect(DRIVE_LENGTH_SPECS['3plus'].searchRadiusKm).toBe(100);
     expect(DRIVE_LENGTH_SPECS['2hrs'].minMiles).toBe(65);
     expect(DRIVE_LENGTH_SPECS['2hrs'].maxMiles).toBe(105);
+  });
+});
+
+describe('scenic loop post-strip quality gate', () => {
+  test('minScenicLoopMeters scales with drive-length pill and floors at 20 km', () => {
+    // ~1 hr: never a 4-mile neighborhood lap (~19 mi floor from 0.55×35 mi).
+    expect(minScenicLoopMeters(DRIVE_LENGTH_SPECS['1hr'])).toBeGreaterThanOrEqual(20_000);
+    expect(minScenicLoopMeters(DRIVE_LENGTH_SPECS['1hr'])).toBeCloseTo(
+      35 * 1609.344 * 0.55,
+      0
+    );
+    // ~2 hrs: never a 10-mile remnant.
+    expect(minScenicLoopMeters(DRIVE_LENGTH_SPECS['2hrs'])).toBeGreaterThan(16_000);
+    expect(minScenicLoopMeters(DRIVE_LENGTH_SPECS['2hrs'])).toBeCloseTo(
+      65 * 1609.344 * 0.55,
+      0
+    );
+    expect(minScenicLoopMeters(DRIVE_LENGTH_SPECS['3plus'])).toBeGreaterThan(
+      minScenicLoopMeters(DRIVE_LENGTH_SPECS['2hrs'])
+    );
+  });
+
+  test('rejects a stripped micro-loop left after chopping a canyon stem', () => {
+    // Live bug shape: outbound was a long canyon; stripOutAndBackSpurs left a
+    // ~6.9 km suburban circle (Jamacha / Hilton Head scale).
+    const outbound = fakePath('canyon', 80_000);
+    const microLoop = fakePath('suburb', 6_900);
+    microLoop.averageTwistiness = 0.35; // flat neighborhood roads
+    expect(
+      isViableScenicLoopAfterStrip(microLoop, outbound, DRIVE_LENGTH_SPECS['1hr'])
+    ).toBe(false);
+    expect(
+      isViableScenicLoopAfterStrip(microLoop, outbound, DRIVE_LENGTH_SPECS['2hrs'])
+    ).toBe(false);
+  });
+
+  test('rejects when stripping removed most of the outbound canyon length', () => {
+    const outbound = fakePath('canyon', 90_000);
+    // Long enough to clear the 1hr floor, but < 85% of outbound.
+    const truncated = fakePath('truncated', 50_000);
+    truncated.averageTwistiness = 2.0;
+    expect(
+      isViableScenicLoopAfterStrip(truncated, outbound, DRIVE_LENGTH_SPECS['1hr'])
+    ).toBe(false);
+  });
+
+  test('rejects a long but non-twisty suburban circle', () => {
+    const outbound = fakePath('canyon', 80_000);
+    const flatLoop = fakePath('arterial', 100_000);
+    flatLoop.averageTwistiness = MIN_SCENIC_LOOP_AVG_TWIST - 0.1;
+    expect(
+      isViableScenicLoopAfterStrip(flatLoop, outbound, DRIVE_LENGTH_SPECS['2hrs'])
+    ).toBe(false);
+  });
+
+  test('accepts a real scenic loop that keeps canyon length and twist', () => {
+    const outbound = fakePath('canyon', 80_000);
+    // Distinct return corridor → full loop longer than outbound.
+    const combined = fakePath('loop', 145_000);
+    combined.averageTwistiness = 2.4;
+    expect(
+      isViableScenicLoopAfterStrip(combined, outbound, DRIVE_LENGTH_SPECS['1hr'])
+    ).toBe(true);
+    expect(
+      isViableScenicLoopAfterStrip(combined, outbound, DRIVE_LENGTH_SPECS['2hrs'])
+    ).toBe(true);
   });
 });
 

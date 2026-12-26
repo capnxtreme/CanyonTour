@@ -1,4 +1,21 @@
 import { Coordinates } from '../types';
+import { calculateDistance } from '../utils/routing/geoUtils';
+
+/** Merge Start+End into one LOOP pin when endpoints are this close (scenic loop). */
+export const LOOP_ENDPOINT_MERGE_METERS = 50;
+
+/**
+ * Scenic-loop map endpoints: Start and End coincide (or nearly so), so the
+ * preview should render a single LOOP marker instead of stacking START under END.
+ */
+export function shouldMergeLoopEndpoints(
+  start: Coordinates | null | undefined,
+  end: Coordinates | null | undefined,
+  mergeMeters: number = LOOP_ENDPOINT_MERGE_METERS
+): boolean {
+  if (!start || !end) return false;
+  return calculateDistance(start, end) <= mergeMeters;
+}
 
 export interface RoutePreviewView {
   WIDTH: number;

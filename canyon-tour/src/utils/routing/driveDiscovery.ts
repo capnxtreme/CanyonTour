@@ -108,6 +108,36 @@ export const DRIVE_LENGTH_SPECS: Record<DriveLengthPreset, DriveLengthSpec> = {
   },
 };
 
+/**
+ * After stripOutAndBackSpurs, a scenic loop must still be a real drive — not
+ * the tiny suburban remnant left when a canyon stem was chopped off.
+ * Scales with the chosen length pill (≈0.55× one-way min band, ≥20 km).
+ */
+export function minScenicLoopMeters(spec: DriveLengthSpec): number {
+  return Math.max(metersFromMiles(spec.minMiles) * 0.55, 20_000);
+}
+
+/** Soft floor for length-weighted twistiness on a surviving scenic loop. */
+export const MIN_SCENIC_LOOP_AVG_TWIST = 0.8;
+
+/**
+ * Post-strip quality gate for meetup scenic loops. Rejects micro-neighborhood
+ * remnants and loops that lost most of their outbound canyon to spur stripping.
+ */
+export function isViableScenicLoopAfterStrip(
+  combined: GraphPath,
+  outbound: GraphPath,
+  spec: DriveLengthSpec
+): boolean {
+  if (combined.edges.length === 0 || combined.totalLengthMeters <= 0) return false;
+  if (combined.totalLengthMeters < minScenicLoopMeters(spec)) return false;
+  // Stripping chopped away a huge chunk of the canyon stem.
+  if (combined.totalLengthMeters < outbound.totalLengthMeters * 0.85) return false;
+  // Flat suburban circle left behind after a twisty stem was removed.
+  if (combined.averageTwistiness < MIN_SCENIC_LOOP_AVG_TWIST) return false;
+  return true;
+}
+
 /** How many distinct corridors to discover (top 3 shown, next via Show 3 more). */
 export const DISCOVERY_CORRIDOR_TARGET = 9;
 export const DISCOVERY_PAGE_SIZE = 3;
@@ -481,6 +511,7 @@ function buildScenicLoopOption(
   start: Coordinates,
   startNode: GraphNode,
   corridor: DiscoveredCorridor,
+  spec: DriveLengthSpec,
   originName?: string
 ): RouteOption | null {
   const outbound = corridor.path;
@@ -499,6 +530,10 @@ function buildScenicLoopOption(
 
   // Require the return to share less than half of the outbound edges.
   if (pathOverlapFraction(returnPath, outbound) > 0.55) return null;
+
+  // Post-strip gate: do not ship a 4-mile suburban remnant after chopping a
+  // canyon out-and-back stem (length floor + strip-loss + twistiness).
+  if (!isViableScenicLoopAfterStrip(combined, outbound, spec)) return null;
 
   const roads = summarizeProminentRoads(combined, 2);
   const viaLabel = roads.length > 0 ? roads.join(' & ') : 'canyon loop';
@@ -657,6 +692,7 @@ export async function generateDiscoveredDriveOptions(
         start,
         startNode,
         corridor,
+        spec,
         discoveryOptions.originName
       );
       if (loop) loops.push(loop);

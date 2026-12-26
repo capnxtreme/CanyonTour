@@ -1,1 +1,59 @@
-<svg id="Capa_1" enable-background="new 0 0 512 512" viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg"><path d="m426.729 272h-30l-30 60h-35.729c0-21.372 0-126.088 0-150h-30v50.729l-31.73-15.865-30.973-154.864h-81.567l-30 60h-63.437l-31.276 187.658-32.017 30.984v171.358h512v-300h-55.271zm-305.729 210v-120h-30v120h-61v-128.642l29.983-29.016 28.724-172.342h32.293v81.213l60 60v128.787h30v-141.213l-60-60v-80.246l24.271-48.541h38.433l29.027 145.136 58.269 29.135v145.271l46.973 70.458zm361-240v240h-97.973l-53.027-79.542v-40.458h54.271l30-60h30l30-60z"/><path d="m437 150c41.355 0 75-33.645 75-75s-33.645-75-75-75-75 33.645-75 75 33.645 75 75 75zm0-120c24.813 0 45 20.187 45 45s-20.187 45-45 45-45-20.187-45-45 20.187-45 45-45z"/></svg> 
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" role="img" aria-label="CanyonRun">
+  <defs>
+    <linearGradient id="cr-badge-bg" x1="18" y1="8" x2="86" y2="94" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#111620"/>
+      <stop offset="1" stop-color="#171d29"/>
+    </linearGradient>
+    <linearGradient id="cr-amber" x1="50" y1="96" x2="68" y2="14" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#d9822b"/>
+      <stop offset="1" stop-color="#e59524"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Dark rounded-square badge -->
+  <rect width="100" height="100" rx="22" fill="url(#cr-badge-bg)"/>
+
+  <!-- Twin mountain peak silhouettes -->
+  <path
+    fill="#1e2636"
+    d="M0 70 L16 44 L27 56 L42 26 L58 54 L71 34 L90 60 L100 50 L100 100 L0 100 Z"
+  />
+  <!-- Inner ridge highlight -->
+  <path
+    fill="none"
+    stroke="#273247"
+    stroke-width="2"
+    stroke-linejoin="round"
+    d="M16 44 L27 56 L42 26 L58 54 L71 34 L90 60"
+  />
+
+  <!-- Bright white tapering two-lane S-curve road (filled ribbon, thicker for small sizes) -->
+  <path
+    fill="#ffffff"
+    d="M34 100
+       C32 86 30 74 38 64
+       C48 48 66 46 70 34
+       C74 22 66 16 64 10
+       C63 6 66 3 74 2
+       L80 3.5
+       C70 6 68 10 70 16
+       C74 28 80 32 74 44
+       C66 60 46 60 40 72
+       C36 80 38 90 40 100
+       Z"
+  />
+
+  <!-- Warm amber dashed centerline following the road -->
+  <path
+    fill="none"
+    stroke="url(#cr-amber)"
+    stroke-width="2.4"
+    stroke-linecap="round"
+    stroke-dasharray="4 3.2"
+    d="M37 97
+       C35 86 33 74 41 64
+       C51 48 69 46 72 34
+       C76 22 68 16 66 11
+       C65 7 68 4 75 3"
+  />
+</svg>

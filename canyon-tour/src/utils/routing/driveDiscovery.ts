@@ -98,7 +98,9 @@ export const DRIVE_LENGTH_SPECS: Record<DriveLengthPreset, DriveLengthSpec> = {
   '3plus': {
     preset: '3plus',
     label: '3+ hrs',
-    searchRadiusKm: 110,
+    // 100 km disk (~26 tiles max) — wide enough for 105–170 mi twisty bands
+    // without the old 110 km AABB dumping 30 metro/mountain tiles at once.
+    searchRadiusKm: 100,
     minMiles: 105,
     maxMiles: 170,
     minMinutes: 150,

@@ -26,7 +26,7 @@ vi.mock('./utils/routingUtils', () => ({
   DRIVE_LENGTH_SPECS: {
     '1hr': { searchRadiusKm: 45 },
     '2hrs': { searchRadiusKm: 75 },
-    '3plus': { searchRadiusKm: 110 },
+    '3plus': { searchRadiusKm: 100 },
   },
   DISCOVERY_PAGE_SIZE: 3,
   revealNextDiscoveryBatch: (all: unknown[], visible: number, page = 3) => ({

@@ -217,8 +217,12 @@ interface RouteOption {
   destination spurs can still host a mid-spur lock)
 - Retained pins keep ≥200 m clearance from snap-risk junctions
 - Overpass uses a rotated corridor polygon (~72% of chord half-width, clamped
- 15–36 km, with start/end caps) so bowed corridors like Lyons Valley → Sunrise
- Hwy stay inside while urban San Diego / coast stay out
+  15–36 km, with start/end caps) so bowed corridors like Lyons Valley → Sunrise
+  Hwy stay inside while urban San Diego / coast stay out. Wide meetup discovery
+  / long A→B missing-tile backfills fetch arterial-only 0.5° tiles
+  (`tile:a:…`) with concurrency ≤2, disk coverage (not AABB corners), and
+  graceful peripheral failure; residential/unclassified stay in the ~2.5 km
+  endpoint local buffer only
 - Endpoints snap per connected component (minimizing combined snap distance)
   so a nearby disconnected road island can never break routing
 - Start/end must snap to the road graph within 30 km or generation aborts
